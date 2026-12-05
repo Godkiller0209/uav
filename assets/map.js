@@ -35,6 +35,7 @@ const savedAreaLayer = L.layerGroup().addTo(map);
 const draftLayer = L.layerGroup().addTo(map);
 const routeLayer = L.layerGroup().addTo(map);
 const spiralLayer = L.layerGroup().addTo(map);
+const polygonalSpiralLayer = L.layerGroup().addTo(map);
 const waypointLayer = L.layerGroup().addTo(map);
 const missionRouteLayer = L.layerGroup().addTo(map);
 const missionWaypointLayer = L.layerGroup().addTo(map);
@@ -69,6 +70,7 @@ function clearDisplayedRoute() {
     routeLayer.clearLayers();
     waypointLayer.clearLayers();
     spiralLayer.clearLayers();
+    polygonalSpiralLayer.clearLayers();
     routeStartPosition = null;
     routeStartSource = null;
 }
@@ -95,9 +97,15 @@ function setSpiralCenter(latlng) {
 }
 
 function renderArchimedeanTrajectory(trajectory) {
+    if (trajectory.algorithm === 'inward_polygonal_spiral') {
+        renderPolygonalSpiral(trajectory);
+        return;
+    }
+
     routeLayer.clearLayers();
     waypointLayer.clearLayers();
     spiralLayer.clearLayers();
+    polygonalSpiralLayer.clearLayers();
     if (trajectory.center) {
         L.circleMarker([trajectory.center.lat, trajectory.center.lon], {
             radius: 8,
@@ -123,6 +131,62 @@ function renderArchimedeanTrajectory(trajectory) {
         + `dài ${trajectory.path_length_m.toFixed(1)} m, coverage ước lượng ${ratio}. `
         + 'Các đoạn rời nhau không được tự nối.'
     );
+}
+
+function renderPolygonalSpiral(trajectory) {
+    routeLayer.clearLayers();
+    waypointLayer.clearLayers();
+    spiralLayer.clearLayers();
+    polygonalSpiralLayer.clearLayers();
+
+    trajectory.segments.forEach(segment => {
+        const start = [segment.start.lat, segment.start.lon];
+        const end = [segment.end.lat, segment.end.lon];
+        const tooltipText = formatUavRelativeEquation(segment);
+        L.polyline([start, end], {
+            color: '#d32f2f',
+            weight: 2.5,
+            opacity: 0.95,
+            dashArray: null
+        }).bindTooltip(tooltipText, { sticky: true })
+            .addTo(polygonalSpiralLayer);
+    });
+
+    showMessage(
+        `Xoắn ốc đa giác · ${trajectory.area_name}: `
+        + `${Math.max(0, trajectory.layers.length - 1)} lớp offset, `
+        + `${trajectory.segments.length} đoạn thẳng, `
+        + `dài ${trajectory.path_length_m.toFixed(1)} m, `
+        + `chiều ${trajectory.orientation}. Quỹ đạo bậc 1, chưa làm mượt.`
+    );
+}
+
+function formatUavRelativeEquation(segment) {
+    const relativeGeometry = segment.uav_relative_geometry;
+    const equation = relativeGeometry && relativeGeometry.equation;
+    if (!equation) {
+        return 'Chưa có phương trình trong hệ tọa độ UAV; hãy tạo lại quỹ đạo.';
+    }
+
+    if (equation.form === 'vertical') {
+        return `x = ${Number(equation.c_m).toFixed(2)} m`;
+    }
+
+    if (equation.form === 'slope_intercept') {
+        const slopeValue = Number(equation.m);
+        const slope = Number(slopeValue.toPrecision(6)).toString();
+        const intercept = Number(equation.b_m);
+        if (Math.abs(slopeValue) < 1e-12) {
+            return `y = ${intercept.toFixed(2)} m`;
+        }
+        if (Math.abs(intercept) < 0.005) {
+            return `y = ${slope}x`;
+        }
+        const sign = intercept < 0 ? '−' : '+';
+        return `y = ${slope}x ${sign} ${Math.abs(intercept).toFixed(2)} m`;
+    }
+
+    return 'Không hỗ trợ dạng phương trình của đoạn này.';
 }
 
 function renderMissionRoute(waypoints) {
@@ -203,6 +267,7 @@ function updateLiveUav(telemetry) {
         clearDisplayedRoute();
         if (mapBridge) {
             mapBridge.clear_saved_waypoints();
+            mapBridge.clear_saved_polygonal_spirals();
         }
     }
 
@@ -275,6 +340,7 @@ function setUavPosition(latlng) {
     clearDisplayedRoute();
     if (mapBridge) {
         mapBridge.clear_saved_waypoints();
+        mapBridge.clear_saved_polygonal_spirals();
     }
 
     showMessage(
@@ -454,17 +520,17 @@ document.getElementById('automatic-spiral-center').addEventListener('click', () 
 
 document.getElementById('trajectory-algorithm').addEventListener('change', () => {
     clearDisplayedRoute();
-    const isSpiral = document.getElementById('trajectory-algorithm').value
-        === 'archimedean_spiral';
+    const algorithm = document.getElementById('trajectory-algorithm').value;
+    const isArchimedean = algorithm === 'archimedean_spiral';
     updateTrajectoryControls();
-    if (isSpiral) {
+    if (isArchimedean) {
         isChoosingUavPosition = false;
         document.getElementById('choose-uav-position').classList.remove('mode-active');
     } else {
         isChoosingSpiralCenter = false;
         document.getElementById('choose-spiral-center').classList.remove('mode-active');
     }
-    if (isSpiral && spiralCenter) {
+    if (isArchimedean && spiralCenter) {
         L.circleMarker([spiralCenter.lat, spiralCenter.lon], {
             radius: 8,
             color: '#795000',
@@ -473,19 +539,25 @@ document.getElementById('trajectory-algorithm').addEventListener('change', () =>
             fillOpacity: 1
         }).bindTooltip('Tâm Archimedean Spiral').addTo(spiralLayer);
     }
-    showMessage(isSpiral
-        ? 'Archimedean Spiral sẽ được tạo cho polygon đang chọn.'
-        : 'Zigzag sẽ tạo waypoint cho tất cả polygon đã lưu.');
+    const messages = {
+        zigzag: 'Zigzag sẽ tạo waypoint cho tất cả polygon đã lưu.',
+        archimedean_spiral: 'Archimedean Spiral sẽ tạo quỹ đạo cho polygon đang chọn.',
+        polygonal_spiral: 'Xoắn ốc đa giác sẽ offset polygon lồi từ ngoài vào trong.'
+    };
+    showMessage(messages[algorithm]);
 });
 
 function updateTrajectoryControls() {
-    const isSpiral = document.getElementById('trajectory-algorithm').value
-        === 'archimedean_spiral';
-    document.getElementById('spiral-options').hidden = !isSpiral;
-    document.getElementById('choose-uav-position').hidden = isSpiral;
-    document.querySelector('label[for="spacing"]').textContent = isSpiral
+    const algorithm = document.getElementById('trajectory-algorithm').value;
+    const isArchimedean = algorithm === 'archimedean_spiral';
+    const isPolygonalSpiral = algorithm === 'polygonal_spiral';
+    document.getElementById('spiral-options').hidden = !isArchimedean;
+    document.getElementById('choose-uav-position').hidden = isArchimedean;
+    document.querySelector('label[for="spacing"]').textContent = isArchimedean
         ? 'Khoảng cách giữa các vòng xoắn (m)'
-        : 'Khoảng cách giữa các làn Zigzag (m)';
+        : (isPolygonalSpiral
+            ? 'Khoảng cách giữa hai lớp offset (m)'
+            : 'Khoảng cách giữa các làn Zigzag (m)');
 }
 
 updateTrajectoryControls();
@@ -601,6 +673,45 @@ document.getElementById('generate-path').addEventListener('click', () => {
             JSON.stringify(selectedArea), spacing, initialRadius,
             JSON.stringify(spiralCenter), footprint
         );
+        return;
+    }
+
+    if (algorithm === 'polygonal_spiral') {
+        const selectedArea = getSelectedArea();
+        if (!selectedArea) {
+            showMessage('Hãy chọn polygon cần tạo xoắn ốc đa giác.');
+            return;
+        }
+        if (!Number.isFinite(spacing) || spacing <= 0) {
+            showMessage('Khoảng cách giữa các lớp offset phải lớn hơn 0.');
+            return;
+        }
+
+        mapBridge.latest_live_uav_telemetry(telemetryJson => {
+            let telemetry;
+            try {
+                telemetry = JSON.parse(telemetryJson);
+            } catch (error) {
+                showMessage(`Không đọc được GPS Telemetry UAV: ${error}`);
+                return;
+            }
+
+            updateLiveUav(telemetry);
+            const startPosition = hasValidLiveUavPosition(telemetry)
+                ? { lat: telemetry.lat, lon: telemetry.lon }
+                : uavPosition;
+            if (!startPosition) {
+                showMessage(
+                    'Chưa có GPS UAV thật. Hãy kết nối UAV hoặc chọn điểm gốc giả lập offline.'
+                );
+                return;
+            }
+            mapBridge.generate_polygonal_spiral(
+                JSON.stringify(selectedArea),
+                spacing,
+                JSON.stringify(startPosition)
+            );
+        });
         return;
     }
 

@@ -16,12 +16,27 @@ from coverage_path_planning.waypoint_store import (
 from trajectory_planning.coverage.archimedean_spiral import (
     create_archimedean_spiral,
 )
+from trajectory_planning.coverage.archimedean_spiral_store import (
+    remove_if_area_missing as remove_orphaned_archimedean_spiral,
+    save_trajectory as save_archimedean_spiral,
+)
+from trajectory_planning.coverage.polygonal_spiral import (
+    create_inward_polygonal_spiral,
+)
+from trajectory_planning.coverage.polygonal_spiral_store import (
+    clear_trajectories as clear_saved_polygonal_spirals,
+    save_area_trajectory as save_polygonal_spiral,
+    sync_areas as sync_polygonal_spiral_areas,
+)
 
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 SEARCH_AREAS_FILE = PROJECT_DIR / "data" / "search_areas.json"
 LEGACY_SEARCH_AREA_FILE = PROJECT_DIR / "data" / "search_area.json"
 TRAJECTORY_FILE = PROJECT_DIR / "data" / "trajectories.json"
+POLYGONAL_SPIRAL_FILE = (
+    PROJECT_DIR / "data" / "polygonal_spiral_trajectories.json"
+)
 
 SEARCH_AREAS_SCHEMA_VERSION = 1
 
@@ -80,15 +95,43 @@ class MapBridge(QObject):
 
     @pyqtSlot()
     def load_search_areas(self):
+        areas_loaded_successfully = True
         try:
             areas_document = self._read_search_areas()
             self._validate_search_areas(areas_document)
         except (json.JSONDecodeError, OSError, TypeError, ValueError) as error:
+            areas_loaded_successfully = False
             self.status_changed.emit(f"Không thể đọc khu vực đã lưu: {error}")
             areas_document = {
                 "schema_version": SEARCH_AREAS_SCHEMA_VERSION,
                 "areas": [],
             }
+
+        if areas_loaded_successfully:
+            try:
+                sync_polygonal_spiral_areas(
+                    areas_document["areas"], path=POLYGONAL_SPIRAL_FILE
+                )
+            except (json.JSONDecodeError, OSError, TypeError, ValueError) as error:
+                self.status_changed.emit(
+                    "Đã tải khu vực nhưng không đồng bộ được dữ liệu quỹ đạo đa giác: "
+                    f"{error}"
+                )
+            try:
+                removed_archimedean_trajectory = (
+                    remove_orphaned_archimedean_spiral(
+                        areas_document["areas"], path=TRAJECTORY_FILE
+                    )
+                )
+                if removed_archimedean_trajectory:
+                    self.status_changed.emit(
+                        "Đã xóa quỹ đạo Archimedean thuộc khu vực không còn được lưu."
+                    )
+            except (json.JSONDecodeError, OSError, TypeError, ValueError) as error:
+                self.status_changed.emit(
+                    "Đã tải khu vực nhưng không đồng bộ được quỹ đạo Archimedean cũ: "
+                    f"{error}"
+                )
 
         self.search_areas_loaded.emit(
             json.dumps(areas_document, ensure_ascii=False)
@@ -113,12 +156,20 @@ class MapBridge(QObject):
             removed_routes = remove_waypoint_routes_not_matching_areas(
                 areas_document["areas"]
             )
+            removed_polygonal_trajectories = sync_polygonal_spiral_areas(
+                areas_document["areas"], path=POLYGONAL_SPIRAL_FILE
+            )
+            removed_archimedean_trajectory = (
+                remove_orphaned_archimedean_spiral(
+                    areas_document["areas"], path=TRAJECTORY_FILE
+                )
+            )
         except (json.JSONDecodeError, OSError, TypeError, ValueError) as error:
             self.search_areas_saved.emit(
                 json.dumps(areas_document, ensure_ascii=False)
             )
             self.status_changed.emit(
-                "Đã lưu khu vực nhưng không thể kiểm tra tuyến waypoint cũ: "
+                "Đã lưu khu vực nhưng không thể đồng bộ dữ liệu tuyến cũ: "
                 f"{error}"
             )
             return
@@ -127,9 +178,27 @@ class MapBridge(QObject):
             json.dumps(areas_document, ensure_ascii=False)
         )
         if removed_routes:
+            archimedean_note = (
+                " Quỹ đạo Archimedean không còn khu vực tương ứng cũng đã bị xóa."
+                if removed_archimedean_trajectory else ""
+            )
             self.status_changed.emit(
                 f"Đã lưu {len(areas_document['areas'])} khu vực. "
                 "Tuyến waypoint cũ đã bị xóa; hãy tạo lại tuyến cho danh sách mới."
+                f"{archimedean_note}"
+            )
+        elif removed_polygonal_trajectories or removed_archimedean_trajectory:
+            removed_items = []
+            if removed_polygonal_trajectories:
+                removed_items.append(
+                    f"quỹ đạo đa giác của {removed_polygonal_trajectories} khu vực đã bỏ"
+                )
+            if removed_archimedean_trajectory:
+                removed_items.append("quỹ đạo Archimedean của khu vực đã bỏ")
+            self.status_changed.emit(
+                f"Đã lưu {len(areas_document['areas'])} khu vực và xóa "
+                + "; ".join(removed_items)
+                + "."
             )
         else:
             self.status_changed.emit(
@@ -150,6 +219,22 @@ class MapBridge(QObject):
         if removed_routes:
             self.status_changed.emit(
                 "Đã xóa tuyến waypoint cũ vì vị trí bắt đầu UAV thay đổi."
+            )
+
+    @pyqtSlot()
+    def clear_saved_polygonal_spirals(self):
+        try:
+            cleared_count = clear_saved_polygonal_spirals(
+                path=POLYGONAL_SPIRAL_FILE
+            )
+        except (OSError, TypeError, ValueError) as error:
+            self.status_changed.emit(
+                f"Không thể xóa quỹ đạo đa giác đã lưu: {error}"
+            )
+            return
+        if cleared_count:
+            self.status_changed.emit(
+                "Đã xóa quỹ đạo đa giác cũ vì vị trí bắt đầu UAV thay đổi."
             )
 
     def _read_search_areas(self):
@@ -306,12 +391,8 @@ class MapBridge(QObject):
             json.dumps(trajectory, ensure_ascii=False)
         )
         try:
-            TRAJECTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-            TRAJECTORY_FILE.write_text(
-                json.dumps(trajectory, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-        except OSError as error:
+            save_archimedean_spiral(trajectory, path=TRAJECTORY_FILE)
+        except (OSError, TypeError, ValueError) as error:
             self.status_changed.emit(
                 f"Đã tạo Spiral nhưng không lưu được trajectories.json: {error}"
             )
@@ -331,6 +412,76 @@ class MapBridge(QObject):
                 f"{trajectory['coverage_ratio'] * 100:.1f}%."
             )
         self.status_changed.emit(message)
+
+    @pyqtSlot(str, float, str)
+    def generate_polygonal_spiral(self, area_json, spacing_m, uav_json):
+        """Tạo, hiển thị và lưu tuyến offset đa giác cho polygon đang chọn."""
+        try:
+            area = json.loads(area_json)
+            self._validate_search_areas({
+                "schema_version": SEARCH_AREAS_SCHEMA_VERSION,
+                "areas": [area],
+            })
+            live_telemetry = self._live_uav_telemetry
+            if (live_telemetry.get("connected") is True
+                    and live_telemetry.get("lat") is not None
+                    and live_telemetry.get("lon") is not None):
+                start_position = {
+                    "lat": float(live_telemetry["lat"]),
+                    "lon": float(live_telemetry["lon"]),
+                }
+                self._validate_gps_point(start_position, "GPS Telemetry UAV")
+                start_source = "telemetry"
+            else:
+                start_position = json.loads(uav_json)
+                if start_position is None:
+                    raise ValueError(
+                        "Hãy kết nối UAV hoặc chọn điểm gốc giả lập trước khi tạo quỹ đạo."
+                    )
+                self._validate_gps_point(start_position, "Vị trí UAV giả lập")
+                start_position = {
+                    "lat": float(start_position["lat"]),
+                    "lon": float(start_position["lon"]),
+                }
+                start_source = "manual"
+
+            trajectory = create_inward_polygonal_spiral(
+                area["coordinates"],
+                spacing_m,
+                start_position,
+                orientation="auto",
+            )
+            trajectory["area_id"] = area["id"]
+            trajectory["area_name"] = area["name"]
+            trajectory["uav_position"] = start_position
+            trajectory["start_source"] = start_source
+        except (json.JSONDecodeError, TypeError, ValueError) as error:
+            self.status_changed.emit(
+                f"Không thể tạo quỹ đạo xoắn ốc đa giác: {error}"
+            )
+            return
+
+        try:
+            save_polygonal_spiral(
+                area, trajectory, path=POLYGONAL_SPIRAL_FILE
+            )
+        except (OSError, TypeError, ValueError) as error:
+            self.status_changed.emit(
+                f"Đã tạo quỹ đạo nhưng không lưu được polygonal_spiral_trajectories.json: {error}"
+            )
+            return
+
+        self.trajectory_ready.emit(
+            json.dumps(trajectory, ensure_ascii=False)
+        )
+        self.status_changed.emit(
+            f"Đã tạo quỹ đạo đa giác cho {area['name']}: "
+            f"{len(trajectory['layers'])} lớp offset, "
+            f"{len(trajectory['segments'])} đoạn thẳng, "
+            f"dài {trajectory['path_length_m']:.1f} m, "
+            f"chiều {trajectory['orientation']}. Chưa làm mượt. "
+            "Đã lưu vào data/polygonal_spiral_trajectories.json."
+        )
 
     @staticmethod
     def _validate_coordinates(coordinates):

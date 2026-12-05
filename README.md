@@ -15,9 +15,10 @@ luồng Mission cũ được giữ lại để tiếp tục dùng.
 - Có planner Archimedean Spiral trong `trajectory_planning/`. Nó chuyển GPS
   sang XY cục bộ, kiểm tra polygon đơn giản, xác định tâm tự động hoặc nhận tâm
   người dùng, lấy mẫu đường xoắn, clip theo polygon và ước lượng các chỉ số.
-- Bản đồ có lựa chọn Zigzag/Spiral; Spiral áp dụng cho polygon đang chọn và
-  được lưu riêng ở `data/trajectories.json`. Tạo/hiển thị quỹ đạo chưa gửi nó
-  đến PX4.
+- Bản đồ có lựa chọn Zigzag, Archimedean Spiral và Xoắn ốc đa giác offset.
+  Archimedean được lưu ở `data/trajectories.json`; Xoắn ốc đa giác được lưu
+  riêng theo khu vực ở `data/polygonal_spiral_trajectories.json`. Hai dạng
+  Spiral chỉ được hiển thị, chưa gửi đến PX4.
 - Kết quả Spiral gồm GPS và XY theo local frame (có ghi gốc frame), spacing,
   bán kính ban đầu, hệ số tăng bán kính, chiều dài, Coverage Ratio ước lượng,
   vi phạm biên theo phép clip, số discontinuity và chỉ số đổi hướng/độ cong.
@@ -53,6 +54,32 @@ Phép chiếu hiện tại là equirectangular cục bộ, phù hợp các khu v
 phù hợp vùng cực hoặc polygon rất rộng/cắt kinh tuyến 180°. Hình học được xử lý
 bằng Python thuần, không thêm thư viện ngoài.
 
+## Xoắn ốc đa giác offset
+
+Thuật toán mới chỉ nhận polygon lồi. Nó tạo các lớp bằng cách dịch song song
+các cạnh vào trong đúng khoảng spacing; không co polygon theo tỷ lệ. Đường bao
+gốc chỉ là ranh giới khu vực; quỹ đạo bắt đầu ở vòng offset đầu tiên nằm bên
+trong. Điểm A là đỉnh vòng offset ngoài cùng gần vị trí UAV nhất. Các vòng sau
+dùng cùng chỉ số đỉnh, lần lượt được gọi là A, A1, A2, ... Với mỗi vòng trong,
+lấy cạnh rời A theo hướng CCW và kéo dài ngược qua A theo hướng CW; giao điểm N
+với biên vòng ngoài xác định điểm kết thúc cung quét. Tuyến đi CCW từ A tới N,
+rồi nối N tới A1 bằng đoạn xanh. Vòng trong cùng bay trọn một vòng và kết thúc
+tại điểm bắt đầu.
+
+Kết quả hiện là quỹ đạo bậc nhất gồm các đoạn thẳng, có nhãn đoạn quét/chuyển
+tiếp, chỉ số lớp, tọa độ XY/GPS, phương trình tham số và tangent. Chưa làm
+mượt. `data/polygonal_spiral_trajectories.json` lưu kết quả
+theo ID khu vực; thêm/xóa khu vực sẽ đồng bộ record, còn thay hình học sẽ xóa
+quỹ đạo cũ của khu vực đó.
+
+Mỗi segment cũng lưu `uav_relative_geometry`, với gốc tại vị trí UAV được chọn
+khi tạo tuyến và trục X hướng Đông, trục Y hướng Bắc. Đoạn không thẳng đứng lưu
+hệ số của `y = m*x + b`; đoạn thẳng đứng lưu `x = c`. Hai đầu mút và tham số
+`t` từ 0 đến 1 giữ giới hạn hữu hạn của từng đoạn. Dữ liệu này nằm cùng
+trajectory trong `polygonal_spiral_trajectories.json`, không tạo bản sao ở file
+khác. Đây là hình học đường bay, chưa có thời gian, vận tốc hoặc gia tốc để làm
+đầu vào hoàn chỉnh cho bộ điều khiển bám quỹ đạo.
+
 ## Cấu trúc chính
 
 ```text
@@ -62,7 +89,7 @@ coverage_path_planning/      Zigzag waypoint tương thích Mission cũ
 trajectory_planning/         Thuật toán quỹ đạo, tách khỏi GUI/PX4
 drone/                       DroneClient, MAVSDK và telemetry
 mission/                     Xác thực và tạo MAVSDK MissionPlan
-tests/                       Unit test hình học Spiral
+tests/                       Unit test hình học và lưu trữ trajectory
 data/                        Polygon, waypoint và trajectory cục bộ
 ```
 
@@ -89,12 +116,15 @@ Tắt môi trường ảo bằng `deactivate`. Trên Windows PowerShell, bật b
 
 1. Chọn **Vẽ đa giác mới**, tạo polygon rồi **Hoàn thành và lưu**.
 2. Chọn polygon trong danh sách.
-3. Chọn **Archimedean Spiral · khu vực đang chọn**.
-4. Nhập spacing và footprint cảm biến. Quan hệ gợi ý: spacing không vượt quá
-   footprint (độ chồng lấn cụ thể còn phụ thuộc cảm biến và nhiệm vụ).
-5. Có thể chọn tâm bằng nút **Chọn tâm Spiral trên bản đồ** và click bên trong
-   polygon; hoặc dùng **Dùng tâm Spiral tự động**.
-6. Đặt bán kính ban đầu nếu cần, sau đó nhấn **Generate Trajectory**.
+3. Chọn một trong ba thuật toán. Zigzag dùng tất cả khu vực; hai Spiral dùng
+   polygon đang chọn.
+4. Với Archimedean Spiral, nhập spacing/footprint và chọn tâm (hoặc dùng tâm tự
+   động). Với Xoắn ốc đa giác, chọn vị trí UAV giả lập hoặc dùng GPS Telemetry;
+   spacing là khoảng cách vuông góc giữa các lớp offset.
+5. Nhấn **Generate Trajectory**. Xoắn ốc đa giác vẽ lớp offset nét cyan, đoạn
+   đi theo chu vi màu đỏ, connector N→A kế tiếp màu xanh lá, mũi tên chiều bay
+   CCW và các đỉnh A, A1, A2 cùng điểm N. Tất cả đoạn hiện là đường thẳng, chưa
+   làm mượt.
 
 Bản đồ phân biệt polygon, tâm Spiral và từng segment quỹ đạo. Khu vực lõm có
 thể tạo nhiều segment; không có đường nối ngoài vùng. Xóa/tạo lại bằng cách
@@ -108,8 +138,9 @@ Chạy unit test hình học (không cần PX4/Gazebo):
 python -m unittest discover -s tests -v
 ```
 
-Test bao gồm hình vuông, chữ nhật, tam giác, lồi không đều, lõm, polygon nhỏ,
-hình phức tạp gần biên, spacing, tâm ngoài polygon và polygon tự giao.
+Test bao gồm các mẫu Archimedean cũ, polygon tam giác/tứ giác/ngũ giác/lục giác
+và lồi nhiều cạnh cho offset spiral, spacing cạnh offset, tính liên tục, polygon
+lõm, tâm ngoài polygon, polygon tự giao và đồng bộ lưu trữ khu vực.
 
 ## Hướng nghiên cứu sau
 

@@ -48,4 +48,5 @@ dist/
 /data/search_areas.json
 /data/waypoints.json
 /data/trajectories.json
+/data/polygonal_spiral_trajectories.json
 /data/logs/
