@@ -22,8 +22,15 @@ luồng Mission cũ được giữ lại để tiếp tục dùng.
 - Kết quả Spiral gồm GPS và XY theo local frame (có ghi gốc frame), spacing,
   bán kính ban đầu, hệ số tăng bán kính, chiều dài, Coverage Ratio ước lượng,
   vi phạm biên theo phép clip, số discontinuity và chỉ số đổi hướng/độ cong.
-- `DroneClient` và `MissionService` MAVSDK 4.0.6 được giữ nguyên. Chưa đánh giá
-  lại việc kết nối PX4/SITL trong phiên rà soát này.
+- `DroneClient` dùng MAVSDK 4.0.6 trong QThread/event loop riêng. Phase 1 chuẩn
+  hóa telemetry thành `VehicleState`: GPS, local position và velocity N/E/D,
+  System ID, timestamp UTC, tuổi dữ liệu và nhãn nguồn vị trí. UI đánh dấu
+  stale và khóa các nút điều khiển khi chưa nhận mẫu mới hoặc telemetry quá 5 giây.
+- Phase 2 lệnh cơ bản/safety được người dùng xác nhận thành công trên SITL.
+- Phase 1: ảnh SITL xác nhận Connect và dữ liệu Fresh; Disconnect/reconnect
+  cùng stale sau khi ngắt vẫn chờ kiểm tra.
+- Phase 3 có bộ đổi WGS84↔local NED và world Gazebo Sim có gốc địa lý Hồ Gươm.
+  Kiểm thử tự động đã có; chạy world trên PX4 của người dùng vẫn cần xác nhận.
 - Chưa triển khai Cascaded PID, Backstepping, Offboard setpoint liên tục hay
   điều phối nhiều UAV.
 
@@ -112,6 +119,64 @@ python main.py
 Tắt môi trường ảo bằng `deactivate`. Trên Windows PowerShell, bật bằng
 `.venv\Scripts\Activate.ps1`.
 
+## Kết nối PX4 SITL, xem telemetry và điều khiển cơ bản
+
+Kết nối/telemetry thuộc Phase 1. Các action thủ công thuộc Phase 2; Phase 2
+được người dùng xác nhận thành công trên SITL. Chưa có điều khiển bám quỹ đạo
+hay Offboard. Chỉ kiểm thử với SITL:
+
+1. Khởi chạy PX4/Gazebo bằng `make px4_sitl gz_x500`.
+2. Trong môi trường Python của dự án, chạy `python main.py`.
+3. Mở trang UAV. URI mặc định là `udpin://0.0.0.0:14540`; có thể sửa URI trong
+   giao diện nếu PX4/MAVSDK đang dùng endpoint khác.
+4. Bấm **Connect**. Trang hiển thị GPS, độ cao, System ID, position/velocity
+   local NED, pin, health và thời điểm nhận telemetry. Khi dữ liệu stale hoặc
+   mất kết nối, UI báo trạng thái và khóa các nút điều khiển.
+5. Sau khi telemetry Fresh, đánh dấu xác nhận **PX4 SITL + Gazebo**. Lệnh bay và
+   Mission sẽ bị khóa nếu chưa xác nhận này; xác nhận được xóa khi ngắt kết nối.
+6. Arm chỉ được phép khi PX4 health đạt và UAV đang ở mặt đất. Takeoff cần Arm
+   trước, nhận độ cao 1–20 m (mặc định 3 m), rồi chờ telemetry báo UAV rời đất.
+   Tốc độ cất cánh do PX4 điều khiển; UI không gửi tham số tốc độ không được
+   MAVSDK 4.0.6 hỗ trợ.
+7. Disarm bị từ chối khi UAV đang bay. Hold, RTL và Land chỉ gửi khi telemetry
+   xác nhận UAV đang bay; RTL cần Home. Ngắt kết nối khi đang bay yêu cầu xác nhận
+   riêng. Telemetry stale khóa action cả ở GUI lẫn DroneClient.
+
+Các điều kiện safety có mock tests; người dùng đã xác nhận các action Phase 2
+trên SITL. GUI chưa hỗ trợ điều khiển UAV thật. Phase 1 vẫn cần kiểm tra
+disconnect/reconnect và trạng thái stale sau khi ngắt.
+
+## Phase 3: home SITL và hệ tọa độ
+
+`trajectory_planning/coordinate_transform.py` cung cấp các phép đổi:
+
+- GPS dùng latitude/longitude WGS84 và altitude tuyệt đối AMSL.
+- Vị trí local dùng NED mét: North, East, Down; Down dương hướng xuống.
+- Planner Spiral dùng XY cục bộ với X=East, Y=North; helper đổi đúng thứ tự
+  thành phần ngang khi chuyển sang NED.
+- Origin phải chọn rõ `SIM_HOME`, `VEHICLE_START` hoặc `FIXED_MAP_ORIGIN`.
+  Phép chiếu equirectangular dành cho khu vực tìm kiếm nhỏ.
+
+Gazebo Sim đặt gốc GPS của simulator trong SDF bằng `spherical_coordinates`;
+world `simulation/worlds/uav_sar_ho_guom.sdf` khai báo gốc 21.0285°N,
+105.8542°E và elevation 10 m. PX4 hướng dẫn `PX4_HOME_LAT/LON/ALT` cho
+Gazebo Classic; world SDF là cách dùng ở đây cho Gazebo Sim mới. Tọa độ GPS
+được đặt tại Hà Nội nhưng world chỉ dựng mặt đất phẳng, không có cảnh 3D thành
+phố. [PX4 Gazebo Sim guide](https://docs.px4.io/main/en/sim_gazebo_gz/),
+[Gazebo spherical coordinates](https://gazebosim.org/api/sim/8/spherical_coordinates.html).
+
+Khởi chạy custom world từ checkout PX4 có Gazebo Sim:
+
+```bash
+bash scripts/start_sitl_ho_guom.sh /path/to/PX4-Autopilot
+```
+
+Sau khi Gazebo/PX4 khởi động, mở `python main.py`, kết nối như thường lệ và
+xác nhận GPS gần tọa độ khai báo. Trên trang UAV, nhãn `Nguồn vị trí` chỉ đổi
+sang `PX4_SITL` khi người vận hành bật xác nhận SITL; đây là khai báo rõ ràng,
+không phải nhận dạng tự động. Ngắt kết nối sẽ xóa xác nhận. Chạy kiểm tra offline
+bằng `python -m unittest tests.test_coordinate_transform -v`.
+
 ## Dùng Spiral trên bản đồ
 
 1. Chọn **Vẽ đa giác mới**, tạo polygon rồi **Hoàn thành và lưu**.
@@ -132,15 +197,16 @@ thể tạo nhiều segment; không có đường nối ngoài vùng. Xóa/tạo
 
 ## Kiểm tra
 
-Chạy unit test hình học (không cần PX4/Gazebo):
+Chạy toàn bộ unit tests (không cần PX4/Gazebo):
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-Test bao gồm các mẫu Archimedean cũ, polygon tam giác/tứ giác/ngũ giác/lục giác
-và lồi nhiều cạnh cho offset spiral, spacing cạnh offset, tính liên tục, polygon
-lõm, tâm ngoài polygon, polygon tự giao và đồng bộ lưu trữ khu vực.
+Test bao gồm hình học Archimedean/Polygonal Spiral, đồng bộ lưu trữ khu vực,
+đổi hệ tọa độ WGS84/ENU/NED, MAVSDK action interlock và telemetry lifecycle.
+Toàn bộ 52 unit tests hiện đạt offline; đây không thay thế kiểm tra custom world
+trên PX4/Gazebo SITL.
 
 ## Hướng nghiên cứu sau
 

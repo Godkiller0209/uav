@@ -1,0 +1,283 @@
+# Audit kiến trúc điều khiển UAV
+
+**Phạm vi:** Audit PHASE 0 và trạng thái triển khai PHASE 1 của
+`Ke_hoach_Codex_Nonlinear_Cross_Track_UAV.txt`.
+**Branch audit:** `bam-quy-dao`, commit `5d0e855` (`GUI phien ban quy dao lien tuc 1.0`).
+**Kết luận trạng thái:** planner, giao diện bản đồ, lưu trữ, MAVSDK telemetry,
+các lệnh cơ bản và Mission waypoint đã có. Phase 1 bổ sung `VehicleState`,
+local position/velocity NED, timestamp/freshness và hiển thị stale. Người dùng
+xác nhận Phase 2 action/safety thành công trên PX4 SITL. Phase 3 đã thêm bộ đổi
+WGS84↔local NED và Gazebo Sim world có gốc địa lý; xác nhận chạy custom world
+trên PX4 của người dùng còn chờ. Chưa có path following controller hay Offboard loop.
+
+Phần audit ghi nhận trạng thái nền trước khi sửa. Phần dưới đây đã được cập nhật
+theo thay đổi Phase 1–3 và xác nhận Phase 2 của người dùng; bảng kế hoạch cho
+các phase sau vẫn là định hướng, không phải chức năng đã triển khai.
+
+## Luồng module hiện tại
+
+```mermaid
+flowchart LR
+    Main[main.py / QApplication] --> Window[GUI.main_window.GPSMap]
+    Window --> MapPage[GUI.map_page.MapPage]
+    MapPage --> Bridge[GUI.map_bridge.MapBridge]
+    MapPage --> Web[assets/map.html + map.js]
+    Bridge --> Zigzag[coverage_path_planning]
+    Bridge --> Arch[trajectory_planning.coverage.archimedean_spiral]
+    Bridge --> Poly[trajectory_planning.coverage.polygonal_spiral]
+    Bridge --> Stores[data JSON stores]
+    Window --> UavPage[GUI.uav_page.UavPage]
+    UavPage --> Drone[drone.drone_client.DroneClient]
+    Drone --> Mavsdk[mavsdk.asyncio 4.0.6]
+    Mavsdk --> PX4[PX4/SITL hoặc autopilot qua URI]
+    Drone -->|telemetry_updated| UavPage
+    UavPage -->|telemetry_updated| Window
+    Window -->|set_live_uav_telemetry| Bridge
+    Bridge -->|QWebChannel signals| Web
+    UavPage --> Mission[mission.mission_service]
+    Mission --> Waypoints[data/waypoints.json]
+    Mission --> Plan[MAVSDK MissionPlan]
+    Plan --> Drone
+```
+
+### Entry point và điều hướng
+
+- `main.py` tạo `QApplication`, tạo `GUI.main_window.GPSMap`, rồi chạy Qt
+  event loop.
+- `GPSMap` tạo cả `MapPage` và `UavPage`, giữ chúng trong `QStackedWidget`,
+  và chuyển trang bằng hai nút điều hướng.
+- `MapPage` nạp `assets/map.html` vào `QWebEngineView`; `QWebChannel` đăng
+  ký `MapBridge` thành object `mapBridge` cho JavaScript.
+- `UavPage` khởi tạo và start `DroneClient` ngay khi cửa sổ tạo trang UAV;
+  chưa kết nối autopilot cho tới khi người dùng bấm Connect.
+
+### Bản đồ và planner
+
+- `GUI.map_bridge.MapBridge` nhận polygon JSON và tham số qua các Qt slots,
+  kiểm tra dữ liệu, gọi planner/store rồi phát các signal như
+  `coverage_path_ready` và `trajectory_ready`.
+- Zigzag đi qua `coverage_path_planning.coverage_path` và
+  `coverage_path_planning.waypoint_store`.
+- Archimedean đi qua `trajectory_planning.coverage.archimedean_spiral` và
+  `archimedean_spiral_store`.
+- Polygonal đi qua `trajectory_planning.coverage.polygonal_spiral` và
+  `polygonal_spiral_store`.
+- `assets/map.js` vẽ polygonal segments từ đầu/cuối GPS của mỗi đoạn. Nó
+  không gửi tuyến Polygonal Spiral vào MissionPlan.
+
+### UAV, telemetry và Mission
+
+- `DroneClient` kế thừa `QThread`; `run()` tạo một asyncio event loop riêng
+  và chạy `run_forever()`. Các public methods chuyển coroutine sang loop
+  bằng `asyncio.run_coroutine_threadsafe()`.
+- MAVSDK được nạp từ API native `mavsdk.asyncio`; phiên bản được kiểm tra ở
+  runtime và ghim là `4.0.6` trong `requirements.txt`.
+- `DroneClient` sở hữu connection, telemetry, action và mission plugins.
+  `UavPage` nhận Qt signals rồi cập nhật nhãn, trạng thái nút và log.
+- `mission.mission_service` đọc tuyến waypoint cuối cùng trong
+  `data/waypoints.json`, xác thực rồi tạo `MissionPlan`. `DroneClient` xử
+  lý create/upload/start/pause/resume trong asyncio loop.
+- Mission Mode là đường đi waypoint riêng. Nó không đọc các line segments
+  trong `polygonal_spiral_trajectories.json`.
+
+## Dữ liệu quỹ đạo và frame tọa độ
+
+Các file dữ liệu hiện có được đọc ở chế độ chỉ lấy schema/số lượng để tránh
+đưa tọa độ khu vực riêng vào tài liệu. Lúc audit, `search_areas.json`,
+`waypoints.json` và `polygonal_spiral_trajectories.json` đều có collection
+rỗng; `data/trajectories.json` chưa tồn tại. Vì vậy schema dưới đây được xác
+định từ serializer, validator và tests.
+
+### Polygonal Spiral
+
+File: `data/polygonal_spiral_trajectories.json`.
+
+```json
+{
+  "schema_version": 1,
+  "algorithm": "inward_polygonal_spiral",
+  "areas": [
+    {
+      "area_id": "...",
+      "area_name": "...",
+      "coordinates": [{"lat": 0.0, "lon": 0.0}],
+      "trajectory": null
+    }
+  ]
+}
+```
+
+Mỗi area có tối đa một trajectory hiện hành. `sync_areas()` trong store thêm
+area mới, loại area đã xóa, cập nhật tên; nếu hình học polygon đổi thì đặt
+trajectory về `null`. `save_area_trajectory()` thay tuyến cho đúng area và
+giữ các area khác. `clear_trajectories()` xóa trajectory của mọi area nhưng
+giữ polygon records.
+
+Object `trajectory` do `create_inward_polygonal_spiral()` sinh có các trường
+chính:
+
+- `algorithm="inward_polygonal_spiral"`, `area_type="convex_polygon"`,
+  `projection="local_equirectangular"`.
+- `local_frame_origin`: mean latitude/longitude của polygon đầu vào.
+- `spacing_m`, `orientation`, `start_layer_index`, `start_vertex_index`,
+  `start_point`.
+- `layers`: mỗi lớp có index, vertices `{x_m, y_m, lat, lon}` và diện tích.
+- `segments`: danh sách có thứ tự. Segment chứa index, `type` là
+  `boundary_scan` hoặc `transition`, layer index, start/end GPS và XY,
+  line parameterization, `uav_relative_geometry`, tangent và `length_m`.
+- `key_points`, `layer_start_points`, `transition_details`, `path_points`,
+  `path_length_m`, `discontinuity_count`, `geometry_order`, `smoothed` và
+  `traversal_model`.
+
+Trong local frame của polygon, công thức là phép chiếu equirectangular nhỏ:
+
+```text
+x_m = R * cos(lat0) * radians(lon - lon0)   # East
+y_m = R * radians(lat - lat0)               # North
+R = 6,371,000 m
+```
+
+`_project_polygon()` dùng mean lat/lon làm `(lat0, lon0)`; `_unproject_point()`
+làm phép ngược. `uav_relative_frame` có origin GPS bằng vị trí UAV được chọn
+khi tạo tuyến, `x_axis="east"`, `y_axis="north"`, `units="m"`. Vì vậy
+`uav_relative_geometry` lưu `x=East`, `y=North`; đường đứng lưu `x=c`, đường
+khác lưu `y=m*x+b`. Đây vẫn là EN/local XY, chưa phải NED.
+
+Để đưa một điểm ngang sang vector NED, thành phần North/East phải đổi thứ tự:
+`N=y_m`, `E=x_m`. Dữ liệu không có altitude origin, altitude datum, `z/down`,
+target altitude, thời gian, vận tốc hoặc gia tốc. Không thể suy ra Down từ
+trajectory hiện có nếu chưa quy định altitude reference và target.
+
+Trajectory ghi `discontinuity_count=0` và segments liên tiếp theo endpoints;
+đây là tuyến các đoạn thẳng, không phải cung/fillet. `smoothed=False` được
+ghi rõ. Tầng trong cuối đi hết một vòng và quay về điểm đầu của chính tầng
+đó. Vị trí UAV được dùng để chọn đỉnh gần nhất ở layer offset đầu tiên và
+làm origin cho phương trình tương đối; schema hiện không có segment Entry
+riêng từ vị trí UAV tới `start_point`.
+
+### Archimedean Spiral
+
+File: `data/trajectories.json`; store ghi kết quả Archimedean mới nhất dưới
+dạng một JSON object và gắn `area_id`/`area_name` tại bridge. Schema kết quả
+gồm algorithm, `local_frame_origin`, center, spacing, initial radius,
+radial growth, coverage metrics, path length, discontinuity count, projection
+và `segments`. Mỗi segment là một danh sách điểm lấy mẫu `{x_m, y_m, lat,
+lon}`; segment rời nhau được giữ tách biệt, không tự nối. Nó cũng dùng
+local equirectangular với X East, Y North và không có altitude/time/velocity.
+
+### Waypoint/Mission
+
+File: `data/waypoints.json`, schema version 2:
+
+- Root có `schema_version` và `routes`.
+- Mỗi route lưu `area_ids`, metadata/ranges của từng area, algorithm,
+  `spacing_m`, GPS `start_position` và danh sách `waypoints` GPS.
+- Mission load lấy `routes[-1]`; settings làm việc thêm `relative_altitude_m`
+  và `speed_m_s` (mặc định 20 m và 5 m/s), fly-through và yaw. Các thiết lập
+  này không ghi ngược vào waypoint JSON nguồn.
+- `MissionService` kiểm tra từng waypoint và tạo `MissionItem`/`MissionPlan`
+  của MAVSDK 4.0.6. MissionPlan dùng lat/lon GPS cùng relative altitude,
+  speed, yaw và acceptance radius; không có local-frame adapter.
+
+### Search areas
+
+`data/search_areas.json` dùng schema version 1 với `areas[]`; mỗi area có
+`id`, `name`, `coordinates[]` với `lat/lon`. Polygon là nguồn hình học để
+cả Zigzag, Archimedean và Polygonal planner gọi.
+
+## MAVSDK/runtime hiện có
+
+- URI mặc định: `udpin://0.0.0.0:14540`; discovery timeout 15 giây.
+- Telemetry stale timeout 5 giây. Khi heartbeat mất hoặc không có telemetry
+  mới, client đánh dấu disconnected và phát trạng thái chưa rõ.
+- Subscriptions hiện có: position, velocity NED, battery, armed, in-air,
+  flight mode, GPS info, health, heading, home và PX4 status text.
+- `drone.vehicle_state.VehicleState` chuẩn hóa dictionary signal hiện có; có
+  timestamp UTC của mẫu điều hướng gần nhất, `telemetry_age_s` theo monotonic
+  clock và cờ `telemetry_stale`.
+- Worker event loop kiểm tra yêu cầu dừng mỗi 50 ms. Điều này cũng đảm bảo
+  callback được gửi từ GUI qua `run_coroutine_threadsafe()` được xử lý khi
+  selector đang chờ; không tạo asyncio loop thứ hai.
+- MAVSDK `subscribe_position_velocity_ned()` cung cấp local position/velocity
+  NED. Worker phát riêng N/E/D và vẫn tính `ground_speed_m_s` để tương thích.
+  Nếu API combined không có, worker fallback sang `subscribe_velocity_ned()`.
+- Freshness dựa trên mẫu position/velocity NED (hoặc velocity ở fallback),
+  không dựa vào stream pin/status có thể tiếp tục cập nhật khi navigation đã
+  mất. Telemetry stale quá 5 giây sẽ làm worker báo disconnected.
+- Không có import hoặc sử dụng Offboard trong `drone/`. Runtime MAVSDK 4.0.6
+  được introspect có `TelemetryAsync.subscribe_position_velocity_ned()` và
+  `Offboard.set_velocity_ned()`, `start()`, `stop()`, `VelocityNedYaw`.
+- `UavPage` có URI chỉnh sửa, telemetry, action buttons và Mission workflow.
+  SITL confirmation của người vận hành bật action interlock và gắn nhãn nguồn
+  `PX4_SITL`; ứng dụng không tự nhận dạng được SITL hay UAV thật. REAL mode chưa
+  được hỗ trợ.
+- Arm/Disarm/Takeoff/Hold/RTL/Land có kiểm tra trạng thái/health ở
+  `DroneClient`; `UavPage` xác nhận một số hành động. Đây là logic điều khiển
+  cơ bản, không có path following.
+
+Dependency đang ghim trong `requirements.txt`: `mavsdk==4.0.6`, `PyQt5`,
+`PyQtWebEngine`. Runtime audit thấy MAVSDK 4.0.6 và PyQt5 5.15.11. Chưa có
+NumPy, PyYAML, pytest, pyproj, qasync hay SciPy. Thuật toán hình học hiện
+dùng Python standard library; không có lý do audit để thêm dependency.
+
+## Đối chiếu với kiến trúc trong kế hoạch
+
+| Năng lực | Trạng thái code hiện tại | Việc còn thiếu cho kế hoạch |
+|---|---|---|
+| GUI và điều hướng | `GPSMap`, `MapPage`, `UavPage`, QWebChannel đã có | Panel tracking riêng hoặc mở rộng UavPage ở phase GUI |
+| Polygonal route | Planner, store theo area, map preview đã có | Adapter/validator chung cho tracker; không viết lại planner/store |
+| Connection/telemetry | QThread + asyncio loop, MAVSDK 4.0.6, N/E/D, `VehicleState`, System ID, timestamp/stale, source label | Phase 1 SITL disconnect/reconnect/stale acceptance còn thiếu; chưa nối trajectory vào cùng frame |
+| Basic actions | Arm/disarm/takeoff/hold/RTL/land và mission actions; Phase 2 SITL được người dùng xác nhận | REAL mode chưa được hỗ trợ; interlock SITL là xác nhận của operator |
+| Coordinate frame | `trajectory_planning.coordinate_transform`: WGS84↔local NED, ENU↔NED, planner XY↔NED và explicit origin modes | Custom Gazebo world cần xác nhận với checkout PX4 cụ thể; adapter chưa được gắn vào trajectory/tracker |
+| Mission waypoint | Load/validate/build/upload/start qua Mission API | Giữ riêng; không dùng làm abstraction cho continuous path |
+| Path following | Chưa có | PathSegment, nonlinear cross-track law, progress/hysteresis, offline simulation |
+| Offboard | Chưa có | Velocity NED streaming, start/stop policy, timeout/failsafe và một sender duy nhất |
+| Tracking display/log | Map có UAV marker/trail và route preview; UI có event log | Active segment, e_ct, along-track, desired/actual N/E, controller state, CSV/metrics |
+| Multi-UAV | Chưa có | Ngoài các phase hiện tại của kế hoạch |
+
+Mô hình hiện tại dùng một `DroneClient` và một UAV; không có
+`PositionProvider`, application coordinator hay flight safety manager độc lập.
+`mission_service.py` là hàm đọc/validate/build MissionPlan, không điều phối
+continuous tracking. Tài liệu `docs/trajectory_tracking_interface.md` mô tả
+sample theo thời gian với position/velocity/acceleration, nhưng kế hoạch mới
+bắt đầu bằng geometric Path Following không phụ thuộc thời gian; hai giao
+diện này cần được phân biệt khi triển khai.
+
+## Danh sách file dự kiến theo phase
+
+Các hàng Phase 1–3 ghi lại code đã triển khai. Các phase sau là dự kiến; ưu tiên
+mở rộng module hiện tại và chỉ tạo service/data model khi có ranh giới trách
+nhiệm rõ.
+
+| Phase | Thành phần đã có | File dự kiến sửa/tạo và chức năng |
+|---|---|---|
+| 0 · Audit | README, AGENTS, main, GUI, planners, stores, mission, drone | **Tạo** `docs/architecture_uav_control.md` (file này): dependency graph, schema/frame, trạng thái và kế hoạch file. Không đổi code planner/control. |
+| 1 · Connection/telemetry | QThread/event loop và MAVSDK 4.0.6 đã có | **Đã sửa** `drone/drone_client.py` để đọc System ID, phát local position/velocity NED, timestamp UTC, freshness và cleanup sau disconnect/stale. **Đã tạo** `drone/vehicle_state.py`. **Đã sửa** `GUI/uav_page.py` để hiện System ID/NED/freshness và khóa nút khi stale. **Đã tạo** mock tests; README hướng dẫn kết nối SITL. Không thêm dependency. |
+| 2 · Action/safety | Action handlers và một số health/in-air checks có trong `DroneClient` | **Đã sửa** `drone/drone_client.py`/`GUI/uav_page.py`: explicit SITL confirmation mặc định khóa, backend gate, block stale telemetry, disarm-in-air guard, preconditions cho Hold/Land/RTL/Takeoff, Takeoff dùng đúng native API và giới hạn 1–20 m. **Đã thêm** `tests/test_drone_actions.py`. Mock tests đạt; người dùng xác nhận Phase 2 thành công trên SITL. |
+| 3 · Frame | Equirectangular EN helpers riêng của planner Archimedean | **Đã tạo** `trajectory_planning/coordinate_transform.py` với origin `SIM_HOME`/`VEHICLE_START`/`FIXED_MAP_ORIGIN`, WGS84↔local NED (altitude AMSL), ENU↔NED và planner XY↔NED; **đã thêm** `PositionSource` label và UI field; **đã tạo** `simulation/worlds/uav_sar_ho_guom.sdf`, launcher `scripts/start_sitl_ho_guom.sh` và `tests/test_coordinate_transform.py`. Không đổi schema trajectory. Offline tests đạt; chạy custom world trên PX4 người dùng còn chờ xác nhận. |
+| 4 · Trajectory adapter/validator | Polygonal store và segment geometry hiện có | **Tạo** `trajectory_planning/trajectory_adapter.py` hoặc `trajectory_validator.py` để nạp record theo area ID, kiểm tra schema/frame/độ dài/thứ tự/continuity, chuyển line thành PathSegment NED mà không sửa JSON gốc; tests dữ liệu hợp lệ/lỗi. Không route qua `MissionPlan`. |
+| 5 · Offline controller | Chưa có tracking package | **Tạo** `trajectory_tracking/path_segment.py`, `cross_track_controller.py`, `path_progress.py`, `tracking_config.py`, `tracking_state.py`, `tracking_service.py`; tests cardinal headings, cả hai dấu e_ct, progress/hysteresis và fake-position simulation. Chưa MAVSDK/Offboard. |
+| 6 · Offboard | MAVSDK connection/async loop có; Offboard chưa dùng | **Tạo** `drone/offboard_service.py`; **sửa** `DroneClient` để start/send/stop velocity trong loop hiện có, chặn task kép và áp safety; tests MAVSDK mock. Không tạo event loop thứ hai. |
+| 7–8 · SITL path following/progress | Mission state signals có nhưng chỉ cho Mission API | **Mở rộng/tạo** `trajectory_tracking/tracking_service.py` và `mission/mission_manager.py` nếu cần điều phối lifecycle; **sửa** `DroneClient`/UavPage để ghép state→controller→Offboard, transition, pause/stop/failsafe. Giữ Mission Mode độc lập. SITL acceptance phải qua từng bước. |
+| 9 · UI/log/metrics | UavPage telemetry/action UI, map UAV marker/trail, text log | **Sửa** `GUI/uav_page.py`, `GUI/map_bridge.py`, `assets/map.js`; tùy độ lớn **tạo** `GUI/tracking_panel.py` và `trajectory_tracking/tracking_logger.py` cho e_ct/progress/setpoints/CSV. README cập nhật sau khi workflow chạy được. |
+| 10 · REAL readiness | Chưa có REAL-mode interlock/checklist | **Tạo/cập nhật** checklist trong `docs/` và README; chỉ làm sau khi SITL phases đạt acceptance. Không bật REAL mặc định và không tự takeoff. |
+
+## Xác minh Phase 0 và giới hạn
+
+- Branch/commit được xác nhận ở đầu tài liệu; working tree sạch trước audit.
+- Runtime versions được đọc từ `.venv`: MAVSDK 4.0.6, PyQt5 5.15.11.
+- Đã thử khởi động `main.py` trong Qt offscreen để không phát lệnh bay. QtWebEngine
+  dừng trước khi GUI vào event loop do sandbox/OpenGL context của môi trường
+  chạy (`Operation not permitted`); do đó chưa thể xác nhận ứng dụng đầy đủ
+  chạy tương tác. Một smoke test riêng của `UavPage` offscreen đã đạt.
+- Phase 1: mock telemetry/lifecycle tests đạt; ảnh do người dùng gửi xác nhận
+  Connect và telemetry Fresh trên SITL. Disconnect/reconnect chưa được xác nhận.
+- Phase 2: mock action/safety tests và kiểm tra offline đạt; người dùng xác nhận
+  action Phase 2 thành công trên PX4 SITL.
+- Phase 3: kiểm thử offline kiểm tra dấu N/E/D, round-trip, origin, planner XY
+  và SDF world; script shell syntax và SDF XML hợp lệ. PX4 checkout không có
+  trong workspace nên custom world chưa được tích hợp chạy tại đây.
+- Phase 0 không sửa planner/store/GUI/drone. Phase 1 chỉ sửa worker và trang
+  UAV; không sửa planner, trajectory JSON/store, coordinate frame hay
+  MissionPlan. GUI offscreen vẫn bị giới hạn QtWebEngine/OpenGL như đã ghi ở
+  trên.

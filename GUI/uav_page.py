@@ -26,7 +26,12 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from drone.drone_client import DEFAULT_CONNECTION_URI, DroneClient
+from drone.drone_client import (
+    DEFAULT_CONNECTION_URI,
+    MAX_MANUAL_TAKEOFF_ALTITUDE_M,
+    TELEMETRY_STALE_TIMEOUT_S,
+    DroneClient,
+)
 from mission.mission_service import (
     DEFAULT_ALTITUDE_M,
     DEFAULT_SPEED_M_S,
@@ -67,6 +72,7 @@ class UavPage(QWidget):
 
         self._connected = False
         self._connecting = False
+        self._sitl_control_confirmed = False
         self._telemetry_snapshot = {"connected": False}
         self._route_data = None
         self._mission_definition = None
@@ -144,6 +150,11 @@ class UavPage(QWidget):
             ("Vị trí", "—"),
             ("Độ cao tương đối", "—"),
             ("Độ cao tuyệt đối", "—"),
+            ("Nguồn vị trí", "UNKNOWN"),
+            ("System ID", "—"),
+            ("Local position NED", "—"),
+            ("Velocity NED", "—"),
+            ("Freshness telemetry", "Chưa nhận"),
             ("Ground speed", "—"),
             ("Pin", "—"),
             ("Trạng thái", "—"),
@@ -171,15 +182,22 @@ class UavPage(QWidget):
         group = QGroupBox("Điều khiển thủ công · chỉ thử trên SITL")
         layout = QVBoxLayout(group)
 
+        self.sitl_control_checkbox = QCheckBox(
+            "Tôi xác nhận kết nối hiện tại là PX4 SITL + Gazebo, không phải UAV thật"
+        )
+        self.sitl_control_checkbox.setToolTip(
+            "Các lệnh điều khiển bị khóa đến khi xác nhận SITL và có telemetry mới. "
+            "REAL mode chưa được hỗ trợ."
+        )
+        self.sitl_control_checkbox.setEnabled(False)
+        layout.addWidget(self.sitl_control_checkbox)
+
         settings = QHBoxLayout()
-        self.takeoff_altitude = self._make_spin_box(1, 120, DEFAULT_ALTITUDE_M, 1)
-        self.takeoff_speed = self._make_spin_box(
-            0.5, MAX_WAYPOINT_SPEED_M_S, DEFAULT_SPEED_M_S, 0.5
+        self.takeoff_altitude = self._make_spin_box(
+            1, MAX_MANUAL_TAKEOFF_ALTITUDE_M, 3, 1
         )
         settings.addWidget(QLabel("Độ cao Takeoff (m)"))
         settings.addWidget(self.takeoff_altitude)
-        settings.addWidget(QLabel("Tốc độ tối đa (m/s)"))
-        settings.addWidget(self.takeoff_speed)
         settings.addStretch(1)
         layout.addLayout(settings)
 
@@ -198,7 +216,8 @@ class UavPage(QWidget):
 
         explanation = QLabel(
             "Hold yêu cầu PX4 chuyển sang giữ vị trí. Pause Mission dùng Mission API "
-            "để tạm dừng tiến độ. RTL quay về Home; Land hạ cánh tại vị trí hiện tại."
+            "để tạm dừng tiến độ. RTL quay về Home; Land hạ cánh tại vị trí hiện tại. "
+            "Độ cao Takeoff là độ cao trên mặt đất; tốc độ cất cánh do PX4 điều khiển."
         )
         explanation.setWordWrap(True)
         explanation.setStyleSheet("color: #9db0c9; font-size: 11px;")
@@ -361,24 +380,35 @@ class UavPage(QWidget):
     def _connect_signals(self):
         self.connect_button.clicked.connect(self._connect_uav)
         self.disconnect_button.clicked.connect(self.drone_disconnect)
-        self.arm_button.clicked.connect(
+        self.arm_button.clicked.connect(self._call_connected(
             lambda: self._confirm_and_call(
                 "Arm UAV 1? Chỉ tiếp tục khi PX4 SITL/Gazebo đã sẵn sàng.",
                 self.drone_client.arm if hasattr(self, "drone_client") else None,
             )
+        ))
+        self.disarm_button.clicked.connect(
+            self._call_connected(self._confirm_disarm)
         )
-        self.disarm_button.clicked.connect(self._confirm_disarm)
-        self.takeoff_button.clicked.connect(self._confirm_takeoff)
+        self.takeoff_button.clicked.connect(
+            self._call_connected(self._confirm_takeoff)
+        )
         self.hold_button.clicked.connect(self._call_connected(self._hold))
-        self.rtl_button.clicked.connect(self._confirm_rtl)
-        self.land_button.clicked.connect(self._confirm_land)
+        self.rtl_button.clicked.connect(self._call_connected(self._confirm_rtl))
+        self.land_button.clicked.connect(self._call_connected(self._confirm_land))
 
         self.load_mission_button.clicked.connect(self._load_mission)
         self.build_actions_button.clicked.connect(self._build_actions)
         self.create_plan_button.clicked.connect(self._create_mission_plan)
         self.validate_mission_button.clicked.connect(self._validate_current_mission)
-        self.upload_mission_button.clicked.connect(self._upload_mission)
-        self.execute_mission_button.clicked.connect(self._confirm_execute_mission)
+        self.upload_mission_button.clicked.connect(
+            self._call_connected(self._upload_mission)
+        )
+        self.execute_mission_button.clicked.connect(
+            self._call_connected(self._confirm_execute_mission)
+        )
+        self.sitl_control_checkbox.toggled.connect(
+            self._on_sitl_control_confirmation_changed
+        )
         self.apply_defaults_button.clicked.connect(self._apply_defaults_to_all)
         self.action_cards.currentItemChanged.connect(self._show_selected_card)
         self.save_waypoint_button.clicked.connect(self._save_selected_waypoint)
@@ -402,10 +432,43 @@ class UavPage(QWidget):
         self.drone_client.connect_drone(self.connection_uri_input.text())
 
     def drone_disconnect(self):
+        if self._connected and self._telemetry_snapshot.get("in_air"):
+            answer = QMessageBox.warning(
+                self,
+                "UAV đang bay",
+                "Ngắt kết nối sẽ dừng telemetry từ ứng dụng. PX4 tiếp tục theo "
+                "failsafe đã cấu hình; đây không phải lệnh dừng UAV. Bạn có chắc "
+                "muốn ngắt kết nối không?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
         self.drone_client.disconnect_drone()
 
+    def _on_sitl_control_confirmation_changed(self, confirmed):
+        confirmed = bool(confirmed)
+        if confirmed and not self._has_fresh_telemetry():
+            self.sitl_control_checkbox.blockSignals(True)
+            self.sitl_control_checkbox.setChecked(False)
+            self.sitl_control_checkbox.blockSignals(False)
+            self._append_log(
+                "CONTROL BLOCKED — chờ kết nối và telemetry mới trước khi xác nhận SITL."
+            )
+            return
+
+        self._sitl_control_confirmed = confirmed
+        if hasattr(self, "drone_client"):
+            self.drone_client.set_sitl_control_authorized(confirmed)
+        self._append_log(
+            "SITL CONTROL CONFIRMED — các lệnh chỉ được mở cho phiên kết nối này."
+            if confirmed
+            else "SITL CONTROL LOCKED — cần xác nhận lại sau khi kết nối lại."
+        )
+        self._refresh_controls()
+
     def _confirm_and_call(self, message, callback):
-        if callback is None:
+        if callback is None or not self._require_fresh_telemetry():
             return
         answer = QMessageBox.question(
             self,
@@ -414,7 +477,7 @@ class UavPage(QWidget):
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
-        if answer == QMessageBox.Yes:
+        if answer == QMessageBox.Yes and self._require_fresh_telemetry():
             callback()
 
     def _confirm_disarm(self):
@@ -424,6 +487,8 @@ class UavPage(QWidget):
         )
 
     def _confirm_takeoff(self):
+        if not self._require_fresh_telemetry():
+            return
         answer = QMessageBox.warning(
             self,
             "Xác nhận cất cánh SITL",
@@ -432,10 +497,8 @@ class UavPage(QWidget):
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
-        if answer == QMessageBox.Yes:
-            self.drone_client.takeoff(
-                self.takeoff_altitude.value(), self.takeoff_speed.value()
-            )
+        if answer == QMessageBox.Yes and self._require_fresh_telemetry():
+            self.drone_client.takeoff(self.takeoff_altitude.value())
 
     def _hold(self):
         self.drone_client.hold()
@@ -453,7 +516,17 @@ class UavPage(QWidget):
         )
 
     def _call_connected(self, callback):
-        return lambda: callback() if self._connected else None
+        return lambda: callback() if self._require_sitl_control() else None
+
+    def _require_sitl_control(self):
+        if not self._require_fresh_telemetry():
+            return False
+        if self._sitl_control_confirmed:
+            return True
+        self._append_log(
+            "CONTROL BLOCKED — xác nhận PX4 SITL + Gazebo trước khi gửi lệnh."
+        )
+        return False
 
     def _on_connection_changed(self, connected, message):
         self._connected = bool(connected)
@@ -466,16 +539,27 @@ class UavPage(QWidget):
         )
         self.connection_state_changed.emit(bool(connected), message)
         if not connected:
-            self._telemetry_snapshot = {"connected": False}
+            if self.sitl_control_checkbox.isChecked():
+                self.sitl_control_checkbox.setChecked(False)
+            else:
+                self._on_sitl_control_confirmation_changed(False)
             self._mission_uploaded = False
             self._uploaded_signature = None
             self.mission_upload_status_label.setText(
                 "Upload: trạng thái không còn xác định sau khi ngắt kết nối"
             )
-            self.telemetry_updated.emit(dict(self._telemetry_snapshot))
+            snapshot = dict(self._telemetry_snapshot)
+            snapshot["connected"] = False
+            snapshot["telemetry_stale"] = True
+            self._on_telemetry_updated(snapshot)
         else:
-            self._telemetry_snapshot["connected"] = True
-            self.telemetry_updated.emit(dict(self._telemetry_snapshot))
+            # Đợi mẫu telemetry của phiên kết nối hiện tại; không hiển thị dữ
+            # liệu từ phiên trước như một mẫu mới.
+            self._on_telemetry_updated({
+                "connected": True,
+                "telemetry_stale": True,
+                "timestamp_utc": None,
+            })
         self._refresh_controls()
 
     def _on_telemetry_updated(self, snapshot):
@@ -492,6 +576,22 @@ class UavPage(QWidget):
         )
         self.telemetry_labels["Độ cao tuyệt đối"].setText(
             self._format_number(snapshot.get("absolute_altitude_m"), "m")
+        )
+        self.telemetry_labels["Nguồn vị trí"].setText(
+            str(snapshot.get("source_type") or "UNKNOWN")
+        )
+        system_id = snapshot.get("system_id")
+        self.telemetry_labels["System ID"].setText(
+            str(system_id) if system_id is not None else "—"
+        )
+        self.telemetry_labels["Local position NED"].setText(
+            self._format_ned(snapshot, "position", "m")
+        )
+        self.telemetry_labels["Velocity NED"].setText(
+            self._format_ned(snapshot, "velocity", "m/s")
+        )
+        self.telemetry_labels["Freshness telemetry"].setText(
+            self._format_telemetry_freshness(snapshot)
         )
         self.telemetry_labels["Ground speed"].setText(
             self._format_number(snapshot.get("ground_speed_m_s"), "m/s")
@@ -515,10 +615,12 @@ class UavPage(QWidget):
         satellites = snapshot.get("gps_satellites")
         global_health = snapshot.get("health_global_ok")
         home_health = snapshot.get("health_home_ok")
+        local_health = snapshot.get("health_local_ok")
         global_text = self._format_health_flag(global_health)
         home_text = self._format_health_flag(home_health)
         health_text = (
-            f"global {global_text} · Home {home_text}"
+            f"global {global_text} · local {self._format_health_flag(local_health)}"
+            f" · Home {home_text}"
         )
         self.telemetry_labels["GPS"].setText(
             f"{gps_fix or '—'} · {satellites if satellites is not None else '—'} "
@@ -552,6 +654,49 @@ class UavPage(QWidget):
         if value is False:
             return "chưa đạt"
         return "—"
+
+    @classmethod
+    def _format_ned(cls, snapshot, prefix, unit):
+        axes = (("N", "north"), ("E", "east"), ("D", "down"))
+        suffix = "m" if prefix == "position" else "m_s"
+        values = [
+            snapshot.get(f"{prefix}_{axis}_{suffix}")
+            for _label, axis in axes
+        ]
+        if all(value is None for value in values):
+            return "—"
+        return " · ".join(
+            f"{label} {cls._format_number(value, unit)}"
+            for (label, _axis), value in zip(axes, values)
+        )
+
+    @staticmethod
+    def _format_telemetry_freshness(snapshot):
+        timestamp = snapshot.get("timestamp_utc")
+        age = snapshot.get("telemetry_age_s")
+        if not timestamp:
+            return "Chưa nhận telemetry"
+        age_text = UavPage._format_number(age, "s")
+        freshness = "STALE" if snapshot.get("telemetry_stale", True) else "Fresh"
+        return f"{freshness} · {age_text} · {timestamp}"
+
+    def _has_fresh_telemetry(self):
+        age = self._telemetry_snapshot.get("telemetry_age_s")
+        return (
+            self._connected
+            and not self._telemetry_snapshot.get("telemetry_stale", True)
+            and age is not None
+            and age <= TELEMETRY_STALE_TIMEOUT_S
+        )
+
+    def _require_fresh_telemetry(self):
+        if self._has_fresh_telemetry():
+            return True
+        self._append_log(
+            "CONTROL BLOCKED — chưa có telemetry NED mới trong "
+            f"{TELEMETRY_STALE_TIMEOUT_S:g} giây gần nhất."
+        )
+        return False
 
     def _append_log(self, message):
         timestamp = datetime.now().strftime("%H:%M:%S")
@@ -857,6 +1002,8 @@ class UavPage(QWidget):
         self._refresh_controls()
 
     def _validate_current_mission(self):
+        if not self._require_fresh_telemetry():
+            return
         if not self._mission_definition or not self._action_list_built:
             QMessageBox.information(self, "Validate", "Hãy Load Mission và Build actions trước.")
             return
@@ -904,6 +1051,8 @@ class UavPage(QWidget):
         return snapshot
 
     def _upload_mission(self):
+        if not self._require_fresh_telemetry():
+            return
         if not self._mission_plan_ready or not self._mission_validated:
             QMessageBox.information(
                 self, "Upload Mission", "Tạo MissionPlan và Validate thành công trước."
@@ -947,6 +1096,9 @@ class UavPage(QWidget):
             if answer != QMessageBox.Yes:
                 return
 
+        if not self._require_fresh_telemetry():
+            return
+
         self._pending_upload_signature = self._current_mission_signature()
         self._mission_uploaded = False
         self.mission_upload_status_label.setText("Upload: đang gửi MissionPlan lên PX4…")
@@ -956,6 +1108,8 @@ class UavPage(QWidget):
         self._refresh_controls()
 
     def _confirm_execute_mission(self):
+        if not self._require_fresh_telemetry():
+            return
         if not self._mission_uploaded:
             QMessageBox.warning(
                 self, "Mission chưa Upload", "Không thể chạy Mission trước khi Upload thành công."
@@ -982,7 +1136,7 @@ class UavPage(QWidget):
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
-        if answer == QMessageBox.Yes:
+        if answer == QMessageBox.Yes and self._require_fresh_telemetry():
             self.drone_client.start_mission(
                 deepcopy(self._mission_definition),
                 self._current_mission_signature(),
@@ -1050,24 +1204,27 @@ class UavPage(QWidget):
 
     def _refresh_controls(self):
         connected = self._connected
+        telemetry_ready = self._has_fresh_telemetry()
+        control_ready = telemetry_ready and self._sitl_control_confirmed
         self.connect_button.setEnabled(not connected and not self._connecting)
         self.disconnect_button.setEnabled(connected)
+        self.sitl_control_checkbox.setEnabled(connected)
         for button in (
                 self.arm_button, self.disarm_button, self.takeoff_button,
                 self.hold_button, self.rtl_button, self.land_button,
                 self.pause_mission_button, self.resume_mission_button):
-            button.setEnabled(connected)
+            button.setEnabled(control_ready)
 
         loaded = self._mission_definition is not None
         self.build_actions_button.setEnabled(loaded)
         actions_built = loaded and self._action_list_built
         self.create_plan_button.setEnabled(actions_built)
-        self.validate_mission_button.setEnabled(actions_built and connected)
+        self.validate_mission_button.setEnabled(actions_built and telemetry_ready)
         self.upload_mission_button.setEnabled(
-            self._mission_plan_ready and self._mission_validated and connected
+            self._mission_plan_ready and self._mission_validated and control_ready
         )
         self.execute_mission_button.setEnabled(
-            self._mission_uploaded and connected
+            self._mission_uploaded and control_ready
         )
         self.apply_defaults_button.setEnabled(loaded)
         self.save_waypoint_button.setEnabled(

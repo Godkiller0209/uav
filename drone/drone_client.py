@@ -1,17 +1,22 @@
 """Kết nối MAVSDK 4.x trong event loop riêng, không chặn vòng lặp Qt."""
 
 import asyncio
+from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 import math
 import time
+from threading import Lock
 
 from PyQt5.QtCore import QThread, pyqtSignal
+
+from drone.vehicle_state import PositionSource, VehicleState
 
 
 DEFAULT_CONNECTION_URI = "udpin://0.0.0.0:14540"
 SYSTEM_DISCOVERY_TIMEOUT_S = 15.0
 TELEMETRY_STALE_TIMEOUT_S = 5.0
 REQUIRED_MAVSDK_VERSION = "4.0.6"
+MAX_MANUAL_TAKEOFF_ALTITUDE_M = 20.0
 
 
 class DroneClient(QThread):
@@ -28,12 +33,14 @@ class DroneClient(QThread):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._loop = None
+        self._stop_requested = False
         self._mavsdk = None
         self._drone = None
         self._action = None
         self._telemetry = None
         self._mission = None
         self._connected = False
+        self._connected_at_monotonic = None
         self._tasks = set()
         self._uploaded_signature = None
         self._prepared_mission_plan = None
@@ -42,19 +49,34 @@ class DroneClient(QThread):
         self._mission_paused = False
         self._last_mission_progress = None
         self._operation_busy = False
-        self._latest = {
-            "connected": False,
-            "armed": False,
-            "in_air": False,
-        }
-        self._last_telemetry_at = None
+        self._latest = {"connected": False}
+        self._last_navigation_at = None
+        self._last_navigation_timestamp_utc = None
         self._disconnect_reported = False
+        self._control_state_lock = Lock()
+        self._sitl_control_authorized = False
+        self._position_source = PositionSource.UNKNOWN
+
+    def start(self, *args, **kwargs):
+        self._stop_requested = False
+        super().start(*args, **kwargs)
 
     def run(self):
         loop = asyncio.new_event_loop()
         self._loop = loop
         asyncio.set_event_loop(loop)
         self.ready.emit()
+
+        # Cross-thread callbacks scheduled by run_coroutine_threadsafe() must
+        # be serviced promptly even on Qt platforms where the selector's
+        # socketpair wakeup is not delivered reliably from another thread.
+        def check_stop_request():
+            if self._stop_requested:
+                loop.stop()
+            else:
+                loop.call_later(0.05, check_stop_request)
+
+        loop.call_soon(check_stop_request)
         loop.run_forever()
 
         pending = asyncio.all_tasks(loop)
@@ -68,6 +90,7 @@ class DroneClient(QThread):
         self._loop = None
 
     def connect_drone(self, connection_uri):
+        self.set_sitl_control_authorized(False)
         self._submit(self._connect(connection_uri.strip()))
 
     def disconnect_drone(self):
@@ -79,8 +102,43 @@ class DroneClient(QThread):
     def disarm(self):
         self._submit(self._disarm())
 
-    def takeoff(self, altitude_m, speed_m_s):
-        self._submit(self._takeoff(altitude_m, speed_m_s))
+    def takeoff(self, altitude_m):
+        self._submit(self._takeoff(altitude_m))
+
+    def set_sitl_control_authorized(self, authorized):
+        """Set explicit operator confirmation that this connection is SITL."""
+        authorized = bool(authorized)
+        with self._control_state_lock:
+            self._sitl_control_authorized = authorized
+            self._position_source = (
+                PositionSource.PX4_SITL
+                if authorized
+                else PositionSource.UNKNOWN
+            )
+
+    def _assert_sitl_control_authorized(self):
+        with self._control_state_lock:
+            authorized = self._sitl_control_authorized
+        if not authorized:
+            raise RuntimeError(
+                "Lệnh bị khóa. Hãy xác nhận kết nối hiện tại là PX4 SITL + Gazebo, "
+                "không phải UAV thật."
+            )
+
+    async def _require_live_telemetry(self):
+        self._assert_sitl_control_authorized()
+        if not self._connected or self._telemetry is None or self._drone is None:
+            raise RuntimeError("UAV chưa kết nối.")
+        if not await self._maybe_await(self._drone.is_connected()):
+            raise RuntimeError("Mất kết nối heartbeat với autopilot.")
+        if (
+            self._last_navigation_at is None
+            or time.monotonic() - self._last_navigation_at
+            > TELEMETRY_STALE_TIMEOUT_S
+        ):
+            raise RuntimeError(
+                "Telemetry vị trí/vận tốc đã stale; lệnh điều khiển bị khóa."
+            )
 
     def hold(self):
         self._submit(self._hold())
@@ -109,8 +167,8 @@ class DroneClient(QThread):
         self._submit(self._resume_mission())
 
     def stop_worker(self):
-        if self._loop is not None and self.isRunning():
-            self._loop.call_soon_threadsafe(self._loop.stop)
+        self._stop_requested = True
+        if self.isRunning():
             self.wait(3000)
 
     def _submit(self, coroutine):
@@ -164,6 +222,7 @@ class DroneClient(QThread):
             )
             return
 
+        mavsdk = None
         try:
             configuration = Configuration.create_with_component_type(
                 ComponentType.GROUND_STATION
@@ -177,7 +236,18 @@ class DroneClient(QThread):
                     f"Không tìm thấy autopilot sau {SYSTEM_DISCOVERY_TIMEOUT_S:g} giây. "
                     "Kiểm tra PX4 SITL và Connection URI.",
                 )
+                mavsdk.destroy()
                 return
+
+            system_id = None
+            get_system_id = getattr(drone, "get_system_id", None)
+            if callable(get_system_id):
+                try:
+                    system_id = int(await self._maybe_await(get_system_id()))
+                except Exception as error:
+                    self.log_message.emit(
+                        f"UAV 1: Không đọc được System ID: {error}"
+                    )
 
             self._mavsdk = mavsdk
             self._drone = drone
@@ -190,8 +260,15 @@ class DroneClient(QThread):
             self._mission_running = False
             self._mission_paused = False
             self._last_mission_progress = None
-            self._last_telemetry_at = time.monotonic()
-            self._latest = {"connected": True, "armed": False, "in_air": False}
+            self._connected_at_monotonic = time.monotonic()
+            self._last_navigation_at = None
+            self._last_navigation_timestamp_utc = None
+            self._latest = {
+                "connected": True,
+                "system_id": system_id,
+                "armed": None,
+                "in_air": None,
+            }
 
             self.connection_changed.emit(
                 True, f"Đã phát hiện autopilot qua {connection_uri}."
@@ -200,6 +277,7 @@ class DroneClient(QThread):
             self.log_message.emit(
                 f"UAV 1: MAVSDK {installed_version} native asyncio API."
             )
+            self._publish_latest()
             self._start_background_task(self._monitor_telemetry())
             self._start_background_task(self._monitor_connection())
             self._start_background_task(self._monitor_status_text())
@@ -208,6 +286,8 @@ class DroneClient(QThread):
             self.connection_changed.emit(False, f"Kết nối thất bại: {error}")
             self.log_message.emit(f"UAV 1: CONNECTION ERROR — {error}")
             self._connected = False
+            if mavsdk is not None:
+                mavsdk.destroy()
             self._mavsdk = None
             self._drone = None
             self._action = None
@@ -227,29 +307,33 @@ class DroneClient(QThread):
 
         async def stream_position():
             async for value in telemetry.subscribe_position():
-                self._last_telemetry_at = time.monotonic()
                 await self._publish_position(value)
 
-        async def stream_velocity():
+        async def stream_position_velocity_ned():
+            subscribe = getattr(telemetry, "subscribe_position_velocity_ned", None)
+            if callable(subscribe):
+                async for value in subscribe():
+                    self._record_navigation_sample()
+                    self._apply_position_velocity_ned(value)
+                return
+
+            # Fallback cho MAVSDK không có combined stream. MAVSDK 4.0.6
+            # hiện tại có API position_velocity_ned đã được kiểm tra.
+            self.log_message.emit(
+                "UAV 1: MAVSDK không có position_velocity_ned; dùng velocity_ned."
+            )
             async for value in telemetry.subscribe_velocity_ned():
-                self._last_telemetry_at = time.monotonic()
-                self._latest["ground_speed_m_s"] = math.sqrt(
-                    value.north_m_s ** 2
-                    + value.east_m_s ** 2
-                    + value.down_m_s ** 2
-                )
-                self._publish_latest()
+                self._record_navigation_sample()
+                self._apply_velocity_ned(value)
 
         async def stream_battery():
             async for value in telemetry.subscribe_battery():
-                self._last_telemetry_at = time.monotonic()
                 # MAVSDK Telemetry reports this field on a 0..100 scale.
                 self._latest["battery_percent"] = value.remaining_percent
                 self._publish_latest()
 
         async def stream_armed():
             async for value in telemetry.subscribe_armed():
-                self._last_telemetry_at = time.monotonic()
                 was_armed = self._latest.get("armed")
                 self._latest["armed"] = bool(value)
                 if bool(value) != was_armed:
@@ -259,7 +343,6 @@ class DroneClient(QThread):
 
         async def stream_in_air():
             async for value in telemetry.subscribe_in_air():
-                self._last_telemetry_at = time.monotonic()
                 was_in_air = self._latest.get("in_air")
                 self._latest["in_air"] = bool(value)
                 if bool(value) and not was_in_air:
@@ -270,7 +353,6 @@ class DroneClient(QThread):
 
         async def stream_flight_mode():
             async for value in telemetry.subscribe_flight_mode():
-                self._last_telemetry_at = time.monotonic()
                 mode = getattr(value, "name", str(value))
                 previous = self._latest.get("flight_mode")
                 self._latest["flight_mode"] = mode
@@ -285,7 +367,6 @@ class DroneClient(QThread):
 
         async def stream_gps():
             async for value in telemetry.subscribe_gps_info():
-                self._last_telemetry_at = time.monotonic()
                 self._latest["gps_fix"] = getattr(
                     value.fix_type, "name", str(value.fix_type)
                 )
@@ -294,7 +375,6 @@ class DroneClient(QThread):
 
         async def stream_health():
             async for value in telemetry.subscribe_health():
-                self._last_telemetry_at = time.monotonic()
                 self._latest["health_global_ok"] = bool(
                     value.is_global_position_ok
                 )
@@ -304,13 +384,11 @@ class DroneClient(QThread):
 
         async def stream_heading():
             async for value in telemetry.subscribe_heading():
-                self._last_telemetry_at = time.monotonic()
                 self._latest["heading_deg"] = value.heading_deg
                 self._publish_latest()
 
         async def stream_home():
             async for value in telemetry.subscribe_home():
-                self._last_telemetry_at = time.monotonic()
                 self._latest["home_lat"] = value.latitude_deg
                 self._latest["home_lon"] = value.longitude_deg
                 self._latest["home_absolute_altitude_m"] = value.absolute_altitude_m
@@ -318,7 +396,7 @@ class DroneClient(QThread):
 
         streams = (
             stream_position,
-            stream_velocity,
+            stream_position_velocity_ned,
             stream_battery,
             stream_armed,
             stream_in_air,
@@ -347,15 +425,71 @@ class DroneClient(QThread):
         })
         self._publish_latest()
 
+    def _record_navigation_sample(self):
+        self._last_navigation_at = time.monotonic()
+        self._last_navigation_timestamp_utc = (
+            datetime.now(timezone.utc)
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z")
+        )
+
+    def _apply_position_velocity_ned(self, value):
+        position = getattr(value, "position", None)
+        velocity = getattr(value, "velocity", None)
+        if position is not None:
+            self._latest.update({
+                "position_north_m": position.north_m,
+                "position_east_m": position.east_m,
+                "position_down_m": position.down_m,
+            })
+        if velocity is not None:
+            self._apply_velocity_ned(velocity, publish=False)
+        self._publish_latest()
+
+    def _apply_velocity_ned(self, value, publish=True):
+        north = value.north_m_s
+        east = value.east_m_s
+        down = value.down_m_s
+        self._latest.update({
+            "velocity_north_m_s": north,
+            "velocity_east_m_s": east,
+            "velocity_down_m_s": down,
+            "ground_speed_m_s": math.sqrt(north ** 2 + east ** 2 + down ** 2),
+        })
+        if publish:
+            self._publish_latest()
+
+    def _build_vehicle_state_snapshot(self, now_monotonic=None):
+        now = time.monotonic() if now_monotonic is None else now_monotonic
+        freshness_origin = (
+            self._last_navigation_at
+            if self._last_navigation_at is not None
+            else self._connected_at_monotonic
+        )
+        age = (
+            None
+            if freshness_origin is None
+            else max(0.0, now - freshness_origin)
+        )
+        values = dict(self._latest)
+        with self._control_state_lock:
+            source_type = self._position_source.value
+        values.update({
+            "connected": self._connected,
+            "source_type": source_type,
+            "timestamp_utc": self._last_navigation_timestamp_utc,
+            "telemetry_age_s": age,
+            "telemetry_stale": (
+                not self._connected
+                or self._last_navigation_at is None
+                or age is None
+                or age > TELEMETRY_STALE_TIMEOUT_S
+            ),
+        })
+        return VehicleState.from_mapping(values).to_dict()
+
     def _publish_latest(self):
-        snapshot = {}
-        for key, value in self._latest.items():
-            if isinstance(value, float) and not math.isfinite(value):
-                snapshot[key] = None
-            else:
-                snapshot[key] = value
-        snapshot["connected"] = self._connected
-        self.telemetry_updated.emit(snapshot)
+        self.telemetry_updated.emit(self._build_vehicle_state_snapshot())
 
     async def _monitor_connection(self):
         drone = self._drone
@@ -365,10 +499,14 @@ class DroneClient(QThread):
             except Exception:
                 connected = False
 
+            freshness_origin = (
+                self._last_navigation_at
+                if self._last_navigation_at is not None
+                else self._connected_at_monotonic
+            )
             stale = (
-                self._last_telemetry_at is not None
-                and time.monotonic() - self._last_telemetry_at
-                > TELEMETRY_STALE_TIMEOUT_S
+                freshness_origin is None
+                or time.monotonic() - freshness_origin > TELEMETRY_STALE_TIMEOUT_S
             )
             if not connected or stale:
                 reason = (
@@ -474,10 +612,7 @@ class DroneClient(QThread):
             )
 
     async def _read_safety_state(self):
-        if not self._connected or self._telemetry is None:
-            raise RuntimeError("UAV chưa kết nối.")
-        if not await self._maybe_await(self._drone.is_connected()):
-            raise RuntimeError("Mất kết nối heartbeat với autopilot.")
+        await self._require_live_telemetry()
 
         health = await self._telemetry.health()
         gps_info = await self._telemetry.gps_info()
@@ -575,8 +710,7 @@ class DroneClient(QThread):
         await self._run_operation("Disarm", self._disarm_impl)
 
     async def _disarm_impl(self):
-        if not self._connected:
-            raise RuntimeError("UAV chưa kết nối.")
+        await self._require_live_telemetry()
         if await self._telemetry.in_air():
             raise RuntimeError("Không cho phép Disarm khi UAV đang bay.")
         if not await self._telemetry.armed():
@@ -585,12 +719,12 @@ class DroneClient(QThread):
         await self._wait_for_state("armed", False, 8.0)
         return "UAV đã Disarmed; telemetry xác nhận đang ở mặt đất."
 
-    async def _takeoff(self, altitude_m, speed_m_s):
+    async def _takeoff(self, altitude_m):
         await self._run_operation(
-            "Takeoff", lambda: self._takeoff_impl(altitude_m, speed_m_s)
+            "Takeoff", lambda: self._takeoff_impl(altitude_m)
         )
 
-    async def _takeoff_impl(self, altitude_m, speed_m_s):
+    async def _takeoff_impl(self, altitude_m):
         state = await self._read_safety_state()
         await self._require_mission_multicopter()
         if state["in_air"]:
@@ -599,22 +733,29 @@ class DroneClient(QThread):
             raise RuntimeError("Hãy Arm UAV trước khi yêu cầu Takeoff.")
         if not await self._telemetry.health_all_ok():
             raise RuntimeError("PX4 health checks chưa đạt; Takeoff bị từ chối.")
-        if not math.isfinite(altitude_m) or not 1.0 <= altitude_m <= 120.0:
-            raise ValueError("Độ cao Takeoff phải nằm trong khoảng 1–120 m.")
-        if not math.isfinite(speed_m_s) or not 0.5 <= speed_m_s <= 15.0:
-            raise ValueError("Tốc độ đặt tối đa phải nằm trong khoảng 0.5–15 m/s.")
+        if (
+            not math.isfinite(altitude_m)
+            or not 1.0 <= altitude_m <= MAX_MANUAL_TAKEOFF_ALTITUDE_M
+        ):
+            raise ValueError(
+                "Độ cao Takeoff thủ công phải nằm trong khoảng 1–"
+                f"{MAX_MANUAL_TAKEOFF_ALTITUDE_M:g} m trên SITL."
+            )
 
         await self._action.set_takeoff_altitude(float(altitude_m))
-        await self._action.set_maximum_speed(float(speed_m_s))
         await self._action.takeoff()
         await self._wait_for_state("in_air", True, 30.0)
-        return f"Takeoff telemetry đã xác nhận; độ cao đặt {altitude_m:g} m."
+        return (
+            "PX4 đã nhận Takeoff và telemetry xác nhận UAV rời mặt đất; "
+            f"độ cao mục tiêu {altitude_m:g} m. Tốc độ do PX4 điều khiển."
+        )
 
     async def _hold(self):
         await self._run_operation("Hold", self._hold_impl)
 
     async def _hold_impl(self):
-        if not self._connected or not await self._telemetry.in_air():
+        await self._require_live_telemetry()
+        if not await self._telemetry.in_air():
             raise RuntimeError("Hold thủ công chỉ khả dụng khi UAV đang bay.")
         await self._action.hold()
         return "PX4 đã chấp nhận lệnh Hold; đây không phải Pause Mission."
@@ -633,7 +774,8 @@ class DroneClient(QThread):
         await self._run_operation("Land", self._land_impl)
 
     async def _land_impl(self):
-        if not self._connected or not await self._telemetry.in_air():
+        await self._require_live_telemetry()
+        if not await self._telemetry.in_air():
             raise RuntimeError("Land chỉ được gửi khi UAV đang bay.")
         await self._action.land()
         return "PX4 đã chấp nhận lệnh Land tại vị trí hiện tại."
@@ -705,7 +847,9 @@ class DroneClient(QThread):
                 f"{len(mission_definition['waypoints'])} MissionItem; chưa Upload."
             )
 
-        await self._run_operation("Create MissionPlan", create)
+        await self._run_operation(
+            "Create MissionPlan", create, requires_sitl=False
+        )
 
     async def _start_mission(self, mission_definition, signature):
         async def start():
@@ -770,7 +914,8 @@ class DroneClient(QThread):
 
     async def _pause_mission(self):
         async def pause():
-            if not self._connected or not self._mission_running:
+            await self._require_live_telemetry()
+            if not self._mission_running:
                 raise RuntimeError("Không có Mission đang chạy để Pause.")
             await self._mission.pause_mission()
             self._mission_running = False
@@ -793,11 +938,22 @@ class DroneClient(QThread):
 
         await self._run_operation("Resume Mission", resume)
 
-    async def _run_operation(self, name, operation):
+    async def _run_operation(self, name, operation, requires_sitl=True):
         if self._operation_busy:
             message = "Một lệnh MAVSDK khác đang được xử lý; hãy đợi kết quả."
             self.operation_finished.emit(name, False, message)
             return
+
+        if requires_sitl:
+            try:
+                self._assert_sitl_control_authorized()
+            except RuntimeError as error:
+                message = str(error)
+                self.log_message.emit(
+                    f"UAV 1: {name.upper()} BLOCKED — {message}"
+                )
+                self.operation_finished.emit(name, False, message)
+                return
 
         self._operation_busy = True
         self.log_message.emit(f"UAV 1: {name.upper()} — đang kiểm tra trạng thái.")
@@ -829,11 +985,13 @@ class DroneClient(QThread):
             return
         self._disconnect_reported = True
         self._connected = False
+        self.set_sitl_control_authorized(False)
         self._uploaded_signature = None
         self._mission_running = False
         self._mission_paused = False
-        self._latest = {"connected": False, "armed": None, "in_air": None}
-        self.telemetry_updated.emit(dict(self._latest))
+        # Giữ mẫu nhận gần nhất nhưng đánh dấu disconnected/stale để UI không
+        # biến dữ liệu cuối thành một phép đo mới hoặc xóa mất chẩn đoán hữu ích.
+        self._publish_latest()
         self.connection_changed.emit(False, reason)
         self.mission_state_changed.emit(
             "Trạng thái Mission chưa rõ do mất kết nối; không tự động tiếp tục."
@@ -843,6 +1001,14 @@ class DroneClient(QThread):
         for task in tuple(self._tasks):
             if task is not current_task:
                 task.cancel()
+        mavsdk = self._mavsdk
+        self._mavsdk = None
+        self._drone = None
+        self._action = None
+        self._telemetry = None
+        self._mission = None
+        if mavsdk is not None:
+            mavsdk.destroy()
 
     async def _disconnect(self):
         if not self._connected:
