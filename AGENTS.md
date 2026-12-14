@@ -6,11 +6,11 @@ Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinea
 
 - Branch mục tiêu: bam-quy-dao.
 - Phase 0: audit đã xong. Sơ đồ, schema và giới hạn nằm trong docs/architecture_uav_control.md. App đầy đủ chưa được xác minh trong môi trường sandbox do QtWebEngine/OpenGL; không ghi là GUI runtime đã đạt.
-- Phase 1: đang làm. Ảnh SITL xác nhận Connect và telemetry Fresh; còn thiếu kiểm tra Disconnect/reconnect và trạng thái stale khi ngắt.
+- Phase 1: hoàn thành theo xác nhận của người dùng trên SITL: Connect, telemetry Fresh, Disconnect → stale/source `UNKNOWN`, reconnect và Fresh trở lại.
 - Phase 2: hoàn thành theo xác nhận của người dùng sau khi kiểm thử action trên PX4 SITL. Mock tests cũng đạt; không suy rộng thành xác nhận các chức năng ngoài phạm vi phase.
-- Phase 3: đã triển khai coordinate conversion và Gazebo Sim world có gốc GPS Hồ Gươm; kiểm thử tự động offline đạt. Còn chờ người dùng chạy world trên checkout PX4 của họ.
+- Phase 3: hoàn thành theo xác nhận của người dùng: SITL GPS/NED/Fresh/source, Disconnect/source reset, reconnect và 11 coordinate tests đều đạt. PX4 vẫn báo `Yaw estimate error`; chưa kiểm thử bay và không Arm/Takeoff khi cảnh báo còn.
 - Phase 4–10: chưa bắt đầu.
-- Lần kiểm tra gần nhất: xem báo cáo Phase 3 ở cuối file; Phase 1 vẫn chờ xác nhận disconnect/reconnect và telemetry stale sau khi ngắt.
+- Lần kiểm tra gần nhất: người dùng xác nhận toàn bộ bước Phase 3 đạt; xem báo cáo cuối file. PX4 yaw preflight warning được theo dõi riêng, không thuộc nghiệm thu coordinate conversion.
 
 ## Kiến trúc đang có
 
@@ -41,21 +41,13 @@ Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinea
 
 **Bạn kiểm tra:** xem sơ đồ module, đường dẫn dữ liệu và danh sách việc còn thiếu trong báo cáo audit. App đầy đủ chưa chạy được trong sandbox; đây là giới hạn đã ghi, không phải xác nhận GUI chạy thành công.
 
-### Phase 1 — PX4 SITL connection và telemetry · ĐANG LÀM
+### Phase 1 — PX4 SITL connection và telemetry · HOÀN THÀNH THEO XÁC NHẬN NGƯỜI DÙNG
 
 **Đã có:** connect/disconnect, timeout/reconnect, VehicleState có timestamp/freshness, telemetry GPS/độ cao, NED velocity, health, heading, battery và System ID; GUI nhận dữ liệu bằng Qt signals.
 
-**Còn thiếu để kết thúc phase:** xác nhận các luồng trên với PX4 SITL/Gazebo thật; mock tests không thay thế bước này.
+**Kết quả SITL:** người dùng xác nhận đã thử Connect và telemetry Fresh; Disconnect đưa trạng thái telemetry về stale, source về `UNKNOWN` và khóa action; reconnect hoạt động và telemetry Fresh trở lại. Phase này không yêu cầu bay theo tuyến.
 
-**Đã kiểm thử theo ảnh người dùng gửi:** kết nối PX4 SITL thành công; telemetry Fresh hiển thị GPS, local NED, vận tốc, pin, health và System ID. Chưa có bằng chứng Disconnect/reconnect hoặc stale sau khi ngắt.
-
-**Bạn kiểm thử:**
-1. Khởi động PX4 SITL/Gazebo bằng make px4_sitl gz_x500 từ source tree PX4.
-2. Mở ứng dụng, kết nối URI mặc định udpin://0.0.0.0:14540.
-3. Kiểm tra trạng thái kết nối và telemetry hiện dữ liệu, chuyển từ stale sang fresh. Nếu model đang di chuyển, xác nhận vị trí/vận tốc cập nhật.
-4. Disconnect rồi Connect lại; xác nhận GUI không treo và trạng thái stale/ngắt kết nối hiển thị đúng.
-
-**Đạt khi:** connect, telemetry, stale và reconnect được xác nhận trên SITL. Không cần bay theo tuyến ở phase này.
+**Đạt:** connect, telemetry, stale, disconnect/reconnect đã được người dùng xác nhận trên SITL. Không thử UAV thật.
 
 ### Phase 2 — Lệnh cơ bản và safety · HOÀN THÀNH THEO XÁC NHẬN NGƯỜI DÙNG
 
@@ -69,17 +61,21 @@ Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinea
 
 **Đã triển khai:** `trajectory_planning/coordinate_transform.py` định nghĩa origin `SIM_HOME`, `VEHICLE_START`, `FIXED_MAP_ORIGIN`; chuyển WGS84 GPS↔local NED bằng phép chiếu equirectangular cục bộ; đổi ENU↔NED và planner XY (X=East, Y=North)↔NED. GPS altitude và origin dùng altitude tuyệt đối AMSL; NED Down dương hướng xuống. `VehicleState` có nhãn nguồn; UI hiển thị `UNKNOWN` hoặc `PX4_SITL` theo xác nhận SITL tường minh. Nhãn này là khai báo của người vận hành, không phải tự nhận dạng autopilot; REAL mode chưa được mở.
 
-Gazebo Sim hiện đại lấy vị trí địa lý từ `<spherical_coordinates>` trong SDF world. Tạo `simulation/worlds/uav_sar_ho_guom.sdf` với WGS84/ENU, gốc 21.0285°N, 105.8542°E, elevation 10 m và `scripts/start_sitl_ho_guom.sh` để nạp world riêng từ resource path. World chỉ có mặt đất phẳng; tọa độ gốc đặt ở Hà Nội nhưng cảnh 3D không phải bản đồ Hà Nội. PX4 checkout/version của người dùng không có trong workspace nên tích hợp Gazebo chưa được chạy ở đây.
+Gazebo Sim hiện đại lấy vị trí địa lý từ `<spherical_coordinates>` trong SDF world. Tạo `simulation/worlds/uav_sar_ho_guom.sdf` với WGS84/ENU, gốc 21.0285°N, 105.8542°E, elevation 10 m và khai báo các system plugins Physics, UserCommands, SceneBroadcaster, IMU, AirPressure, NavSat, Sensors theo world PX4 hiện có. Launcher chạy Gazebo server riêng với SDF này rồi chạy PX4 ở standalone mode; cách này cần thiết vì PX4 init dùng đường dẫn tuyệt đối trong `PX4_GZ_WORLDS` từ checkout của nó. World chỉ có mặt đất phẳng; tọa độ gốc đặt ở Hà Nội nhưng cảnh 3D không phải bản đồ Hà Nội. Người dùng đã chạy lại SITL sau khi sửa launcher và xác nhận telemetry.
 
-**Kiểm thử tự động:** `tests/test_coordinate_transform.py` kiểm tra gốc (0,0), dấu Bắc/Đông/Down, round-trip, đổi ENU/NED, planner XY, origin modes và world georeference. Chi tiết cập nhật ở báo cáo Phase 3 cuối file.
+**Kiểm thử tự động:** `tests/test_coordinate_transform.py` kiểm tra gốc (0,0), dấu Bắc/Đông/Down, round-trip, đổi ENU/NED, planner XY, origin modes, world georeference và các Gazebo systems cần cho tạo model/cảm biến.
 
-**Bạn kiểm thử trên SITL:**
-1. Dừng phiên PX4/Gazebo hiện tại.
-2. Chạy `bash scripts/start_sitl_ho_guom.sh /path/to/PX4-Autopilot` với checkout PX4 Gazebo Sim hiện đại.
-3. Mở ứng dụng, kết nối như thường lệ, xác nhận GPS gần 21.0285, 105.8542; độ cao tuyệt đối gần elevation 10 m (có thể lệch theo model/sensor). Xác nhận `Nguồn vị trí` đổi từ `UNKNOWN` sang `PX4_SITL` sau khi đánh dấu kết nối SITL.
-4. Ngắt kết nối và xác nhận source trở về `UNKNOWN`. Chạy `python -m unittest tests.test_coordinate_transform -v` để xem kiểm thử offline.
+**Kết quả SITL theo ảnh người dùng:** GPS `21.0284978, 105.8542009`, độ cao tuyệt đối `10.9 m`, tương đối `0.2 m`, local NED `N=-0.3, E=0.3, D=-1.7 m`; GPS `FIX_3D`, 10 vệ tinh, global/local/Home OK, telemetry Fresh và source `PX4_SITL`. Đây xác nhận luồng world→PX4→MAVSDK→GUI đang hoạt động.
 
-**Đạt khi:** custom world khởi động, GPS/home SITL nằm quanh gốc đã khai báo, UI gắn nhãn PX4_SITL chỉ sau xác nhận, và kiểm thử chuyển hệ tọa độ đạt. Chưa dùng phép đổi này để điều khiển bay; Phase 4 mới nối quỹ đạo vào frame chung.
+**Kết quả bổ sung của người dùng:** đã xác nhận Disconnect đưa source về `UNKNOWN`/stale, reconnect trở lại Fresh, source giữ `UNKNOWN` cho đến khi xác nhận SITL rồi đổi thành `PX4_SITL`; 11 coordinate tests đều đạt. PX4 báo `Preflight Fail: Yaw estimate error`; đây là cảnh báo riêng về khả năng bay, không phủ định nghiệm thu coordinate telemetry. Không Arm/Takeoff khi còn cảnh báo.
+
+**Các bước người dùng đã thực hiện trên SITL:**
+1. Dừng phiên PX4/Gazebo cũ và chạy `bash scripts/start_sitl_ho_guom.sh /home/god/PX4-Autopilot`.
+2. Kết nối GUI, xác nhận GPS gần 21.0285, 105.8542, telemetry Fresh, GPS/Home health đạt và source chuyển sang `PX4_SITL` sau xác nhận.
+3. Disconnect, xác nhận telemetry stale, source trở về `UNKNOWN`, action bị khóa; reconnect và xác nhận Fresh trở lại.
+4. Chạy `python -m unittest tests.test_coordinate_transform -v`; người dùng xác nhận 11 tests đạt.
+
+**Đạt:** custom world khởi động, GPS/home SITL nằm quanh gốc đã khai báo, UI gắn nhãn PX4_SITL chỉ sau xác nhận, Disconnect/reconnect đổi source/freshness đúng, và kiểm thử chuyển hệ tọa độ đạt. Chưa dùng phép đổi này để điều khiển bay; Phase 4 mới nối quỹ đạo vào frame chung.
 
 ### Phase 4 — Nạp, kiểm tra và xem trước quỹ đạo
 
@@ -153,14 +149,22 @@ Khi phase kết thúc, báo cáo ngắn theo các mục:
 
 Không đánh dấu phase hoàn thành nếu chưa có kết quả kiểm tra tương ứng. Nếu cần thao tác của người dùng, hoàn tất code và kiểm tra tự động trước rồi nêu chính xác thao tác còn thiếu.
 
-### Báo cáo thực thi Phase 3 · 2026-12-12
+### Báo cáo thực thi Phase 3 · 2026-12-14
 
 **Đã làm:** thêm `trajectory_planning/coordinate_transform.py`, `simulation/worlds/uav_sar_ho_guom.sdf` và `scripts/start_sitl_ho_guom.sh`; bổ sung `PositionSource`/nhãn nguồn vị trí vào `VehicleState`, `DroneClient` và telemetry GUI; cập nhật README và tài liệu kiến trúc. Không thêm dependency, không sửa planner/trajectory JSON và chưa viết code điều khiển.
 
-**Kiểm tra offline:** `.venv/bin/python -m unittest discover -s tests -v` đạt 52 tests; `compileall`, `bash -n`, parse SDF XML và `git diff --check` đều đạt. Chưa chạy Gazebo/PX4 vì checkout PX4 không nằm trong workspace.
+**Kiểm tra:** `.venv/bin/python -m unittest discover -s tests -v` đạt 53 tests; người dùng xác nhận riêng 11 coordinate tests đều đạt. `bash -n`, parse SDF XML, mock launcher (clock + create service, resource paths, cleanup) và `git diff --check` đều đạt. Người dùng cũng xác nhận SITL GPS/NED Fresh và toàn bộ kiểm tra ngắt/kết nối lại.
 
-**Bạn kiểm thử SITL:** dừng phiên hiện tại; chạy `bash scripts/start_sitl_ho_guom.sh /path/to/PX4-Autopilot`; kết nối ứng dụng và xem GPS gần 21.0285, 105.8542 cùng độ cao tuyệt đối gần 10 m. Xác nhận `Nguồn vị trí` chỉ hiện `PX4_SITL` sau khi bật SITL confirmation và trở về `UNKNOWN` sau disconnect. Nếu world không khởi động hoặc GPS vẫn ở Zurich, gửi log PX4/Gazebo và phiên bản PX4 để điều chỉnh launcher/world.
+**Kết quả người dùng xác nhận:** script khởi chạy được; GPS/Home gần 21.0285, 105.8542, telemetry Fresh; Disconnect chuyển source về `UNKNOWN`/stale và khóa action; reconnect hoạt động, source chỉ thành `PX4_SITL` sau xác nhận; 11 coordinate tests đạt.
 
-**Tiêu chí đạt:** custom world chạy bằng Gazebo Sim, telemetry GPS/home gần origin đã khai báo, nhãn source đổi đúng theo xác nhận và disconnect; 52 unit tests offline vẫn đạt.
+**Tiêu chí đạt:** custom world chạy bằng Gazebo Sim, telemetry GPS/home gần origin đã khai báo, nhãn source đổi đúng theo xác nhận và disconnect; 53 unit tests offline vẫn đạt. Người dùng xác nhận toàn bộ các mục này.
 
-**Còn thiếu:** người dùng chạy tích hợp Gazebo Sim trên checkout PX4 của mình. Phase 1 vẫn còn kiểm tra disconnect/reconnect và stale telemetry; Phase 4 chưa bắt đầu.
+**Còn thiếu:** Phase 1 và Phase 3 đã hoàn thành theo xác nhận SITL của người dùng. Phase 4 chưa bắt đầu. Preflight yaw estimate error cần được xử lý riêng trước bất kỳ lần bay SITL nào.
+
+### Sửa lỗi khởi chạy world tùy chỉnh · 2026-12-14
+
+Người dùng báo `gz_bridge` timeout. Đọc source PX4 checkout `/home/god/PX4-Autopilot`: init script source `build/.../gz_env.sh`, đặt `PX4_GZ_WORLDS` về `PX4-Autopilot/Tools/simulation/gz/worlds`, rồi nạp world bằng đường dẫn tuyệt đối `${PX4_GZ_WORLDS}/${PX4_GZ_WORLD}.sdf`. Vì file Hồ Gươm nằm trong repository dự án, chỉ thêm nó vào `GZ_SIM_RESOURCE_PATH` không đủ; Gazebo được gọi với SDF không tồn tại, nên world service không xuất hiện và bridge timeout. Cảnh báo Wayland/Qt riêng không giải thích việc thiếu world.
+
+Launcher được sửa để chạy `gz sim -s` trực tiếp với file SDF dự án, chờ topic clock của world xuất hiện, tùy chọn mở GUI, rồi khởi chạy PX4 với `PX4_GZ_STANDALONE=1`. Resource path chứa world dự án và model assets từ PX4; PX4 checkout không bị sửa. Mock binaries xác nhận thứ tự khởi chạy, biến môi trường và cleanup; cần chạy lại với Gazebo/PX4 thật để xác nhận tích hợp.
+
+Người dùng kiểm tra và ban đầu chỉ thấy `/world/uav_sar_ho_guom/clock`. Đối chiếu `simulation/worlds/uav_sar_ho_guom.sdf` với `Tools/simulation/gz/worlds/default.sdf` cho thấy world dự án thiếu các world system plugins; vì vậy world clock có nhưng không có NavSat/Sensors và dịch vụ `/world/uav_sar_ho_guom/create` để PX4 spawn model. Đã bổ sung các plugin từ world PX4 và sửa launcher đợi cả clock lẫn create service trước khi chạy PX4. Người dùng sau đó xác nhận topic sensor, GPS/NED Fresh, disconnect/reconnect và coordinate tests đều đạt. Mock/unit checks đạt; yaw preflight warning còn là vấn đề riêng trước khi bay.

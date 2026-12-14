@@ -123,6 +123,36 @@ class HoGuomGazeboWorldTests(unittest.TestCase):
         self.assertAlmostEqual(float(coordinates.findtext("longitude_deg")), 105.8542)
         self.assertAlmostEqual(float(coordinates.findtext("elevation")), 10.0)
 
+    def test_custom_world_includes_px4_entity_and_sensor_systems(self):
+        world_path = (
+            Path(__file__).resolve().parents[1]
+            / "simulation"
+            / "worlds"
+            / "uav_sar_ho_guom.sdf"
+        )
+        root = ET.parse(world_path).getroot()
+        plugins = {
+            plugin.get("name"): plugin.get("filename")
+            for plugin in root.findall("./world/plugin")
+        }
+
+        for system_name in (
+            "Physics",
+            "UserCommands",
+            "SceneBroadcaster",
+            "Imu",
+            "AirPressure",
+            "NavSat",
+            "Sensors",
+        ):
+            with self.subTest(system=system_name):
+                self.assertIn(f"gz::sim::systems::{system_name}", plugins)
+        self.assertEqual(
+            plugins["gz::sim::systems::UserCommands"],
+            "gz-sim-user-commands-system",
+        )
+        self.assertEqual(plugins["gz::sim::systems::NavSat"], "gz-sim-navsat-system")
+
 
 if __name__ == "__main__":
     unittest.main()

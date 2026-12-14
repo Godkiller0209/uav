@@ -224,10 +224,39 @@ function clearLiveUav() {
 function hasValidLiveUavPosition(telemetry) {
     return Boolean(
         telemetry
-        && telemetry.connected
+        && telemetry.connected === true
+        && telemetry.telemetry_stale === false
         && Number.isFinite(telemetry.lat)
         && Number.isFinite(telemetry.lon)
+        && telemetry.lat >= -90
+        && telemetry.lat <= 90
+        && telemetry.lon >= -180
+        && telemetry.lon <= 180
     );
+}
+
+function renderOfflineUavPosition() {
+    if (hasValidLiveUavPosition(liveUavTelemetry) || !uavPosition) {
+        if (uavMarker) {
+            map.removeLayer(uavMarker);
+            uavMarker = null;
+        }
+        return;
+    }
+
+    const position = [uavPosition.lat, uavPosition.lon];
+    if (!uavMarker) {
+        uavMarker = L.circleMarker(position, {
+            radius: 9,
+            color: '#1b5e20',
+            weight: 3,
+            fillColor: '#43a047',
+            fillOpacity: 1
+        }).addTo(map);
+    } else {
+        uavMarker.setLatLng(position);
+    }
+    uavMarker.bindTooltip('Điểm gốc giả lập (offline)');
 }
 
 function updateStartPositionButton() {
@@ -240,20 +269,20 @@ function updateStartPositionButton() {
         isChoosingUavPosition = false;
         button.disabled = true;
         button.classList.remove('mode-active');
-        button.textContent = '✓ GPS UAV thật đang dùng';
-        button.title = 'Điểm gốc tạo waypoint lấy từ GPS Telemetry hiện tại.';
-
-        if (uavMarker) {
-            map.removeLayer(uavMarker);
-            uavMarker = null;
-        }
-        uavPosition = null;
+        button.textContent = '✓ Đang dùng GPS UAV thật';
+        button.title = 'Chấm xanh dương là GPS Telemetry Fresh; điểm offline đã chọn được giữ riêng.';
+        renderOfflineUavPosition();
         return;
     }
 
     button.disabled = false;
-    button.textContent = '📍 Điểm gốc giả lập (offline)';
-    button.title = 'Chỉ dùng làm điểm gốc khi chưa có GPS Telemetry thật.';
+    button.textContent = uavPosition
+        ? '📍 Điểm gốc giả lập (offline) đã chọn'
+        : '📍 Điểm gốc giả lập (offline)';
+    button.title = liveUavTelemetry.connected
+        ? 'Telemetry chưa Fresh. Chấm xanh lá là điểm offline đã chọn; chờ GPS hoặc chọn điểm mới.'
+        : 'Chọn điểm offline để dùng làm gốc khi UAV chưa có GPS Telemetry Fresh.';
+    renderOfflineUavPosition();
 }
 
 function updateLiveUav(telemetry) {
@@ -265,10 +294,6 @@ function updateLiveUav(telemetry) {
 
     if (!hadLivePosition && hasLivePosition && routeStartSource === 'manual') {
         clearDisplayedRoute();
-        if (mapBridge) {
-            mapBridge.clear_saved_waypoints();
-            mapBridge.clear_saved_polygonal_spirals();
-        }
     }
 
     updateStartPositionButton();
@@ -294,26 +319,22 @@ function updateLiveUav(telemetry) {
         }
     }
 
-    const heading = Number.isFinite(liveUavTelemetry.heading_deg)
-        ? liveUavTelemetry.heading_deg
-        : 0;
-    const icon = L.divIcon({
-        className: 'live-uav-icon',
-        html: `<span style="transform: rotate(${heading}deg)">▲</span>`,
-        iconSize: [32, 32],
-        iconAnchor: [16, 16]
-    });
     if (!liveUavMarker) {
-        liveUavMarker = L.marker(position, { icon }).addTo(liveUavLayer);
+        liveUavMarker = L.circleMarker(position, {
+            radius: 10,
+            color: '#0d47a1',
+            weight: 3,
+            fillColor: '#42a5f5',
+            fillOpacity: 1
+        }).addTo(liveUavLayer);
     } else {
         liveUavMarker.setLatLng(position);
-        liveUavMarker.setIcon(icon);
     }
 
     const altitude = Number.isFinite(liveUavTelemetry.relative_altitude_m)
         ? `${liveUavTelemetry.relative_altitude_m.toFixed(1)} m` : '—';
     liveUavMarker.bindTooltip(
-        `UAV 1 · Telemetry thật<br>${liveUavTelemetry.lat.toFixed(7)}, `
+        `UAV 1 · GPS Telemetry Fresh<br>${liveUavTelemetry.lat.toFixed(7)}, `
         + `${liveUavTelemetry.lon.toFixed(7)}<br>Độ cao tương đối: ${altitude}`
     );
 }
@@ -324,19 +345,8 @@ function setUavPosition(latlng) {
         lon: Number(latlng.lng.toFixed(7))
     };
 
-    if (uavMarker) {
-        map.removeLayer(uavMarker);
-    }
-    uavMarker = L.circleMarker(
-        [uavPosition.lat, uavPosition.lon],
-        {
-            radius: 9,
-            color: '#1b5e20',
-            weight: 3,
-            fillColor: '#43a047',
-            fillOpacity: 1
-        }
-    ).bindTooltip('Điểm gốc giả lập (offline)').addTo(map);
+    renderOfflineUavPosition();
+    updateStartPositionButton();
     clearDisplayedRoute();
     if (mapBridge) {
         mapBridge.clear_saved_waypoints();
@@ -709,7 +719,7 @@ document.getElementById('generate-path').addEventListener('click', () => {
             mapBridge.generate_polygonal_spiral(
                 JSON.stringify(selectedArea),
                 spacing,
-                JSON.stringify(startPosition)
+                JSON.stringify(uavPosition)
             );
         });
         return;
@@ -738,7 +748,7 @@ document.getElementById('generate-path').addEventListener('click', () => {
         mapBridge.generate_coverage_path(
             JSON.stringify(areas),
             spacing,
-            JSON.stringify(startPosition)
+            JSON.stringify(uavPosition)
         );
     });
 });

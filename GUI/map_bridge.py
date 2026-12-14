@@ -93,6 +93,17 @@ class MapBridge(QObject):
     def latest_live_uav_telemetry(self):
         return json.dumps(self._live_uav_telemetry, ensure_ascii=False)
 
+    @staticmethod
+    def _has_fresh_live_position(telemetry):
+        """Chỉ dùng GPS của phiên đang kết nối và có telemetry navigation mới."""
+        return (
+            isinstance(telemetry, dict)
+            and telemetry.get("connected") is True
+            and telemetry.get("telemetry_stale") is False
+            and telemetry.get("lat") is not None
+            and telemetry.get("lon") is not None
+        )
+
     @pyqtSlot()
     def load_search_areas(self):
         areas_loaded_successfully = True
@@ -296,11 +307,7 @@ class MapBridge(QObject):
             })
 
             live_telemetry = self._live_uav_telemetry
-            has_live_position = (
-                live_telemetry.get("connected") is True
-                and live_telemetry.get("lat") is not None
-                and live_telemetry.get("lon") is not None
-            )
+            has_live_position = self._has_fresh_live_position(live_telemetry)
             if has_live_position:
                 uav_position = {
                     "lat": float(live_telemetry["lat"]),
@@ -312,9 +319,8 @@ class MapBridge(QObject):
                 uav_position = json.loads(uav_json)
                 if uav_position is None:
                     raise ValueError(
-                        "Chưa có GPS Telemetry UAV hoặc vị trí giả lập. "
-                        "Hãy kết nối UAV để lấy điểm gốc thật, hoặc chọn vị trí "
-                        "giả lập khi làm việc offline."
+                        "Chưa có GPS Telemetry Fresh hoặc điểm gốc giả lập. "
+                        "Hãy đợi GPS cập nhật hoặc chọn điểm gốc offline trên bản đồ."
                     )
                 self._validate_gps_point(uav_position, "Vị trí UAV giả lập")
                 uav_position = {
@@ -423,9 +429,7 @@ class MapBridge(QObject):
                 "areas": [area],
             })
             live_telemetry = self._live_uav_telemetry
-            if (live_telemetry.get("connected") is True
-                    and live_telemetry.get("lat") is not None
-                    and live_telemetry.get("lon") is not None):
+            if self._has_fresh_live_position(live_telemetry):
                 start_position = {
                     "lat": float(live_telemetry["lat"]),
                     "lon": float(live_telemetry["lon"]),
@@ -436,7 +440,8 @@ class MapBridge(QObject):
                 start_position = json.loads(uav_json)
                 if start_position is None:
                     raise ValueError(
-                        "Hãy kết nối UAV hoặc chọn điểm gốc giả lập trước khi tạo quỹ đạo."
+                        "Chưa có GPS Telemetry Fresh hoặc điểm gốc giả lập. "
+                        "Hãy đợi GPS cập nhật hoặc chọn điểm gốc offline trên bản đồ."
                     )
                 self._validate_gps_point(start_position, "Vị trí UAV giả lập")
                 start_position = {

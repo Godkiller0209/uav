@@ -27,10 +27,10 @@ luồng Mission cũ được giữ lại để tiếp tục dùng.
   System ID, timestamp UTC, tuổi dữ liệu và nhãn nguồn vị trí. UI đánh dấu
   stale và khóa các nút điều khiển khi chưa nhận mẫu mới hoặc telemetry quá 5 giây.
 - Phase 2 lệnh cơ bản/safety được người dùng xác nhận thành công trên SITL.
-- Phase 1: ảnh SITL xác nhận Connect và dữ liệu Fresh; Disconnect/reconnect
-  cùng stale sau khi ngắt vẫn chờ kiểm tra.
-- Phase 3 có bộ đổi WGS84↔local NED và world Gazebo Sim có gốc địa lý Hồ Gươm.
-  Kiểm thử tự động đã có; chạy world trên PX4 của người dùng vẫn cần xác nhận.
+- Phase 1 và Phase 3 được người dùng xác nhận hoàn thành trên SITL: GPS gần
+  origin, NED/Fresh, disconnect stale/source reset, reconnect và 11 coordinate
+  tests đạt.
+- PX4 hiện có cảnh báo `Yaw estimate error`; không Arm/Takeoff khi cảnh báo còn.
 - Chưa triển khai Cascaded PID, Backstepping, Offboard setpoint liên tục hay
   điều phối nhiều UAV.
 
@@ -143,8 +143,8 @@ hay Offboard. Chỉ kiểm thử với SITL:
    riêng. Telemetry stale khóa action cả ở GUI lẫn DroneClient.
 
 Các điều kiện safety có mock tests; người dùng đã xác nhận các action Phase 2
-trên SITL. GUI chưa hỗ trợ điều khiển UAV thật. Phase 1 vẫn cần kiểm tra
-disconnect/reconnect và trạng thái stale sau khi ngắt.
+trên SITL. GUI chưa hỗ trợ điều khiển UAV thật. Người dùng cũng đã xác nhận
+Phase 1 connect/disconnect/reconnect và telemetry stale trên SITL.
 
 ## Phase 3: home SITL và hệ tọa độ
 
@@ -165,14 +165,19 @@ Gazebo Classic; world SDF là cách dùng ở đây cho Gazebo Sim mới. Tọa 
 phố. [PX4 Gazebo Sim guide](https://docs.px4.io/main/en/sim_gazebo_gz/),
 [Gazebo spherical coordinates](https://gazebosim.org/api/sim/8/spherical_coordinates.html).
 
-Khởi chạy custom world từ checkout PX4 có Gazebo Sim:
+Khởi chạy custom world từ checkout PX4 có Gazebo Sim. Script mở Gazebo server
+trực tiếp từ SDF của dự án rồi chạy PX4 ở standalone mode; giữ terminal đó mở
+cho tới khi dừng SITL:
 
 ```bash
 bash scripts/start_sitl_ho_guom.sh /path/to/PX4-Autopilot
 ```
 
 Sau khi Gazebo/PX4 khởi động, mở `python main.py`, kết nối như thường lệ và
-xác nhận GPS gần tọa độ khai báo. Trên trang UAV, nhãn `Nguồn vị trí` chỉ đổi
+xác nhận GPS gần tọa độ khai báo. Người dùng đã xác nhận GPS/NED/Fresh và
+disconnect/reconnect thành công trên SITL. Nếu có cảnh báo Wayland/Qt nhưng GUI Gazebo
+không mở, server có thể vẫn chạy; kiểm tra PX4 tiếp tục qua bước kết nối.
+Trên trang UAV, nhãn `Nguồn vị trí` chỉ đổi
 sang `PX4_SITL` khi người vận hành bật xác nhận SITL; đây là khai báo rõ ràng,
 không phải nhận dạng tự động. Ngắt kết nối sẽ xóa xác nhận. Chạy kiểm tra offline
 bằng `python -m unittest tests.test_coordinate_transform -v`.
@@ -205,7 +210,7 @@ python -m unittest discover -s tests -v
 
 Test bao gồm hình học Archimedean/Polygonal Spiral, đồng bộ lưu trữ khu vực,
 đổi hệ tọa độ WGS84/ENU/NED, MAVSDK action interlock và telemetry lifecycle.
-Toàn bộ 52 unit tests hiện đạt offline; đây không thay thế kiểm tra custom world
+Toàn bộ 53 unit tests hiện đạt offline; đây không thay thế kiểm tra custom world
 trên PX4/Gazebo SITL.
 
 ## Hướng nghiên cứu sau
@@ -224,3 +229,106 @@ trên PX4/Gazebo SITL.
 Không khẳng định GUI, PX4 hoặc điều khiển bay đã được kiểm chứng chỉ từ việc
 code tồn tại. Bản đồ Leaflet/MapTiler cần Internet; không đưa API key vào log
 hoặc tài liệu công khai.
+
+## Bắt đầu nhanh: mở Terminal và chạy chương trình
+
+### Linux: chạy GUI bản đồ
+
+Mở Terminal trong VS Code bằng **Terminal → New Terminal**, hoặc mở ứng dụng
+Terminal của Linux. Trước tiên chuyển đến thư mục dự án:
+
+```bash
+cd /home/god/uav_code
+```
+
+Chỉ làm bước cài đặt này lần đầu, hoặc khi tạo lại môi trường Python:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+Mỗi lần chạy ứng dụng, mở Terminal tại thư mục dự án rồi chạy:
+
+```bash
+cd /home/god/uav_code
+source .venv/bin/activate
+python main.py
+```
+
+Cửa sổ **UAV Search & Rescue** sẽ mở. Chọn **Bản đồ** để vẽ polygon và tạo
+Zigzag/Spiral theo mục [Dùng Spiral trên bản đồ](#dùng-spiral-trên-bản-đồ).
+Chỉ dùng GUI bản đồ và sinh quỹ đạo thì không cần khởi động PX4/Gazebo.
+
+### Linux: chạy GUI cùng PX4 SITL và Gazebo Sim
+
+Cần hai Terminal. Trước khi chạy, dừng phiên PX4/Gazebo cũ bằng **Ctrl+C** ở
+Terminal đang chạy phiên đó.
+
+**Terminal 1 — PX4/Gazebo:**
+
+```bash
+cd /home/god/uav_code
+bash scripts/start_sitl_ho_guom.sh /home/god/PX4-Autopilot
+```
+
+Đường dẫn `/home/god/PX4-Autopilot` là checkout trên máy phát triển hiện tại;
+nếu PX4 nằm ở nơi khác, thay bằng đường dẫn thư mục PX4 của bạn. Giữ Terminal 1
+mở. Script khởi chạy Gazebo với world có GPS gốc Hồ Gươm, rồi chạy PX4 SITL.
+
+**Terminal 2 — ứng dụng GUI:**
+
+```bash
+cd /home/god/uav_code
+source .venv/bin/activate
+python main.py
+```
+
+Trong GUI, mở trang **UAV**, dùng URI mặc định `udpin://0.0.0.0:14540` và bấm
+**Connect**. Đợi telemetry chuyển sang **Fresh**. Với world này, GPS dự kiến
+gần `21.0285, 105.8542`; trang cũng hiện độ cao tuyệt đối, độ cao tương đối và
+vị trí/vận tốc NED. Chỉ đánh dấu xác nhận **PX4 SITL + Gazebo** khi đúng là
+đang kết nối SITL. Xác nhận này mở khóa các nút lệnh; nó không tự nhận dạng loại
+UAV.
+
+Trong ảnh SITL gần nhất PX4 báo `Preflight Fail: Yaw estimate error`. Khi còn
+cảnh báo preflight nghiêm trọng, không bấm **Arm** hoặc **Takeoff**. Để kiểm tra
+Phase 3 chỉ cần xem GPS, NED, health và telemetry Fresh; không cần cho UAV bay.
+
+Khi kết thúc, bấm **Disconnect** trong GUI rồi nhấn **Ctrl+C** ở Terminal 1 để
+dừng PX4/Gazebo. Đóng GUI bằng nút đóng cửa sổ hoặc **Ctrl+C** ở Terminal 2.
+
+### Nếu chương trình không kết nối hoặc không hiện tọa độ
+
+- Nếu Python báo thiếu package, xác nhận Terminal đã bật `.venv`, sau đó chạy
+  `python -m pip install -r requirements.txt`.
+- Nếu trạng thái UAV là **Disconnected** hoặc tọa độ là `—`, kiểm tra Terminal 1
+  xem PX4 đã khởi động và Gazebo đã spawn model chưa. Khi SITL đang chạy, xem các
+  topic cảm biến bằng:
+
+  ```bash
+  gz topic -l | grep -E 'clock|pose/info|navsat|imu'
+  ```
+
+- Nếu bản đồ không tải, cần kết nối Internet để nạp Leaflet/MapTiler.
+
+
+
+
+**Terminal 1 — PX4/Gazebo:**
+
+```bash
+cd /home/god/uav_code
+bash scripts/start_sitl_ho_guom.sh /home/god/PX4-Autopilot
+```
+
+Đường dẫn `/home/god/PX4-Autopilot` là checkout trên máy phát triển hiện tại;
+nếu PX4 nằm ở nơi khác, thay bằng đường dẫn thư mục PX4 của bạn. Giữ Terminal 1
+mở. Script khởi chạy Gazebo với world có GPS gốc Hồ Gươm, rồi chạy PX4 SITL.
+
+**Terminal 2 — ứng dụng GUI:**
+
+```bash
+cd /home/god/uav_code
+python3 main.py

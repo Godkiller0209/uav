@@ -5,10 +5,11 @@
 **Branch audit:** `bam-quy-dao`, commit `5d0e855` (`GUI phien ban quy dao lien tuc 1.0`).
 **Kết luận trạng thái:** planner, giao diện bản đồ, lưu trữ, MAVSDK telemetry,
 các lệnh cơ bản và Mission waypoint đã có. Phase 1 bổ sung `VehicleState`,
-local position/velocity NED, timestamp/freshness và hiển thị stale. Người dùng
-xác nhận Phase 2 action/safety thành công trên PX4 SITL. Phase 3 đã thêm bộ đổi
-WGS84↔local NED và Gazebo Sim world có gốc địa lý; xác nhận chạy custom world
-trên PX4 của người dùng còn chờ. Chưa có path following controller hay Offboard loop.
+local position/velocity NED, timestamp/freshness và hiển thị stale; người dùng
+xác nhận Connect, Disconnect, reconnect và telemetry Fresh trên PX4 SITL.
+Người dùng cũng xác nhận Phase 2 action/safety và Phase 3 coordinate/world
+validation thành công trên SITL. Một preflight `Yaw estimate error` vẫn được
+hiển thị; chưa có path following controller hay Offboard loop.
 
 Phần audit ghi nhận trạng thái nền trước khi sửa. Phần dưới đây đã được cập nhật
 theo thay đổi Phase 1–3 và xác nhận Phase 2 của người dùng; bảng kế hoạch cho
@@ -226,9 +227,9 @@ dùng Python standard library; không có lý do audit để thêm dependency.
 |---|---|---|
 | GUI và điều hướng | `GPSMap`, `MapPage`, `UavPage`, QWebChannel đã có | Panel tracking riêng hoặc mở rộng UavPage ở phase GUI |
 | Polygonal route | Planner, store theo area, map preview đã có | Adapter/validator chung cho tracker; không viết lại planner/store |
-| Connection/telemetry | QThread + asyncio loop, MAVSDK 4.0.6, N/E/D, `VehicleState`, System ID, timestamp/stale, source label | Phase 1 SITL disconnect/reconnect/stale acceptance còn thiếu; chưa nối trajectory vào cùng frame |
+| Connection/telemetry | QThread + asyncio loop, MAVSDK 4.0.6, N/E/D, `VehicleState`, System ID, timestamp/stale, source label; người dùng xác nhận SITL lifecycle | Chưa nối trajectory vào cùng frame |
 | Basic actions | Arm/disarm/takeoff/hold/RTL/land và mission actions; Phase 2 SITL được người dùng xác nhận | REAL mode chưa được hỗ trợ; interlock SITL là xác nhận của operator |
-| Coordinate frame | `trajectory_planning.coordinate_transform`: WGS84↔local NED, ENU↔NED, planner XY↔NED và explicit origin modes | Custom Gazebo world cần xác nhận với checkout PX4 cụ thể; adapter chưa được gắn vào trajectory/tracker |
+| Coordinate frame | `trajectory_planning.coordinate_transform`: WGS84↔local NED, ENU↔NED, planner XY↔NED và explicit origin modes; custom Gazebo world/telemetry được người dùng xác nhận trên SITL | Adapter chưa được gắn vào trajectory/tracker |
 | Mission waypoint | Load/validate/build/upload/start qua Mission API | Giữ riêng; không dùng làm abstraction cho continuous path |
 | Path following | Chưa có | PathSegment, nonlinear cross-track law, progress/hysteresis, offline simulation |
 | Offboard | Chưa có | Velocity NED streaming, start/stop policy, timeout/failsafe và một sender duy nhất |
@@ -252,9 +253,9 @@ nhiệm rõ.
 | Phase | Thành phần đã có | File dự kiến sửa/tạo và chức năng |
 |---|---|---|
 | 0 · Audit | README, AGENTS, main, GUI, planners, stores, mission, drone | **Tạo** `docs/architecture_uav_control.md` (file này): dependency graph, schema/frame, trạng thái và kế hoạch file. Không đổi code planner/control. |
-| 1 · Connection/telemetry | QThread/event loop và MAVSDK 4.0.6 đã có | **Đã sửa** `drone/drone_client.py` để đọc System ID, phát local position/velocity NED, timestamp UTC, freshness và cleanup sau disconnect/stale. **Đã tạo** `drone/vehicle_state.py`. **Đã sửa** `GUI/uav_page.py` để hiện System ID/NED/freshness và khóa nút khi stale. **Đã tạo** mock tests; README hướng dẫn kết nối SITL. Không thêm dependency. |
+| 1 · Connection/telemetry | QThread/event loop và MAVSDK 4.0.6 đã có | **Đã sửa** `drone/drone_client.py` để đọc System ID, phát local position/velocity NED, timestamp UTC, freshness và cleanup sau disconnect/stale. **Đã tạo** `drone/vehicle_state.py`. **Đã sửa** `GUI/uav_page.py` để hiện System ID/NED/freshness và khóa nút khi stale. Mock tests đạt; người dùng xác nhận Connect, Fresh, Disconnect/stale và reconnect trên SITL. Không thêm dependency. |
 | 2 · Action/safety | Action handlers và một số health/in-air checks có trong `DroneClient` | **Đã sửa** `drone/drone_client.py`/`GUI/uav_page.py`: explicit SITL confirmation mặc định khóa, backend gate, block stale telemetry, disarm-in-air guard, preconditions cho Hold/Land/RTL/Takeoff, Takeoff dùng đúng native API và giới hạn 1–20 m. **Đã thêm** `tests/test_drone_actions.py`. Mock tests đạt; người dùng xác nhận Phase 2 thành công trên SITL. |
-| 3 · Frame | Equirectangular EN helpers riêng của planner Archimedean | **Đã tạo** `trajectory_planning/coordinate_transform.py` với origin `SIM_HOME`/`VEHICLE_START`/`FIXED_MAP_ORIGIN`, WGS84↔local NED (altitude AMSL), ENU↔NED và planner XY↔NED; **đã thêm** `PositionSource` label và UI field; **đã tạo** `simulation/worlds/uav_sar_ho_guom.sdf`, launcher `scripts/start_sitl_ho_guom.sh` và `tests/test_coordinate_transform.py`. Không đổi schema trajectory. Offline tests đạt; chạy custom world trên PX4 người dùng còn chờ xác nhận. |
+| 3 · Frame | Equirectangular EN helpers riêng của planner Archimedean | **Đã tạo** `trajectory_planning/coordinate_transform.py` với origin `SIM_HOME`/`VEHICLE_START`/`FIXED_MAP_ORIGIN`, WGS84↔local NED (altitude AMSL), ENU↔NED và planner XY↔NED; **đã thêm** `PositionSource` label và UI field; **đã tạo** `simulation/worlds/uav_sar_ho_guom.sdf` với Gazebo systems Physics/UserCommands/SceneBroadcaster/IMU/AirPressure/NavSat/Sensors, launcher `scripts/start_sitl_ho_guom.sh` (Gazebo standalone để tránh PX4 ghi đè đường dẫn world), và `tests/test_coordinate_transform.py`. Launcher kiểm tra world clock và service tạo entity. 53 unit tests và SITL world/GPS/NED/Fresh/source/disconnect/reconnect đã được người dùng xác nhận. |
 | 4 · Trajectory adapter/validator | Polygonal store và segment geometry hiện có | **Tạo** `trajectory_planning/trajectory_adapter.py` hoặc `trajectory_validator.py` để nạp record theo area ID, kiểm tra schema/frame/độ dài/thứ tự/continuity, chuyển line thành PathSegment NED mà không sửa JSON gốc; tests dữ liệu hợp lệ/lỗi. Không route qua `MissionPlan`. |
 | 5 · Offline controller | Chưa có tracking package | **Tạo** `trajectory_tracking/path_segment.py`, `cross_track_controller.py`, `path_progress.py`, `tracking_config.py`, `tracking_state.py`, `tracking_service.py`; tests cardinal headings, cả hai dấu e_ct, progress/hysteresis và fake-position simulation. Chưa MAVSDK/Offboard. |
 | 6 · Offboard | MAVSDK connection/async loop có; Offboard chưa dùng | **Tạo** `drone/offboard_service.py`; **sửa** `DroneClient` để start/send/stop velocity trong loop hiện có, chặn task kép và áp safety; tests MAVSDK mock. Không tạo event loop thứ hai. |
@@ -270,13 +271,15 @@ nhiệm rõ.
   dừng trước khi GUI vào event loop do sandbox/OpenGL context của môi trường
   chạy (`Operation not permitted`); do đó chưa thể xác nhận ứng dụng đầy đủ
   chạy tương tác. Một smoke test riêng của `UavPage` offscreen đã đạt.
-- Phase 1: mock telemetry/lifecycle tests đạt; ảnh do người dùng gửi xác nhận
-  Connect và telemetry Fresh trên SITL. Disconnect/reconnect chưa được xác nhận.
+- Phase 1: mock telemetry/lifecycle tests đạt; người dùng xác nhận Connect,
+  telemetry Fresh, Disconnect/stale và reconnect trên SITL.
 - Phase 2: mock action/safety tests và kiểm tra offline đạt; người dùng xác nhận
   action Phase 2 thành công trên PX4 SITL.
-- Phase 3: kiểm thử offline kiểm tra dấu N/E/D, round-trip, origin, planner XY
-  và SDF world; script shell syntax và SDF XML hợp lệ. PX4 checkout không có
-  trong workspace nên custom world chưa được tích hợp chạy tại đây.
+- Phase 3: 11 coordinate tests cùng full suite 53 tests đạt; script shell,
+  SDF XML và mock launcher đạt. Người dùng xác nhận GPS gần gốc Hồ Gươm,
+  NED/GPS 3D/health/Fresh, source confirmation, Disconnect/stale/source reset
+  và reconnect trên SITL. PX4 có `Preflight Fail: Yaw estimate error`; không
+  thử bay và cần xử lý riêng trước kiểm tra điều khiển bay.
 - Phase 0 không sửa planner/store/GUI/drone. Phase 1 chỉ sửa worker và trang
   UAV; không sửa planner, trajectory JSON/store, coordinate frame hay
   MissionPlan. GUI offscreen vẫn bị giới hạn QtWebEngine/OpenGL như đã ghi ở
