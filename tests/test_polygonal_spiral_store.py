@@ -5,6 +5,7 @@ import unittest
 
 from trajectory_planning.coverage.polygonal_spiral_store import (
     clear_trajectories,
+    load_area_trajectory,
     sync_areas,
 )
 
@@ -55,6 +56,38 @@ class PolygonalSpiralStoreTests(unittest.TestCase):
 
         self.assertEqual(clear_trajectories(path=self.path), 1)
         self.assertIsNone(self._read()["areas"][0]["trajectory"])
+
+    def test_load_area_trajectory_returns_only_requested_area(self):
+        second_area = {
+            **self.area,
+            "id": "area-b",
+            "name": "Area B",
+        }
+        sync_areas([self.area, second_area], path=self.path)
+        document = self._read()
+        document["areas"][0]["trajectory"] = {
+            "area_id": "area-a", "segments": [{"index": 1}]
+        }
+        document["areas"][1]["trajectory"] = {
+            "area_id": "area-b", "segments": [{"index": 2}]
+        }
+        self.path.write_text(json.dumps(document), encoding="utf-8")
+
+        loaded = load_area_trajectory("area-b", path=self.path)
+
+        self.assertEqual(loaded["area_id"], "area-b")
+        self.assertEqual(loaded["segments"][0]["index"], 2)
+
+    def test_load_area_trajectory_rejects_mismatched_record_id(self):
+        sync_areas([self.area], path=self.path)
+        document = self._read()
+        document["areas"][0]["trajectory"] = {
+            "area_id": "another-area", "segments": []
+        }
+        self.path.write_text(json.dumps(document), encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "không khớp"):
+            load_area_trajectory("area-a", path=self.path)
 
     def _read(self):
         return json.loads(self.path.read_text(encoding="utf-8"))

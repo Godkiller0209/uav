@@ -5,12 +5,13 @@
 Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinear Cross-Track Path Following**, MAVSDK Offboard và giao diện giám sát. Giữ GUI, planner và Mission đang dùng được; không viết lại phần đã hoàn thành.
 
 - Branch mục tiêu: bam-quy-dao.
-- Phase 0: audit đã xong. Sơ đồ, schema và giới hạn nằm trong docs/architecture_uav_control.md. App đầy đủ chưa được xác minh trong môi trường sandbox do QtWebEngine/OpenGL; không ghi là GUI runtime đã đạt.
+- Phase 0: audit đã xong. Sơ đồ, schema và giới hạn nằm trong docs/architecture_uav_control.md. App đầy đủ chưa được xác minh trong sandbox do QtWebEngine/OpenGL; Phase 4 GUI đã được người dùng kiểm tra và xác nhận riêng.
 - Phase 1: hoàn thành theo xác nhận của người dùng trên SITL: Connect, telemetry Fresh, Disconnect → stale/source `UNKNOWN`, reconnect và Fresh trở lại.
 - Phase 2: hoàn thành theo xác nhận của người dùng sau khi kiểm thử action trên PX4 SITL. Mock tests cũng đạt; không suy rộng thành xác nhận các chức năng ngoài phạm vi phase.
 - Phase 3: hoàn thành theo xác nhận của người dùng: SITL GPS/NED/Fresh/source, Disconnect/source reset, reconnect và 11 coordinate tests đều đạt. PX4 vẫn báo `Yaw estimate error`; chưa kiểm thử bay và không Arm/Takeoff khi cảnh báo còn.
-- Phase 4–10: chưa bắt đầu.
-- Lần kiểm tra gần nhất: người dùng xác nhận toàn bộ bước Phase 3 đạt; xem báo cáo cuối file. PX4 yaw preflight warning được theo dõi riêng, không thuộc nghiệm thu coordinate conversion.
+- Phase 4: hoàn thành theo xác nhận của người dùng sau khi kiểm tra GUI; adapter/validator nạp tuyến Polygonal Spiral theo area và giữ nguyên phương trình bậc nhất trong JSON hiện tại.
+- Phase 5–10: chưa bắt đầu.
+- Lần kiểm tra gần nhất: người dùng xác nhận Phase 4 GUI hoạt động đúng; xem báo cáo Phase 4 cuối file. Phase 5 chưa bắt đầu. PX4 yaw preflight warning vẫn được theo dõi riêng, không thuộc nghiệm thu Phase 4.
 
 ## Kiến trúc đang có
 
@@ -19,7 +20,7 @@ Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinea
 - coverage_path_planning giữ Zigzag waypoint; mission/mission_service.py đọc data/waypoints.json và tạo MAVSDK MissionPlan.
 - trajectory_planning giữ Archimedean Spiral và Polygonal Inward Spiral. Giữ hai planner tách biệt.
 - drone/drone_client.py quản lý MAVSDK trong QThread và asyncio loop riêng. drone/vehicle_state.py chuẩn hóa telemetry cho GUI.
-- Planner Spiral dùng local XY: X=East, Y=North. Telemetry MAVSDK local position dùng NED: North, East, Down. `trajectory_planning/coordinate_transform.py` đã có helper đổi các hệ này; chưa nối vào trajectory adapter hoặc controller bám tuyến.
+- Planner Spiral dùng local XY: X=East, Y=North. Telemetry MAVSDK local position dùng NED: North, East, Down. `trajectory_planning/coordinate_transform.py` có helper đổi các hệ này; adapter Phase 4 đổi XY sang N/E ngang, controller bám tuyến chưa có.
 - Mission waypoint là chức năng riêng; preview Spiral hiện không phải MissionPlan và chưa chạy bằng Offboard.
 
 ## Cách làm
@@ -77,17 +78,21 @@ Gazebo Sim hiện đại lấy vị trí địa lý từ `<spherical_coordinates
 
 **Đạt:** custom world khởi động, GPS/home SITL nằm quanh gốc đã khai báo, UI gắn nhãn PX4_SITL chỉ sau xác nhận, Disconnect/reconnect đổi source/freshness đúng, và kiểm thử chuyển hệ tọa độ đạt. Chưa dùng phép đổi này để điều khiển bay; Phase 4 mới nối quỹ đạo vào frame chung.
 
-### Phase 4 — Nạp, kiểm tra và xem trước quỹ đạo
+### Phase 4 — Nạp, kiểm tra và xem trước quỹ đạo · HOÀN THÀNH THEO XÁC NHẬN NGƯỜI DÙNG
 
-**Codex:** đọc Polygonal Spiral JSON hiện có; viết adapter/validator sang PathSegment nếu cần. Kiểm tra schema, frame, origin, đơn vị, thứ tự, tọa độ hữu hạn, segment rỗng/nhảy bất thường và độ cao. Giữ nguyên planner và JSON nguồn; không chuyển sang MissionPlan.
+**Đã triển khai trong code:** `trajectory_planning/trajectory_adapter.py` kiểm tra schema, frame/origin, GPS↔local XY, equations bậc nhất, thứ tự/độ dài/tangent/continuity và tạo `PathSegment` ngang NED trong bộ nhớ. `polygonal_spiral_store.load_area_trajectory()` đọc record theo area ID. `MapBridge` kiểm tra trước khi lưu và nạp; bản đồ nạp tuyến đã lưu khi chọn area, hiển thị đường quét màu đỏ và transition màu xanh. JSON nguồn cùng `uav_relative_geometry.equation` không bị đổi. Unit tests adapter/store/bridge đã được thêm.
 
-**Bạn kiểm thử:** tạo Spiral trong GUI, nạp theo area, so sánh preview với bản đồ và xác nhận thứ tự/frame. Dùng dữ liệu lỗi để xác nhận validator báo nguyên nhân dễ hiểu. Chưa gửi tuyến lên PX4.
+**Giới hạn có chủ ý:** PathSegment Phase 4 chỉ chứa hình học ngang. Down bằng 0 trong các vector displacement để biểu diễn đường ngang, không phải cao độ tuyệt đối. Phase 5 sẽ lấy độ cao mục tiêu từ ô `Độ cao Takeoff` trên trang UAV; Phase 4 không ghi độ cao vào JSON và không gửi tuyến qua MissionPlan/MAVSDK/Offboard.
 
-**Lưu trữ cần giữ đúng:** yêu cầu dự án là một file data/trajectories/polygon_spiral/continuous_trajectories.json, tối đa một tuyến mới nhất mỗi area; tạo lại thay tuyến cùng area, xóa area chỉ xóa mục của area đó, và gộp continuous_trajectory_*.json cũ khi đọc/ghi. Audit code hiện thấy store ở data/polygonal_spiral_trajectories.json. Đây là chênh lệch cần xử lý có tương thích dữ liệu trước khi tuyên bố store đạt yêu cầu; không xóa dữ liệu cũ khi chưa bảo toàn/migrate.
+**Người dùng đã kiểm tra GUI và xác nhận Phase 4 ổn.** Các thao tác nghiệm thu thuộc phase này là tạo/xem tuyến Polygonal Spiral, kiểm tra equation và nạp lại tuyến theo area. Không cần Gazebo và không gửi tuyến lên PX4.
+
+**Đạt:** unit tests adapter/store/bridge đạt; người dùng xác nhận GUI Phase 4 hoạt động đúng. Phép đổi planner XY sang NED ngang dùng N=y/E=x; equations vẫn nằm trong schema/file hiện tại.
+
+**Lưu trữ:** theo yêu cầu mới nhất của người dùng, giữ file/schema hiện tại `data/polygonal_spiral_trajectories.json`, một trajectory mỗi area trong collection hiện có. Không chuyển sang `data/trajectories/polygon_spiral/continuous_trajectories.json` và không migrate/xóa dữ liệu.
 
 ### Phase 5 — Nonlinear Cross-Track offline
 
-**Codex:** tạo geometry segment, progress và controller Python thuần; mô phỏng vị trí giả, chưa gọi MAVSDK. Với t=(B-A)/||B-A||, n=(-t_E,t_N), dùng e_ct=(p-A)·n; chi_path=atan2(t_E,t_N); delta_chi=-atan(k_e·e_ct); chi_d=chi_path+delta_chi; vN=Vref·cos(chi_d); vE=Vref·sin(chi_d); vD=0. Có giới hạn vận tốc và kiểm tra quy ước dấu.
+**Codex:** chỉ bám tuyến Polygonal Inward Spiral trong giai đoạn đầu; tái sử dụng `PathSegment` đã adapter từ các đoạn và equation trong store hiện tại. Độ cao mục tiêu phải lấy đúng giá trị đang chọn ở `UavPage.takeoff_altitude` (độ cao trên mặt đất), không tạo ô cấu hình độ cao riêng và không dùng elevation/AMSL của Gazebo làm độ cao tuyến. Khi chuyển sang NED, quy chiếu theo origin dọc đã chọn; nếu origin là mặt đất/Home thì `Down_target = -takeoff_altitude_m`, còn origin khác phải tính offset từ cao độ origin. Tạo progress và nonlinear cross-track controller Python thuần; mô phỏng vị trí giả, chưa gọi MAVSDK. Với t=(B-A)/||B-A||, n=(-t_E,t_N), dùng e_ct=(p-A)·n; chi_path=atan2(t_E,t_N); delta_chi=-atan(k_e·e_ct); chi_d=chi_path+delta_chi; vN=Vref·cos(chi_d); vE=Vref·sin(chi_d); vD=0 trong controller ngang. Có giới hạn vận tốc và kiểm tra quy ước dấu.
 
 **Bạn kiểm thử:** chạy unit tests cho hướng Bắc/Đông/Nam/Tây, e_ct bằng 0 và hai phía đường, giới hạn vận tốc, progress/chuyển đoạn và kết thúc. Xem kết quả mô phỏng offline. Không cho UAV chạy controller ở phase này.
 
@@ -123,9 +128,22 @@ Gazebo Sim hiện đại lấy vị trí địa lý từ `<spherical_coordinates
 
 **Multi-UAV** là hướng phát triển sau, chưa thuộc các phase triển khai đơn UAV ở trên.
 
+### Báo cáo triển khai Phase 4 · 2026-12-14 · HOÀN THÀNH THEO XÁC NHẬN NGƯỜI DÙNG
+
+**Đã làm:** tạo `trajectory_planning/trajectory_adapter.py` với `PathSegment` và validator cho Polygonal Spiral; thêm `load_area_trajectory()` vào store hiện có; `MapBridge` kiểm tra trước khi lưu và nạp tuyến theo area ID; bản đồ tự nạp tuyến đã lưu khi chọn area và tô đường quét đỏ/đường transition xanh. Equation `y=m*x+b`/`x=c` tiếp tục nằm trong `uav_relative_geometry.equation` của JSON hiện tại. Không sửa planner, không đổi đường dẫn store, không thêm Phase 5 controller hay lệnh bay.
+
+**Frame:** adapter kiểm tra GPS/local XY/UAV-relative, thứ tự, độ dài, tangent, equation và continuity. Đổi `X=East, Y=North` thành NED ngang `North=Y, East=X`; Down=0 biểu thị offset ngang, không phải độ cao UAV. JSON không lưu độ cao; target Phase 5 lấy từ `UavPage.takeoff_altitude` và phải đổi sang NED theo origin dọc đã chọn.
+
+**Kiểm tra tự động:** `.venv/bin/python -m unittest discover -s tests -v` đạt 62 tests, gồm adapter hợp lệ/lỗi, sai area, equation hỏng, dữ liệu không hữu hạn, tuyến đứt, store load đúng area và bridge nạp tuyến. `git diff --check` đạt. Node.js không có trong môi trường nên chưa chạy JS parser. Người dùng sau đó xác nhận đã kiểm tra GUI và Phase 4 ổn.
+
+**Kết quả GUI:** người dùng xác nhận các kiểm tra Phase 4 đạt. Không có thêm chi tiết riêng từng thao tác trong lượt xác nhận; không suy rộng kết quả này sang controller hay bay SITL.
+
+**Tiêu chí đạt:** unit tests đạt và người dùng xác nhận GUI Phase 4 ổn. Phase 4 hoàn thành; Phase 5 offline controller chưa bắt đầu.
+
 ## Quy ước dữ liệu cần giữ
 
 - GPS là latitude/longitude theo độ; mọi altitude phải ghi rõ loại tham chiếu. Local NED dùng mét: North/East/Down; Down dương hướng xuống, Up = -Down.
+- Độ cao mục tiêu khi bám Polygonal Spiral lấy từ ô `Độ cao Takeoff` trên trang UAV, đơn vị mét trên mặt đất; dùng cùng giá trị đã cấu hình để Takeoff. Đây không phải elevation của world hay altitude AMSL. Dùng `relative_altitude_m` làm phản hồi độ cao; khi đổi sang NED phải tính theo vertical origin và nhớ Down dương hướng xuống.
 - Không coi X của Spiral là North: planner hiện dùng X=East, Y=North. Đổi sang NED phải hoán đổi đúng thành phần ngang; không suy ra Down khi chưa có altitude reference/target.
 - Code hiện lưu Polygonal Spiral trong data/polygonal_spiral_trajectories.json; Archimedean trong data/trajectories.json; Zigzag/Mission trong data/waypoints.json. Chi tiết schema nằm trong docs/architecture_uav_control.md.
 - Polygonal Spiral hiện nhận polygon lồi và lưu các đoạn thẳng; chưa có fillet/Entry/Return hay Offboard. Không thay thuật toán khi chỉ làm adapter/controller.
@@ -159,7 +177,7 @@ Không đánh dấu phase hoàn thành nếu chưa có kết quả kiểm tra t�
 
 **Tiêu chí đạt:** custom world chạy bằng Gazebo Sim, telemetry GPS/home gần origin đã khai báo, nhãn source đổi đúng theo xác nhận và disconnect; 53 unit tests offline vẫn đạt. Người dùng xác nhận toàn bộ các mục này.
 
-**Còn thiếu:** Phase 1 và Phase 3 đã hoàn thành theo xác nhận SITL của người dùng. Phase 4 chưa bắt đầu. Preflight yaw estimate error cần được xử lý riêng trước bất kỳ lần bay SITL nào.
+**Còn thiếu tại thời điểm kết thúc Phase 3:** không còn hạng mục Phase 3. Phase 4 sau đó được triển khai và người dùng xác nhận GUI đạt; xem báo cáo Phase 4 bên trên. Preflight yaw estimate error cần được xử lý riêng trước bất kỳ lần bay SITL nào.
 
 ### Sửa lỗi khởi chạy world tùy chỉnh · 2026-12-14
 

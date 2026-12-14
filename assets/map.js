@@ -51,6 +51,12 @@ function getSelectedArea() {
     return areas.find(area => area.id === selectedAreaId) || null;
 }
 
+function loadSelectedPolygonalSpiral() {
+    if (mapBridge && selectedAreaId) {
+        mapBridge.load_polygonal_spiral(selectedAreaId);
+    }
+}
+
 function saveAreas() {
     if (!mapBridge) {
         showMessage('Chưa kết nối được với ứng dụng Python.');
@@ -143,19 +149,26 @@ function renderPolygonalSpiral(trajectory) {
         const start = [segment.start.lat, segment.start.lon];
         const end = [segment.end.lat, segment.end.lon];
         const tooltipText = formatUavRelativeEquation(segment);
+        const segmentName = segment.type === 'transition'
+            ? 'Đường chuyển lớp' : 'Đường quét cạnh';
+        const color = segment.type === 'transition' ? '#1565c0' : '#d32f2f';
         L.polyline([start, end], {
-            color: '#d32f2f',
+            color,
             weight: 2.5,
             opacity: 0.95,
             dashArray: null
-        }).bindTooltip(tooltipText, { sticky: true })
+        }).bindTooltip(`${segmentName}<br>${tooltipText}`, { sticky: true })
             .addTo(polygonalSpiralLayer);
     });
 
+    const transitionCount = trajectory.segments.filter(
+        segment => segment.type === 'transition'
+    ).length;
     showMessage(
         `Xoắn ốc đa giác · ${trajectory.area_name}: `
         + `${Math.max(0, trajectory.layers.length - 1)} lớp offset, `
         + `${trajectory.segments.length} đoạn thẳng, `
+        + `${transitionCount} đoạn chuyển lớp, `
         + `dài ${trajectory.path_length_m.toFixed(1)} m, `
         + `chiều ${trajectory.orientation}. Quỹ đạo bậc 1, chưa làm mượt.`
     );
@@ -445,6 +458,7 @@ function selectArea(areaId) {
     renderSavedAreas();
     if (areaId) {
         showMessage(`Đang chọn ${getSelectedArea().name}.`);
+        loadSelectedPolygonalSpiral();
     }
 }
 
@@ -770,12 +784,14 @@ new QWebChannel(qt.webChannelTransport, channel => {
                 allCoordinates.map(point => [point.lat, point.lon])
             );
             map.fitBounds(bounds, { padding: [20, 20], maxZoom: 16 });
+            loadSelectedPolygonalSpiral();
         }
     });
     mapBridge.search_areas_saved.connect(documentJson => {
         const document = JSON.parse(documentJson);
         areas = document.areas;
         renderSavedAreas();
+        loadSelectedPolygonalSpiral();
     });
     mapBridge.coverage_path_ready.connect(pathJson => {
         const coveragePath = JSON.parse(pathJson);
@@ -813,7 +829,12 @@ new QWebChannel(qt.webChannelTransport, channel => {
         });
     });
     mapBridge.trajectory_ready.connect(trajectoryJson => {
-        renderArchimedeanTrajectory(JSON.parse(trajectoryJson));
+        const trajectory = JSON.parse(trajectoryJson);
+        if (trajectory.algorithm === 'inward_polygonal_spiral'
+                && trajectory.area_id !== selectedAreaId) {
+            return;
+        }
+        renderArchimedeanTrajectory(trajectory);
     });
     mapBridge.mission_route_changed.connect(routeJson => {
         renderMissionRoute(JSON.parse(routeJson));

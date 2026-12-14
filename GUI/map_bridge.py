@@ -25,9 +25,11 @@ from trajectory_planning.coverage.polygonal_spiral import (
 )
 from trajectory_planning.coverage.polygonal_spiral_store import (
     clear_trajectories as clear_saved_polygonal_spirals,
+    load_area_trajectory as load_saved_polygonal_spiral,
     save_area_trajectory as save_polygonal_spiral,
     sync_areas as sync_polygonal_spiral_areas,
 )
+from trajectory_planning.trajectory_adapter import adapt_polygonal_spiral
 
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -460,6 +462,7 @@ class MapBridge(QObject):
             trajectory["area_name"] = area["name"]
             trajectory["uav_position"] = start_position
             trajectory["start_source"] = start_source
+            adapt_polygonal_spiral(trajectory, expected_area_id=area["id"])
         except (json.JSONDecodeError, TypeError, ValueError) as error:
             self.status_changed.emit(
                 f"Không thể tạo quỹ đạo xoắn ốc đa giác: {error}"
@@ -486,6 +489,36 @@ class MapBridge(QObject):
             f"dài {trajectory['path_length_m']:.1f} m, "
             f"chiều {trajectory['orientation']}. Chưa làm mượt. "
             "Đã lưu vào data/polygonal_spiral_trajectories.json."
+        )
+
+    @pyqtSlot(str)
+    def load_polygonal_spiral(self, area_id):
+        """Nạp và kiểm tra tuyến đã lưu cho khu vực được chọn trên bản đồ."""
+        try:
+            trajectory = load_saved_polygonal_spiral(
+                area_id, path=POLYGONAL_SPIRAL_FILE
+            )
+            if trajectory is None:
+                self.status_changed.emit(
+                    "Khu vực đang chọn chưa có Polygonal Spiral đã lưu."
+                )
+                return
+            adapted = adapt_polygonal_spiral(
+                trajectory, expected_area_id=area_id
+            )
+        except (OSError, TypeError, ValueError) as error:
+            self.status_changed.emit(
+                f"Không thể nạp Polygonal Spiral đã lưu: {error}"
+            )
+            return
+
+        self.trajectory_ready.emit(
+            json.dumps(trajectory, ensure_ascii=False)
+        )
+        self.status_changed.emit(
+            f"Đã nạp và kiểm tra quỹ đạo cho {adapted.area_name}: "
+            f"{len(adapted.segments)} đoạn liên tục, "
+            f"{trajectory['path_length_m']:.1f} m."
         )
 
     @staticmethod

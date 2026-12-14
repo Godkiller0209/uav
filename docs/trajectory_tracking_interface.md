@@ -1,8 +1,33 @@
 # Giao diện dữ liệu planner và trajectory tracker
 
-Đây là hợp đồng dữ liệu dự kiến, chưa phải bộ điều khiển đã cài đặt. Planner
-phải mô tả mục tiêu chuyển động; tracker nhận tham chiếu theo thời gian và so
-sánh với trạng thái ước lượng từ telemetry.
+Đây là hợp đồng giữa planner và tracker. Phase 4 đã cài `PathSegment` hình
+học trong `trajectory_planning.trajectory_adapter`; controller và tham chiếu
+theo thời gian vẫn thuộc Phase 5 trở đi. Planner mô tả đường hình học; tracker
+sau này sẽ so sánh vị trí đó với trạng thái ước lượng từ telemetry.
+
+## PathSegment hiện có cho Polygonal Spiral
+
+Adapter xác thực từng line trong
+`data/polygonal_spiral_trajectories.json`, giữ nguyên equation nguồn và tạo
+`PathSegment` trong bộ nhớ. Segment có thứ tự, loại (`boundary_scan` hoặc
+`transition`), layer, điểm đầu/cuối, độ dài, tangent N/E và phương trình bậc
+nhất. Planner dùng X=East/Y=North; adapter đổi thành NED ngang với North=Y,
+East=X. Các thành phần Down bằng 0 ở đây chỉ là offset ngang; JSON chưa có
+độ cao tuyến, nên không được xem chúng là cao độ bay. Theo yêu cầu người dùng,
+controller Phase 5 phải lấy target altitude từ ô `Độ cao Takeoff` trên trang
+UAV (độ cao trên mặt đất, cùng giá trị đã đặt cho Takeoff), không thêm cấu hình
+độ cao độc lập.
+
+Khi dựng tham chiếu 3D, phải giữ loại datum rõ ràng: với NED gốc tại Home/mặt
+đất, `Down_target = -takeoff_altitude_m`; nếu chọn origin khác, tính Down từ
+cao độ origin đã đo. Không dùng trực tiếp elevation của Gazebo hoặc AMSL làm
+giá trị Takeoff. Độ cao thực tế để feedback lấy từ `relative_altitude_m`.
+
+Equation nguồn vẫn nằm trong
+`segments[].uav_relative_geometry.equation`: `y=m*x+b` hoặc `x=c` cho đoạn
+đứng. Controller nên dùng vector đầu-cuối để tính cross-track, vì cách này
+cũng xử lý được đoạn đứng; equation được giữ để kiểm tra, giải thích và hiển
+thị.
 
 Mỗi mẫu tham chiếu nên có dạng:
 
@@ -18,8 +43,9 @@ Mỗi mẫu tham chiếu nên có dạng:
 
 - `time_s`: thời gian tương đối đơn điệu từ đầu segment/quỹ đạo.
 - `position_m`: vị trí tham chiếu trong một local frame có gốc và phép chiếu
-  được ghi metadata; `z`/độ cao phải được xác định rõ theo datum trước khi
-  gửi bay.
+  được ghi metadata; với Polygonal Spiral, target altitude lấy từ ô Takeoff
+  trên trang UAV và `z` phải tuân theo trục/dấu dọc của frame (ENU Up dương,
+  NED Down dương) trước khi gửi bay.
 - `velocity_m_s`, `acceleration_m_s2`: đạo hàm tham chiếu theo cùng frame.
 - `heading_rad`: tùy chọn, suy ra từ vận tốc ngang khi tốc độ khác 0.
 

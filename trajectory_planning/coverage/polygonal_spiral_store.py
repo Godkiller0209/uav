@@ -67,6 +67,38 @@ def save_area_trajectory(area, trajectory, path=TRAJECTORIES_FILE):
     _write_document(document, path)
 
 
+def load_area_trajectory(area_id, path=TRAJECTORIES_FILE):
+    """Load the saved trajectory for one area without changing the store."""
+    if not isinstance(area_id, str) or not area_id.strip():
+        raise ValueError("area_id phải là chuỗi không rỗng.")
+
+    document = _read_document(path)
+    matches = []
+    seen_ids = set()
+    for entry in document["areas"]:
+        if not isinstance(entry, dict):
+            raise ValueError("Mỗi record trong areas phải là object JSON.")
+        entry_id = entry.get("area_id")
+        if not isinstance(entry_id, str) or not entry_id.strip():
+            raise ValueError("Record khu vực thiếu area_id hợp lệ.")
+        if entry_id in seen_ids:
+            raise ValueError(f"area_id {entry_id} bị lặp trong store quỹ đạo.")
+        seen_ids.add(entry_id)
+        if entry_id == area_id:
+            matches.append(entry)
+
+    if not matches or matches[0].get("trajectory") is None:
+        return None
+    trajectory = matches[0]["trajectory"]
+    if not isinstance(trajectory, dict):
+        raise ValueError(f"Quỹ đạo của area_id {area_id} phải là object JSON.")
+    if trajectory.get("area_id") != area_id:
+        raise ValueError(
+            f"area_id trong trajectory không khớp record {area_id}."
+        )
+    return trajectory
+
+
 def clear_trajectories(path=TRAJECTORIES_FILE):
     """Xóa quỹ đạo đã tạo khi vị trí UAV bắt đầu thay đổi."""
     document = _read_document(path)

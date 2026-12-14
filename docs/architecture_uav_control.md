@@ -126,9 +126,21 @@ chính:
 - `segments`: danh sách có thứ tự. Segment chứa index, `type` là
   `boundary_scan` hoặc `transition`, layer index, start/end GPS và XY,
   line parameterization, `uav_relative_geometry`, tangent và `length_m`.
+- `uav_relative_geometry.equation` giữ phương trình bậc nhất của từng đoạn
+  trong frame UAV-relative: `y = m*x + b` với X=East/Y=North, hoặc `x = c`
+  cho đoạn đứng. Đây là dữ liệu nguồn hiện tại và được giữ nguyên khi load.
 - `key_points`, `layer_start_points`, `transition_details`, `path_points`,
   `path_length_m`, `discontinuity_count`, `geometry_order`, `smoothed` và
   `traversal_model`.
+
+Phase 4 thêm `trajectory_planning.trajectory_adapter`: nó đọc record theo area
+ID từ store hiện tại, kiểm tra các biểu diễn GPS/local XY/UAV-relative và
+phương trình, rồi tạo `PathSegment` chỉ trong bộ nhớ. Đổi planner XY sang NED
+ngang theo `North=y`, `East=x`; `Down=0` biểu thị offset ngang, không phải
+cao độ tuyệt đối. Theo quyết định người dùng, controller Phase 5 lấy độ cao
+mục tiêu từ ô `Độ cao Takeoff` trên trang UAV (AGL); giá trị này chưa được lưu
+trong JSON quỹ đạo. NED dọc phải được tính theo origin đang dùng. Store vẫn là
+`data/polygonal_spiral_trajectories.json`; planner và schema JSON không đổi.
 
 Trong local frame của polygon, công thức là phép chiếu equirectangular nhỏ:
 
@@ -145,9 +157,11 @@ khi tạo tuyến, `x_axis="east"`, `y_axis="north"`, `units="m"`. Vì vậy
 khác lưu `y=m*x+b`. Đây vẫn là EN/local XY, chưa phải NED.
 
 Để đưa một điểm ngang sang vector NED, thành phần North/East phải đổi thứ tự:
-`N=y_m`, `E=x_m`. Dữ liệu không có altitude origin, altitude datum, `z/down`,
-target altitude, thời gian, vận tốc hoặc gia tốc. Không thể suy ra Down từ
-trajectory hiện có nếu chưa quy định altitude reference và target.
+`N=y_m`, `E=x_m`. JSON không có altitude origin, altitude datum, `z/down`,
+target altitude, thời gian, vận tốc hoặc gia tốc. Độ cao tham chiếu cho
+controller được người dùng xác định là giá trị Takeoff AGL trên trang UAV;
+không thể suy ra Down chỉ từ trajectory JSON và cần đổi theo altitude origin
+đang dùng.
 
 Trajectory ghi `discontinuity_count=0` và segments liên tiếp theo endpoints;
 đây là tuyến các đoạn thẳng, không phải cung/fillet. `smoothed=False` được
@@ -226,12 +240,12 @@ dùng Python standard library; không có lý do audit để thêm dependency.
 | Năng lực | Trạng thái code hiện tại | Việc còn thiếu cho kế hoạch |
 |---|---|---|
 | GUI và điều hướng | `GPSMap`, `MapPage`, `UavPage`, QWebChannel đã có | Panel tracking riêng hoặc mở rộng UavPage ở phase GUI |
-| Polygonal route | Planner, store theo area, map preview đã có | Adapter/validator chung cho tracker; không viết lại planner/store |
+| Polygonal route | Planner, store theo area, map preview, adapter/validator và nạp tuyến đã lưu theo area | Controller nonlinear cross-track và progress; không viết lại planner/store |
 | Connection/telemetry | QThread + asyncio loop, MAVSDK 4.0.6, N/E/D, `VehicleState`, System ID, timestamp/stale, source label; người dùng xác nhận SITL lifecycle | Chưa nối trajectory vào cùng frame |
 | Basic actions | Arm/disarm/takeoff/hold/RTL/land và mission actions; Phase 2 SITL được người dùng xác nhận | REAL mode chưa được hỗ trợ; interlock SITL là xác nhận của operator |
-| Coordinate frame | `trajectory_planning.coordinate_transform`: WGS84↔local NED, ENU↔NED, planner XY↔NED và explicit origin modes; custom Gazebo world/telemetry được người dùng xác nhận trên SITL | Adapter chưa được gắn vào trajectory/tracker |
+| Coordinate frame | `trajectory_planning.coordinate_transform`: WGS84↔local NED, ENU↔NED, planner XY↔NED và explicit origin modes; custom Gazebo world/telemetry được người dùng xác nhận trên SITL; Phase 4 adapter dùng đổi XY→N/E ngang | Controller chưa dùng vị trí NED telemetry; Phase 5 lấy độ cao AGL từ ô Takeoff nhưng phải quy đổi theo vertical origin |
 | Mission waypoint | Load/validate/build/upload/start qua Mission API | Giữ riêng; không dùng làm abstraction cho continuous path |
-| Path following | Chưa có | PathSegment, nonlinear cross-track law, progress/hysteresis, offline simulation |
+| Path following | `PathSegment` hình học trong `trajectory_planning.trajectory_adapter` | Nonlinear cross-track law, progress/hysteresis và offline simulation |
 | Offboard | Chưa có | Velocity NED streaming, start/stop policy, timeout/failsafe và một sender duy nhất |
 | Tracking display/log | Map có UAV marker/trail và route preview; UI có event log | Active segment, e_ct, along-track, desired/actual N/E, controller state, CSV/metrics |
 | Multi-UAV | Chưa có | Ngoài các phase hiện tại của kế hoạch |
@@ -256,8 +270,8 @@ nhiệm rõ.
 | 1 · Connection/telemetry | QThread/event loop và MAVSDK 4.0.6 đã có | **Đã sửa** `drone/drone_client.py` để đọc System ID, phát local position/velocity NED, timestamp UTC, freshness và cleanup sau disconnect/stale. **Đã tạo** `drone/vehicle_state.py`. **Đã sửa** `GUI/uav_page.py` để hiện System ID/NED/freshness và khóa nút khi stale. Mock tests đạt; người dùng xác nhận Connect, Fresh, Disconnect/stale và reconnect trên SITL. Không thêm dependency. |
 | 2 · Action/safety | Action handlers và một số health/in-air checks có trong `DroneClient` | **Đã sửa** `drone/drone_client.py`/`GUI/uav_page.py`: explicit SITL confirmation mặc định khóa, backend gate, block stale telemetry, disarm-in-air guard, preconditions cho Hold/Land/RTL/Takeoff, Takeoff dùng đúng native API và giới hạn 1–20 m. **Đã thêm** `tests/test_drone_actions.py`. Mock tests đạt; người dùng xác nhận Phase 2 thành công trên SITL. |
 | 3 · Frame | Equirectangular EN helpers riêng của planner Archimedean | **Đã tạo** `trajectory_planning/coordinate_transform.py` với origin `SIM_HOME`/`VEHICLE_START`/`FIXED_MAP_ORIGIN`, WGS84↔local NED (altitude AMSL), ENU↔NED và planner XY↔NED; **đã thêm** `PositionSource` label và UI field; **đã tạo** `simulation/worlds/uav_sar_ho_guom.sdf` với Gazebo systems Physics/UserCommands/SceneBroadcaster/IMU/AirPressure/NavSat/Sensors, launcher `scripts/start_sitl_ho_guom.sh` (Gazebo standalone để tránh PX4 ghi đè đường dẫn world), và `tests/test_coordinate_transform.py`. Launcher kiểm tra world clock và service tạo entity. 53 unit tests và SITL world/GPS/NED/Fresh/source/disconnect/reconnect đã được người dùng xác nhận. |
-| 4 · Trajectory adapter/validator | Polygonal store và segment geometry hiện có | **Tạo** `trajectory_planning/trajectory_adapter.py` hoặc `trajectory_validator.py` để nạp record theo area ID, kiểm tra schema/frame/độ dài/thứ tự/continuity, chuyển line thành PathSegment NED mà không sửa JSON gốc; tests dữ liệu hợp lệ/lỗi. Không route qua `MissionPlan`. |
-| 5 · Offline controller | Chưa có tracking package | **Tạo** `trajectory_tracking/path_segment.py`, `cross_track_controller.py`, `path_progress.py`, `tracking_config.py`, `tracking_state.py`, `tracking_service.py`; tests cardinal headings, cả hai dấu e_ct, progress/hysteresis và fake-position simulation. Chưa MAVSDK/Offboard. |
+| 4 · Trajectory adapter/validator | Polygonal store, ordered line segments và equation bậc nhất hiện có | **Hoàn thành theo xác nhận người dùng:** `trajectory_planning/trajectory_adapter.py` nạp theo area ID, kiểm tra schema/frame/độ dài/thứ tự/continuity/equation, tạo PathSegment NED ngang mà không sửa JSON gốc. `GUI/map_bridge.py`/`assets/map.js` load và preview record theo area. 62 unit tests đạt; người dùng xác nhận GUI Phase 4 ổn. Không route qua `MissionPlan`. |
+| 5 · Offline controller | PathSegment hình học ngang đã có | **Tạo** `trajectory_tracking/cross_track_controller.py`, `path_progress.py`, `tracking_config.py`, `tracking_state.py`, `tracking_service.py`; tái sử dụng PathSegment Phase 4; tests cardinal headings, cả hai dấu e_ct, progress/hysteresis và fake-position simulation. Chưa MAVSDK/Offboard. |
 | 6 · Offboard | MAVSDK connection/async loop có; Offboard chưa dùng | **Tạo** `drone/offboard_service.py`; **sửa** `DroneClient` để start/send/stop velocity trong loop hiện có, chặn task kép và áp safety; tests MAVSDK mock. Không tạo event loop thứ hai. |
 | 7–8 · SITL path following/progress | Mission state signals có nhưng chỉ cho Mission API | **Mở rộng/tạo** `trajectory_tracking/tracking_service.py` và `mission/mission_manager.py` nếu cần điều phối lifecycle; **sửa** `DroneClient`/UavPage để ghép state→controller→Offboard, transition, pause/stop/failsafe. Giữ Mission Mode độc lập. SITL acceptance phải qua từng bước. |
 | 9 · UI/log/metrics | UavPage telemetry/action UI, map UAV marker/trail, text log | **Sửa** `GUI/uav_page.py`, `GUI/map_bridge.py`, `assets/map.js`; tùy độ lớn **tạo** `GUI/tracking_panel.py` và `trajectory_tracking/tracking_logger.py` cho e_ct/progress/setpoints/CSV. README cập nhật sau khi workflow chạy được. |
