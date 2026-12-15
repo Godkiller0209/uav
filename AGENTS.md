@@ -10,8 +10,9 @@ Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinea
 - Phase 2: hoàn thành theo xác nhận của người dùng sau khi kiểm thử action trên PX4 SITL. Mock tests cũng đạt; không suy rộng thành xác nhận các chức năng ngoài phạm vi phase.
 - Phase 3: hoàn thành theo xác nhận của người dùng: SITL GPS/NED/Fresh/source, Disconnect/source reset, reconnect và 11 coordinate tests đều đạt. PX4 vẫn báo `Yaw estimate error`; chưa kiểm thử bay và không Arm/Takeoff khi cảnh báo còn.
 - Phase 4: hoàn thành theo xác nhận của người dùng sau khi kiểm tra GUI; adapter/validator nạp tuyến Polygonal Spiral theo area và giữ nguyên phương trình bậc nhất trong JSON hiện tại.
-- Phase 5–10: chưa bắt đầu.
-- Lần kiểm tra gần nhất: người dùng xác nhận Phase 4 GUI hoạt động đúng; xem báo cáo Phase 4 cuối file. Phase 5 chưa bắt đầu. PX4 yaw preflight warning vẫn được theo dõi riêng, không thuộc nghiệm thu Phase 4.
+- Phase 5: đã triển khai NCTEF 2D độc lập và trang kiểm thử offline; bộ 80 unit tests đạt trước cập nhật hiển thị kết quả mới nhất. GUI cho chọn gốc O; Q, P/A/B hiển thị theo `x=East−East_O`, `y=North−North_O`; phương trình là `y=ax+b` hoặc `x=c`. Bảng kết quả đổi G thành Q, hiện vector theo Cartesian; bản đồ chỉ vẽ AB đỏ nét đứt, tangent xanh dương, normal xanh lá và V_d tím. Luật NCTEF không đổi. Cập nhật mới qua py_compile, parse JavaScript bằng QJSEngine và `git diff --check`; chưa chạy lại unit tests hoặc GUI. Chờ người dùng kiểm tra GUI trước khi đánh dấu phase hoàn thành.
+- Phase 6–10: chưa bắt đầu.
+- Lần kiểm tra gần nhất: code Phase 5 đang chờ người dùng kiểm tra trang **Bản đồ + Test thuật toán**. Phase này không cần Gazebo/PX4. PX4 yaw preflight warning tiếp tục được theo dõi riêng, không thuộc nghiệm thu Phase 5.
 
 ## Kiến trúc đang có
 
@@ -20,7 +21,7 @@ Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinea
 - coverage_path_planning giữ Zigzag waypoint; mission/mission_service.py đọc data/waypoints.json và tạo MAVSDK MissionPlan.
 - trajectory_planning giữ Archimedean Spiral và Polygonal Inward Spiral. Giữ hai planner tách biệt.
 - drone/drone_client.py quản lý MAVSDK trong QThread và asyncio loop riêng. drone/vehicle_state.py chuẩn hóa telemetry cho GUI.
-- Planner Spiral dùng local XY: X=East, Y=North. Telemetry MAVSDK local position dùng NED: North, East, Down. `trajectory_planning/coordinate_transform.py` có helper đổi các hệ này; adapter Phase 4 đổi XY sang N/E ngang, controller bám tuyến chưa có.
+- Planner Spiral dùng local XY: X=East, Y=North. Telemetry MAVSDK local position dùng NED: North, East, Down. `trajectory_planning/coordinate_transform.py` đổi các hệ này; adapter Phase 4 đổi XY sang N/E ngang; Phase 5 có controller NCTEF offline cho một line, chưa bám tuyến đa đoạn hay telemetry.
 - Mission waypoint là chức năng riêng; preview Spiral hiện không phải MissionPlan và chưa chạy bằng Offboard.
 
 ## Cách làm
@@ -82,7 +83,7 @@ Gazebo Sim hiện đại lấy vị trí địa lý từ `<spherical_coordinates
 
 **Đã triển khai trong code:** `trajectory_planning/trajectory_adapter.py` kiểm tra schema, frame/origin, GPS↔local XY, equations bậc nhất, thứ tự/độ dài/tangent/continuity và tạo `PathSegment` ngang NED trong bộ nhớ. `polygonal_spiral_store.load_area_trajectory()` đọc record theo area ID. `MapBridge` kiểm tra trước khi lưu và nạp; bản đồ nạp tuyến đã lưu khi chọn area, hiển thị đường quét màu đỏ và transition màu xanh. JSON nguồn cùng `uav_relative_geometry.equation` không bị đổi. Unit tests adapter/store/bridge đã được thêm.
 
-**Giới hạn có chủ ý:** PathSegment Phase 4 chỉ chứa hình học ngang. Down bằng 0 trong các vector displacement để biểu diễn đường ngang, không phải cao độ tuyệt đối. Phase 5 sẽ lấy độ cao mục tiêu từ ô `Độ cao Takeoff` trên trang UAV; Phase 4 không ghi độ cao vào JSON và không gửi tuyến qua MissionPlan/MAVSDK/Offboard.
+**Giới hạn có chủ ý:** PathSegment Phase 4 chỉ chứa hình học ngang. Down bằng 0 trong các vector displacement để biểu diễn đường ngang, không phải cao độ tuyệt đối. Khi tích hợp bám tuyến 3D ở phase sau, độ cao mục tiêu lấy từ ô `Độ cao Takeoff` trên trang UAV; Phase 4 không ghi độ cao vào JSON và không gửi tuyến qua MissionPlan/MAVSDK/Offboard.
 
 **Người dùng đã kiểm tra GUI và xác nhận Phase 4 ổn.** Các thao tác nghiệm thu thuộc phase này là tạo/xem tuyến Polygonal Spiral, kiểm tra equation và nạp lại tuyến theo area. Không cần Gazebo và không gửi tuyến lên PX4.
 
@@ -90,11 +91,13 @@ Gazebo Sim hiện đại lấy vị trí địa lý từ `<spherical_coordinates
 
 **Lưu trữ:** theo yêu cầu mới nhất của người dùng, giữ file/schema hiện tại `data/polygonal_spiral_trajectories.json`, một trajectory mỗi area trong collection hiện có. Không chuyển sang `data/trajectories/polygon_spiral/continuous_trajectories.json` và không migrate/xóa dữ liệu.
 
-### Phase 5 — Nonlinear Cross-Track offline
+### Phase 5 — NCTEF trên một đường thẳng, offline
 
-**Codex:** chỉ bám tuyến Polygonal Inward Spiral trong giai đoạn đầu; tái sử dụng `PathSegment` đã adapter từ các đoạn và equation trong store hiện tại. Độ cao mục tiêu phải lấy đúng giá trị đang chọn ở `UavPage.takeoff_altitude` (độ cao trên mặt đất), không tạo ô cấu hình độ cao riêng và không dùng elevation/AMSL của Gazebo làm độ cao tuyến. Khi chuyển sang NED, quy chiếu theo origin dọc đã chọn; nếu origin là mặt đất/Home thì `Down_target = -takeoff_altitude_m`, còn origin khác phải tính offset từ cao độ origin. Tạo progress và nonlinear cross-track controller Python thuần; mô phỏng vị trí giả, chưa gọi MAVSDK. Với t=(B-A)/||B-A||, n=(-t_E,t_N), dùng e_ct=(p-A)·n; chi_path=atan2(t_E,t_N); delta_chi=-atan(k_e·e_ct); chi_d=chi_path+delta_chi; vN=Vref·cos(chi_d); vE=Vref·sin(chi_d); vD=0 trong controller ngang. Có giới hạn vận tốc và kiểm tra quy ước dấu.
+**Đã triển khai:** package Python độc lập `trajectory_tracking/` với models, hình học đường thẳng, controller NCTEF và service; trang **Bản đồ + Test thuật toán** nhận P/A/B từ map, gọi service qua bridge rồi vẽ kết quả. Controller dùng Local NED ngang (North/East), project lên đường thẳng vô hạn, từ chối đường zero-length và input không hợp lệ; không phụ thuộc Qt/MAVSDK. Công thức: `n=(-t_E,t_N)`, `e_ct=(P-A)·n`, `chi_path=atan2(t_E,t_N)`, `delta_chi=-atan(k_e·e_ct)`, `chi_d=wrap_pi(chi_path+delta_chi)`, `v_N=V_ref·cos(chi_d)`, `v_E=V_ref·sin(chi_d)`, `v_D=0`. Kiểm tra tổng vector tiếp tuyến/pháp tuyến bằng vận tốc mong muốn và tốc độ bằng `V_ref`.
 
-**Bạn kiểm thử:** chạy unit tests cho hướng Bắc/Đông/Nam/Tây, e_ct bằng 0 và hai phía đường, giới hạn vận tốc, progress/chuyển đoạn và kết thúc. Xem kết quả mô phỏng offline. Không cho UAV chạy controller ở phase này.
+**Phạm vi hiện tại:** một đường tham chiếu và một lần tính controller. Chưa nối `PathSegment` polygonal nhiều đoạn, chưa có progress, giả lập chuyển động theo thời gian, feedback telemetry, Offboard hoặc lệnh bay. `v_D=0` là đầu ra NCTEF 2D; quy tắc độ cao Takeoff AGL được giữ cho phase tích hợp điều khiển dọc 3D sau này.
+
+**Bạn kiểm thử:** mở GUI, chọn **Test NCTEF**, dùng **Load Example** hoặc chọn O/P/A/B, bấm **Run Algorithm**. Xác nhận bảng có Q, t/n, V_t·t, V_n·n, V_d theo `(x,y)=(East,North)` và góc hiệu chỉnh theo độ. Trên bản đồ chỉ có AB đỏ nét đứt, t xanh dương và n xanh lá đặt tại Q, V_d tím đặt tại UAV; không có mũi tên cho V_t/V_n. Đổi O để xác nhận Q đổi theo gốc nhưng vector components giữ nguyên. Xác nhận `|V_d|=V_ref`; tỷ lệ vẽ chỉ đổi chiều dài mũi tên. Kiểm tra A=B báo lỗi và đổi `V_ref`/`k_e` xóa kết quả cũ. Không cần Gazebo/PX4; không Arm/Takeoff.
 
 ### Phase 6 — MAVSDK Offboard velocity trên SITL
 
@@ -132,13 +135,13 @@ Gazebo Sim hiện đại lấy vị trí địa lý từ `<spherical_coordinates
 
 **Đã làm:** tạo `trajectory_planning/trajectory_adapter.py` với `PathSegment` và validator cho Polygonal Spiral; thêm `load_area_trajectory()` vào store hiện có; `MapBridge` kiểm tra trước khi lưu và nạp tuyến theo area ID; bản đồ tự nạp tuyến đã lưu khi chọn area và tô đường quét đỏ/đường transition xanh. Equation `y=m*x+b`/`x=c` tiếp tục nằm trong `uav_relative_geometry.equation` của JSON hiện tại. Không sửa planner, không đổi đường dẫn store, không thêm Phase 5 controller hay lệnh bay.
 
-**Frame:** adapter kiểm tra GPS/local XY/UAV-relative, thứ tự, độ dài, tangent, equation và continuity. Đổi `X=East, Y=North` thành NED ngang `North=Y, East=X`; Down=0 biểu thị offset ngang, không phải độ cao UAV. JSON không lưu độ cao; target Phase 5 lấy từ `UavPage.takeoff_altitude` và phải đổi sang NED theo origin dọc đã chọn.
+**Frame:** adapter kiểm tra GPS/local XY/UAV-relative, thứ tự, độ dài, tangent, equation và continuity. Đổi `X=East, Y=North` thành NED ngang `North=Y, East=X`; Down=0 biểu thị offset ngang, không phải độ cao UAV. JSON không lưu độ cao; khi thêm điều khiển dọc 3D, target AGL lấy từ `UavPage.takeoff_altitude` và đổi sang NED theo origin dọc đã chọn.
 
 **Kiểm tra tự động:** `.venv/bin/python -m unittest discover -s tests -v` đạt 62 tests, gồm adapter hợp lệ/lỗi, sai area, equation hỏng, dữ liệu không hữu hạn, tuyến đứt, store load đúng area và bridge nạp tuyến. `git diff --check` đạt. Node.js không có trong môi trường nên chưa chạy JS parser. Người dùng sau đó xác nhận đã kiểm tra GUI và Phase 4 ổn.
 
 **Kết quả GUI:** người dùng xác nhận các kiểm tra Phase 4 đạt. Không có thêm chi tiết riêng từng thao tác trong lượt xác nhận; không suy rộng kết quả này sang controller hay bay SITL.
 
-**Tiêu chí đạt:** unit tests đạt và người dùng xác nhận GUI Phase 4 ổn. Phase 4 hoàn thành; Phase 5 offline controller chưa bắt đầu.
+**Tiêu chí đạt tại thời điểm kết thúc Phase 4:** unit tests đạt và người dùng xác nhận GUI Phase 4 ổn. Phase 5 sau đó được triển khai; xem báo cáo Phase 5 bên dưới.
 
 ## Quy ước dữ liệu cần giữ
 
@@ -186,3 +189,21 @@ Người dùng báo `gz_bridge` timeout. Đọc source PX4 checkout `/home/god/P
 Launcher được sửa để chạy `gz sim -s` trực tiếp với file SDF dự án, chờ topic clock của world xuất hiện, tùy chọn mở GUI, rồi khởi chạy PX4 với `PX4_GZ_STANDALONE=1`. Resource path chứa world dự án và model assets từ PX4; PX4 checkout không bị sửa. Mock binaries xác nhận thứ tự khởi chạy, biến môi trường và cleanup; cần chạy lại với Gazebo/PX4 thật để xác nhận tích hợp.
 
 Người dùng kiểm tra và ban đầu chỉ thấy `/world/uav_sar_ho_guom/clock`. Đối chiếu `simulation/worlds/uav_sar_ho_guom.sdf` với `Tools/simulation/gz/worlds/default.sdf` cho thấy world dự án thiếu các world system plugins; vì vậy world clock có nhưng không có NavSat/Sensors và dịch vụ `/world/uav_sar_ho_guom/create` để PX4 spawn model. Đã bổ sung các plugin từ world PX4 và sửa launcher đợi cả clock lẫn create service trước khi chạy PX4. Người dùng sau đó xác nhận topic sensor, GPS/NED Fresh, disconnect/reconnect và coordinate tests đều đạt. Mock/unit checks đạt; yaw preflight warning còn là vấn đề riêng trước khi bay.
+
+### Báo cáo triển khai Phase 5 · 2026-12-14 · CHỜ NGƯỜI DÙNG KIỂM TRA GUI
+
+**Đã làm:** tạo package Python độc lập `trajectory_tracking/` gồm model NED, line geometry, NCTEF controller và service. Thêm trang **Bản đồ + Test thuật toán** qua `GUI/tracking_test_page.py`, bridge offline `GUI/tracking_test_bridge.py` và assets `assets/tracking_test.html`/`assets/tracking_test.js`; thêm nút vào `GUI/main_window.py`. Click trên map được đổi GPS→NED qua helper hiện có. JS chỉ gọi bridge và vẽ, không chứa công thức điều khiển. Trang vẽ P/A/B, điểm chiếu Q, AB nét đứt, P–Q, tangent/normal và vận tốc tổng hợp; hai vector thành phần vận tốc chỉ có trong bảng. Không thêm dependency, không dùng DroneClient/MAVSDK, không sửa planner hay trajectory JSON.
+
+**Quy ước:** controller nhận tọa độ NED ngang `(North, East)` mét, đường tổng quát xử lý cả phương ngang/đứng/chéo, projection lên đường thẳng vô hạn, e_ct có dấu theo `n=(-t_E,t_N)`. Dùng `delta_chi=-atan(k_e·e_ct)` không chia `V_ref`, wrap heading, phân rã vector kiểm tra đúng tổng và `v_D=0`. GUI cho chọn gốc O trên bản đồ rồi hiển thị `x=East−East_O`, `y=North−North_O`; phương trình là `y=a*x+b` hoặc `x=c` nếu đường đứng. NCTEF vẫn dùng NED và không phụ thuộc gốc hiển thị. Tốc độ phải dương; gain không âm; A/B trùng hoặc gần trùng và dữ liệu không hữu hạn bị từ chối. Quy tắc target altitude lấy từ `UavPage.takeoff_altitude` (AGL) vẫn áp dụng khi tích hợp điều khiển dọc 3D ở phase sau.
+
+**Kiểm tra tự động:** `.venv/bin/python -m unittest discover -s tests -v` đạt **80 tests**, gồm 18 test mới cho line geometry, controller, service và bridge; `py_compile` các module/test mới đạt; `git diff --check` đạt. JavaScript parse thành công bằng Qt QJSEngine. GUI QtWebEngine chưa được chạy tương tác trong sandbox, nên chưa xác nhận render thật.
+
+**Bạn kiểm thử:** từ thư mục dự án chạy `source .venv/bin/activate && python main.py`; mở **Test NCTEF**, bấm **Load Example** rồi **Run Algorithm**. Kiểm tra bảng Q, t/n, V_t·t, V_n·n, V_d dạng Cartesian; `v_D=0`, `|V_d|=V_ref` và e_ct có dấu. Bản đồ chỉ vẽ đường AB đỏ nét đứt, tangent/normal tại Q và V_d tại UAV; V_t/V_n không được vẽ. Sau đó đổi vị trí/tham số và kiểm tra kết quả cũ bị xóa; đặt A và B trùng để xác nhận báo lỗi. Không cần Gazebo/PX4 và không gửi lệnh UAV.
+
+**Tiêu chí nghiệm thu:** ví dụ mặc định tính được; P ở hai phía đường cho dấu e_ct trái dấu và correction hướng về đường; `|V|=V_ref`; vector thành phần cộng lại thành vector mong muốn; O=(0,0), tọa độ P/A/B và phương trình dùng cùng trục x=East/y=North; đổi O chỉ dịch hệ tọa độ (a giữ nguyên, b đổi phù hợp); thay đổi input không để lại kết quả cũ; invalid segment báo lỗi. Phase 5 chưa đánh dấu hoàn thành cho tới khi người dùng kiểm tra GUI.
+
+**Còn thiếu:** GUI acceptance; controller hiện xử lý một đường mỗi lần, chưa bám Polygonal Spiral nhiều đoạn, chưa có progress/mô phỏng theo thời gian/telemetry/Offboard. Phase 6 chưa bắt đầu.
+
+**Cập nhật giao diện tọa độ:** theo yêu cầu mới, GUI cho click chọn O trên bản đồ; controller inputs vẫn giữ NED nội bộ, còn P/A/B hiển thị `x=East−East_O`, `y=North−North_O`. Phương trình AB dùng cùng gốc O (`y=ax+b`, đường đứng `x=c`); `Load Example` đặt O ở gốc bản đồ. Cập nhật này thay lựa chọn gốc UAV trước đó. `py_compile`, parse JavaScript bằng QJSEngine và `git diff --check` đều đạt; chưa chạy lại unit tests hoặc kiểm tra GUI.
+
+**Cập nhật bảng và bản đồ theo yêu cầu người dùng:** giữ nguyên luật NCTEF. Bảng đổi tên điểm chiếu thành Q, hiển thị Q theo gốc O; t/n, V_t·t, V_n·n và V_d hiển thị theo `(x,y)=(East,North)`. Bản đồ chỉ vẽ AB đỏ nét đứt, tangent xanh dương và normal xanh lá từ Q, cùng V_d tím từ UAV; không vẽ vector thành phần vận tốc. Tỷ lệ hiển thị chỉ tác động chiều dài mũi tên V_d. `py_compile`, parse JavaScript bằng QJSEngine và `git diff --check` đều đạt; unit tests chưa chạy lại và GUI còn chờ người dùng kiểm tra.

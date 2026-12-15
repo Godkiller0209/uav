@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import (
 )
 
 from .map_page import MapPage
+from .tracking_test_page import TrackingTestPage
 from .uav_page import UavPage
 
 
@@ -38,6 +39,7 @@ class GPSMap(QWidget):
         self.map_page = MapPage(self)
         self.map_view = self.map_page.map_view
         self.bridge = self.map_page.bridge
+        self.tracking_test_page = TrackingTestPage(self)
         self.uav_page = UavPage(self)
         self.uav_page.connection_state_changed.connect(
             self._update_connection_header
@@ -50,6 +52,7 @@ class GPSMap(QWidget):
         self.pages.setObjectName("pages")
         self.pages.addWidget(self.map_page)
         self.pages.addWidget(self.uav_page)
+        self.pages.addWidget(self.tracking_test_page)
 
     def _create_layout(self):
         root_layout = QVBoxLayout(self)
@@ -107,8 +110,12 @@ class GPSMap(QWidget):
 
         self.map_nav_button = self._make_nav_button("📍\nBản đồ", sidebar)
         self.uav_nav_button = self._make_nav_button("🚁\nUAV", sidebar)
+        self.tracking_test_nav_button = self._make_nav_button(
+            "🧪\nTest NCTEF", sidebar
+        )
         layout.addWidget(self.map_nav_button)
         layout.addWidget(self.uav_nav_button)
+        layout.addWidget(self.tracking_test_nav_button)
 
         for label in (
             "▤\nKế hoạch",
@@ -147,11 +154,15 @@ class GPSMap(QWidget):
     def _connect_navigation(self):
         self.map_nav_button.clicked.connect(self.show_map_page)
         self.uav_nav_button.clicked.connect(self.show_uav_page)
+        self.tracking_test_nav_button.clicked.connect(
+            self.show_tracking_test_page
+        )
 
     def show_map_page(self):
         self.pages.setCurrentWidget(self.map_page)
         self.map_nav_button.setChecked(True)
         self.uav_nav_button.setChecked(False)
+        self.tracking_test_nav_button.setChecked(False)
         QTimer.singleShot(
             100,
             lambda: self.map_view.page().runJavaScript(
@@ -163,6 +174,19 @@ class GPSMap(QWidget):
         self.pages.setCurrentWidget(self.uav_page)
         self.map_nav_button.setChecked(False)
         self.uav_nav_button.setChecked(True)
+        self.tracking_test_nav_button.setChecked(False)
+
+    def show_tracking_test_page(self):
+        self.pages.setCurrentWidget(self.tracking_test_page)
+        self.map_nav_button.setChecked(False)
+        self.uav_nav_button.setChecked(False)
+        self.tracking_test_nav_button.setChecked(True)
+        QTimer.singleShot(
+            100,
+            lambda: self.tracking_test_page.map_view.page().runJavaScript(
+                "if (window.invalidateMapSize) window.invalidateMapSize();"
+            ),
+        )
 
     def _update_connection_header(self, connected, message):
         self.connection_status.setText(

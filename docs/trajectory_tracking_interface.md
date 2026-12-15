@@ -1,63 +1,100 @@
-# Giao diện dữ liệu planner và trajectory tracker
+# Giao diện planner và trajectory tracker
 
-Đây là hợp đồng giữa planner và tracker. Phase 4 đã cài `PathSegment` hình
-học trong `trajectory_planning.trajectory_adapter`; controller và tham chiếu
-theo thời gian vẫn thuộc Phase 5 trở đi. Planner mô tả đường hình học; tracker
-sau này sẽ so sánh vị trí đó với trạng thái ước lượng từ telemetry.
+Tài liệu này phân biệt hình học tuyến của planner với controller NCTEF. Phase
+5 triển khai controller cho **một đường thẳng tham chiếu trong mặt phẳng NED**
+và trang kiểm thử offline. Nó chưa nối các segment Polygonal Spiral, chưa lấy
+telemetry làm feedback và không gửi lệnh tới PX4.
 
-## PathSegment hiện có cho Polygonal Spiral
+## NCTEF Phase 5
 
-Adapter xác thực từng line trong
-`data/polygonal_spiral_trajectories.json`, giữ nguyên equation nguồn và tạo
-`PathSegment` trong bộ nhớ. Segment có thứ tự, loại (`boundary_scan` hoặc
-`transition`), layer, điểm đầu/cuối, độ dài, tangent N/E và phương trình bậc
-nhất. Planner dùng X=East/Y=North; adapter đổi thành NED ngang với North=Y,
-East=X. Các thành phần Down bằng 0 ở đây chỉ là offset ngang; JSON chưa có
-độ cao tuyến, nên không được xem chúng là cao độ bay. Theo yêu cầu người dùng,
-controller Phase 5 phải lấy target altitude từ ô `Độ cao Takeoff` trên trang
-UAV (độ cao trên mặt đất, cùng giá trị đã đặt cho Takeoff), không thêm cấu hình
-độ cao độc lập.
+Package Python độc lập nằm trong `trajectory_tracking/`:
 
-Khi dựng tham chiếu 3D, phải giữ loại datum rõ ràng: với NED gốc tại Home/mặt
-đất, `Down_target = -takeoff_altitude_m`; nếu chọn origin khác, tính Down từ
-cao độ origin đã đo. Không dùng trực tiếp elevation của Gazebo hoặc AMSL làm
-giá trị Takeoff. Độ cao thực tế để feedback lấy từ `relative_altitude_m`.
+- `models/tracking_data.py`: `NEDPoint`, `TrackingInput`, `TrackingOutput` và
+  `LineEquation`, dùng mét, m/s, radian và gain m⁻¹.
+- `geometry/line_geometry.py`: đường thẳng vô hạn qua A/B, tangent/normal,
+  heading, hình chiếu UAV lên đường và signed cross-track error.
+- `controllers/nonlinear_cross_track.py`: luật NCTEF thuần Python.
+- `services/tracking_service.py`: interface nhận mapping và trả kết quả hợp lệ
+  hoặc lỗi có cấu trúc.
 
-Equation nguồn vẫn nằm trong
-`segments[].uav_relative_geometry.equation`: `y=m*x+b` hoặc `x=c` cho đoạn
-đứng. Controller nên dùng vector đầu-cuối để tính cross-track, vì cách này
-cũng xử lý được đoạn đứng; equation được giữ để kiểm tra, giải thích và hiển
-thị.
+Vị trí đầu vào là `north_m/east_m`; không đưa altitude vào controller phẳng.
+Điểm chiếu tính trên **đường thẳng vô hạn**, do đó tham số hình chiếu `s` có
+thể nhỏ hơn 0 hoặc lớn hơn 1. Quy ước và công thức:
 
-Mỗi mẫu tham chiếu nên có dạng:
-
-```python
-{
-    "time_s": 12.5,
-    "position_m": {"x": 42.0, "y": 18.0, "z": 20.0},
-    "velocity_m_s": {"x": 3.0, "y": 0.5, "z": 0.0},
-    "acceleration_m_s2": {"x": 0.0, "y": -0.2, "z": 0.0},
-    "heading_rad": 0.17,
-}
+```text
+d = B - A
+L = hypot(d_N, d_E)                 # L phải lớn hơn ngưỡng tối thiểu
+t = (d_N/L, d_E/L)
+n = (-t_E, t_N)
+G = A + ((P-A)·t)t
+e_ct = (P-A)·n
+chi_path = atan2(t_E, t_N)
+delta_chi = -atan(k_e * e_ct)
+chi_d = wrap_pi(chi_path + delta_chi)
+v_N = V_ref*cos(chi_d)
+v_E = V_ref*sin(chi_d)
+v_D = 0
+V_tangent = V_ref*cos(delta_chi)
+V_normal = V_ref*sin(delta_chi)
 ```
 
-- `time_s`: thời gian tương đối đơn điệu từ đầu segment/quỹ đạo.
-- `position_m`: vị trí tham chiếu trong một local frame có gốc và phép chiếu
-  được ghi metadata; với Polygonal Spiral, target altitude lấy từ ô Takeoff
-  trên trang UAV và `z` phải tuân theo trục/dấu dọc của frame (ENU Up dương,
-  NED Down dương) trước khi gửi bay.
-- `velocity_m_s`, `acceleration_m_s2`: đạo hàm tham chiếu theo cùng frame.
-- `heading_rad`: tùy chọn, suy ra từ vận tốc ngang khi tốc độ khác 0.
+Đường tổng quát lưu dưới dạng `normal_north*N + normal_east*E + constant = 0`,
+nên không có ngoại lệ riêng cho đường đứng. Đường có độ dài bằng 0/quá nhỏ,
+tọa độ không hữu hạn, tốc độ không dương và gain âm đều bị từ chối. Vận tốc
+tangent/normal phân rã thành vector N/E cùng tổng với vận tốc mong muốn; tốc
+độ ngang bằng `V_ref`.
 
-Planner không được phụ thuộc vào tracker. Tracker cần interface chung để có
-thể thay Cascaded PID bằng Backstepping. Sau này có thể tách vòng position,
-velocity và attitude/rate theo loại setpoint: Python gửi position/velocity/
-acceleration ở Offboard; PX4 thường giữ các vòng ổn định attitude/rate và
-actuator cấp thấp. Cần kiểm tra cụ thể loại setpoint mà MAVSDK/PX4 hỗ trợ trước
-khi triển khai.
+## GUI kiểm thử offline
 
-Các đoạn Spiral sau khi clip có thể rời nhau. Mỗi segment phải có thời gian
-riêng hoặc cần một connector an toàn đã được planner xác minh; không được đặt
-hai điểm cuối/đầu rời nhau thành hai mẫu liền kề cùng một timeline mà không
-mô tả chuyển tiếp. Phiên bản planner hiện tại chỉ xuất vị trí XY/GPS từng
-segment và chưa xuất các tham chiếu vận tốc, gia tốc, độ cao hay thời gian.
+`GUI/tracking_test_page.py` mở trang **Bản đồ + Test thuật toán**. Trang dùng
+`GUI/tracking_test_bridge.py` và `assets/tracking_test.html` /
+`assets/tracking_test.js`. Bridge đổi điểm GPS click trên bản đồ sang local
+NED bằng `trajectory_planning.coordinate_transform`; controller chỉ nhận N/E
+theo mét. JavaScript không tính công thức điều khiển, chỉ nhập liệu, gọi
+bridge và hiển thị phản hồi.
+
+Chọn gốc O, vị trí UAV/P và hai điểm A/B trên bản đồ, hoặc chọn **Load Example**
+(tự đặt O ở tâm bản đồ), rồi bấm **Run Algorithm**. Bản đồ hiển thị O/P/A/B/Q,
+đường AB đỏ nét đứt, đoạn vuông góc P–Q, tangent xanh dương và normal xanh lá
+bắt đầu ở Q, cùng vận tốc tổng hợp màu tím bắt đầu ở UAV. Hai thành phần vận
+tốc tangent/normal chỉ hiện dưới dạng `(x,y)` trong bảng, không vẽ thành vector.
+Tỷ lệ vẽ chỉ đổi chiều dài mũi tên V_d; không thay đổi vận tốc trong kết quả.
+Đổi input sẽ xóa kết quả cũ.
+**Reset Result** giữ các điểm đầu vào; các nút xóa UAV, A/B hoặc toàn bộ hoạt
+động riêng.
+
+Phương trình AB trên GUI dùng hệ Descartes có gốc O do người dùng click trên
+bản đồ: `x = East − East_O`, `y = North − North_O`; O có tọa độ `(0,0)`, còn
+UAV/P và điểm chiếu Q được hiển thị theo tọa độ `(x,y)` tương đối với O.
+Vector hiển thị dạng `(x,y)=(East,North)`; vector không tịnh tiến theo O. Đường
+không đứng hiển thị `y = a*x + b`; đường đứng hiển thị `x = c` vì không thể biểu diễn bằng
+slope-intercept. Phương trình tham số cũng dùng cùng gốc O. Hình học và
+controller lõi vẫn dùng Local NED `(North, East)`; phép đổi trục/gốc này chỉ
+dùng để hiển thị tọa độ và phương trình trong GUI.
+
+Trang này là offline và không có tham chiếu tới `DroneClient`, MAVSDK, Arm,
+Takeoff hay Offboard.
+
+## Tích hợp quỹ đạo trong các phase sau
+
+Phase 4 adapter hiện xác thực từng line trong
+`data/polygonal_spiral_trajectories.json`, giữ nguyên equation nguồn và tạo
+`PathSegment` trong bộ nhớ. Planner dùng X=East/Y=North; adapter đổi thành NED
+ngang với North=Y, East=X. Down bằng 0 ở đây chỉ biểu diễn offset ngang.
+Phase 5 chưa dùng các `PathSegment` đó để điều khiển; khi tích hợp multi-segment
+cần thêm progress/chuyển segment và xử lý segment cuối.
+
+Độ cao mục tiêu khi bay Polygonal Spiral vẫn lấy đúng giá trị
+`UavPage.takeoff_altitude` (AGL), không thêm ô cấu hình riêng và không dùng
+elevation/AMSL của Gazebo làm độ cao Takeoff. Khi triển khai tham chiếu dọc
+NED, phải quy chiếu theo origin: với origin tại mặt đất/Home,
+`Down_target = -takeoff_altitude_m`; origin khác phải tính offset từ cao độ
+origin. Feedback độ cao thực tế lấy từ `relative_altitude_m`. Quy tắc này dành
+cho phase tích hợp điều khiển 3D; NCTEF Phase 5 đặt `v_D=0` và không điều
+khiển độ cao.
+
+Các segment sau khi clip có thể rời nhau. Không đặt endpoint rời nhau thành
+hai mẫu liền kề trên timeline nếu chưa tạo/kiểm tra connector an toàn. Planner
+hiện chỉ xuất hình học XY/GPS và chưa xuất tham chiếu vận tốc, gia tốc, độ cao
+hoặc thời gian. Planner vẫn độc lập với tracker để sau này có thể thay luật
+điều khiển mà không viết lại planner.

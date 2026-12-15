@@ -30,9 +30,12 @@ luồng Mission cũ được giữ lại để tiếp tục dùng.
 - Phase 1 và Phase 3 được người dùng xác nhận hoàn thành trên SITL: GPS gần
   origin, NED/Fresh, disconnect stale/source reset, reconnect và 11 coordinate
   tests đạt.
+- Phase 5 đang triển khai bộ NCTEF thuần Python cho một đường thẳng và trang
+  **Bản đồ + Test thuật toán** để thử offline. Trang chưa dùng telemetry và
+  không gửi lệnh tới PX4; cần người dùng kiểm tra GUI để nghiệm thu phase.
 - PX4 hiện có cảnh báo `Yaw estimate error`; không Arm/Takeoff khi cảnh báo còn.
-- Chưa triển khai Cascaded PID, Backstepping, Offboard setpoint liên tục hay
-  điều phối nhiều UAV.
+- Chưa triển khai bám tuyến đa đoạn, điều khiển độ cao 3D, Cascaded PID,
+  Backstepping, Offboard setpoint liên tục hay điều phối nhiều UAV.
 
 ## Phương pháp Archimedean Spiral
 
@@ -93,7 +96,8 @@ khác. Đây là hình học đường bay, chưa có thời gian, vận tốc h
 GUI/                         PyQt5 pages, QWebChannel bridge
 assets/                      Leaflet HTML/JavaScript
 coverage_path_planning/      Zigzag waypoint tương thích Mission cũ
-trajectory_planning/         Thuật toán quỹ đạo, tách khỏi GUI/PX4
+trajectory_planning/         Planner, adapter và phép đổi hệ tọa độ
+trajectory_tracking/         Models, hình học và controller NCTEF độc lập
 drone/                       DroneClient, MAVSDK và telemetry
 mission/                     Xác thực và tạo MAVSDK MissionPlan
 tests/                       Unit test hình học và lưu trữ trajectory
@@ -200,6 +204,39 @@ Bản đồ phân biệt polygon, tâm Spiral và từng segment quỹ đạo. K
 thể tạo nhiều segment; không có đường nối ngoài vùng. Xóa/tạo lại bằng cách
 đổi tham số và nhấn Generate Trajectory. Zigzag cũ vẫn chọn được riêng.
 
+## Dùng trang Bản đồ + Test thuật toán
+
+Phase 5 thêm trang kiểm thử NCTEF offline trong thanh điều hướng bên trái.
+Trang nhận vị trí theo local NED ngang (North/East, mét), chạy controller
+Python và vẽ hình học/vector lên bản đồ. Cần Internet để tải nền OpenStreetMap.
+
+1. Chạy GUI bằng `.venv/bin/python main.py` hoặc lệnh trong phần bắt đầu nhanh.
+2. Chọn **Test NCTEF** ở thanh bên trái.
+3. Bấm **Load Example** để điền ví dụ (gốc O được đặt tại tâm bản đồ), hoặc
+   chọn **Chọn gốc O** và click bản đồ. Sau đó chọn UAV/P, rồi chọn A và B.
+4. P/A/B được hiển thị theo Descartes gốc O: `x=East−East_O`,
+   `y=North−North_O`. Kiểm tra phương trình AB, `V_ref` và `k_e`; bấm
+   **Run Algorithm**. Bản đồ hiện Q, đoạn P–Q, đường AB đỏ nét đứt, tangent
+   xanh dương và pháp tuyến xanh lá tại Q, cùng vận tốc tổng hợp màu tím tại
+   UAV. Bảng bên phải hiện Q, t/n, các thành phần vận tốc và V_d theo cặp
+   Cartesian `(x,y)=(East,North)`.
+5. Đổi vị trí hoặc tham số sẽ xóa kết quả cũ. **Reset Result** chỉ xóa kết quả;
+   **Xóa UAV**, **Xóa A/B**, **Xóa gốc O** và **Clear All** xóa dữ liệu tương ứng.
+
+`V_ref` phải dương, `k_e` không âm và A/B không được trùng nhau. Phương trình
+hình học và controller dùng đường thẳng vô hạn qua A/B; vị trí hình chiếu có
+thể nằm ngoài đoạn hữu hạn AB. Phương trình trên GUI dùng hệ Descartes lấy
+điểm O trên bản đồ làm gốc, `x=East−East_O`, `y=North−North_O`, hiển thị
+`y=ax+b` hoặc `x=c` cho đường đứng. `V_ref` là độ lớn vận tốc ngang mong muốn;
+luật NCTEF hiện tại giữ `|V_d|=V_ref`. Tỷ lệ vector chỉ điều chỉnh chiều dài
+mũi tên tổng hợp màu tím trên bản đồ, không thay đổi vận tốc tính toán. Hai
+vector thành phần tiếp tuyến/pháp tuyến chỉ hiện trong bảng kết quả.
+
+Trang này không kết nối UAV, không dùng Mission API, không Arm/Takeoff và
+không gửi lệnh MAVSDK/Offboard. NCTEF ở phase này là controller ngang 2D với
+`v_D=0`; quy tắc độ cao Polygonal Spiral lấy từ ô `Độ cao Takeoff` trên trang
+UAV chỉ áp dụng khi triển khai bám tuyến 3D ở phase sau.
+
 ## Kiểm tra
 
 Chạy toàn bộ unit tests (không cần PX4/Gazebo):
@@ -209,16 +246,17 @@ python -m unittest discover -s tests -v
 ```
 
 Test bao gồm hình học Archimedean/Polygonal Spiral, đồng bộ lưu trữ khu vực,
-đổi hệ tọa độ WGS84/ENU/NED, MAVSDK action interlock và telemetry lifecycle.
-Toàn bộ 53 unit tests hiện đạt offline; đây không thay thế kiểm tra custom world
-trên PX4/Gazebo SITL.
+đổi hệ tọa độ WGS84/ENU/NED, MAVSDK action interlock, telemetry lifecycle và
+NCTEF (cardinal headings, projection/sign, giới hạn đầu vào, vector
+decomposition). Kết quả và tổng số test gần nhất được ghi trong báo cáo Phase 5
+của `AGENTS.md`; unit tests offline không thay thế kiểm tra SITL.
 
 ## Hướng nghiên cứu sau
 
 - Đánh giá planner trên polygon thực và cải tiến bao phủ vùng biên/góc.
 - Chọn chiến lược connector an toàn hoặc trajectory kiểu offset thích nghi.
-- Định nghĩa điểm tham chiếu `(position, velocity, acceleration, time)` dùng
-  chung giữa planner và tracker; xem
+- Mở rộng từ kiểm thử NCTEF trên một đường sang progress và bám nhiều segment
+  Polygonal Spiral; xem
   [`docs/trajectory_tracking_interface.md`](docs/trajectory_tracking_interface.md).
 - So sánh Cascaded PID và Backstepping trong module control riêng.
 - Nghiên cứu Offboard để gửi setpoint liên tục; Mission API chỉ giữ làm luồng

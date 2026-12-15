@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Bản đồ + Test thuật toán</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+    <style>
+        :root {
+            color-scheme: dark;
+            --panel: #11223a;
+            --panel-border: #263d5c;
+            --text: #edf4ff;
+            --muted: #9db0c9;
+            --blue: #1769d2;
+        }
+        * { box-sizing: border-box; }
+        html, body {
+            width: 100%; height: 100%; margin: 0; overflow: hidden;
+            background: #0d1b2e; color: var(--text);
+            font: 13px "Segoe UI", Arial, sans-serif;
+        }
+        button, input { font: inherit; }
+        #workspace {
+            display: grid; grid-template-columns: minmax(0, 1fr) 390px;
+            gap: 10px; width: 100%; height: 100%; padding: 9px;
+            background: #0d1b2e;
+        }
+        #map {
+            width: 100%; height: 100%; min-width: 0; min-height: 0;
+            background: #d6e0e8; border: 1px solid var(--panel-border);
+            border-radius: 9px;
+        }
+        #panel {
+            min-height: 0; display: flex; flex-direction: column;
+            overflow: hidden; border: 1px solid var(--panel-border);
+            border-radius: 9px; background: var(--panel);
+        }
+        #panel-content { min-height: 0; overflow: auto; padding: 12px; }
+        h1 { margin: 0 0 5px; font-size: 17px; }
+        h2 { margin: 0 0 8px; font-size: 13px; }
+        .subtitle { margin-bottom: 10px; color: var(--muted); font-size: 11px; }
+        .offline-note {
+            padding: 8px; margin-bottom: 10px; border: 1px solid #355577;
+            border-radius: 6px; color: #c8e3ff; background: #10243c;
+            font-size: 11px; line-height: 1.4;
+        }
+        .section { padding: 9px 0; border-top: 1px solid var(--panel-border); }
+        .button-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+        .button-row { display: flex; flex-wrap: wrap; gap: 6px; }
+        button {
+            min-height: 34px; padding: 6px 8px; border: 1px solid #385474;
+            border-radius: 6px; color: var(--text); background: #1a2d48;
+            cursor: pointer;
+        }
+        button:hover { background: #254263; }
+        button:disabled { opacity: .45; cursor: not-allowed; }
+        button.primary { border-color: #2478dd; background: var(--blue); font-weight: 700; }
+        button.active { border-color: #35a86a; background: #155c38; }
+        .field-label { display: block; margin: 7px 0 4px; color: #d4e0ef; }
+        input {
+            width: 100%; min-height: 33px; padding: 6px 8px;
+            border: 1px solid #304969; border-radius: 5px;
+            color: var(--text); background: #0d1a2c;
+        }
+        input[readonly] { color: #b9cbe1; }
+        .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+        .point-card { padding: 7px; border: 1px solid #304969; border-radius: 6px; }
+        .point-card strong { display: block; margin-bottom: 5px; }
+        .point-card input { margin-top: 4px; }
+        .small { color: var(--muted); font-size: 10px; line-height: 1.35; }
+        .equation, #result-list {
+            padding: 7px; border: 1px solid #304969; border-radius: 6px;
+            background: #0d1a2c; overflow-wrap: anywhere;
+        }
+        .equation { margin-top: 5px; font: 11px/1.5 monospace; }
+        #result-list { display: grid; grid-template-columns: 1fr auto; gap: 5px 9px; margin: 0; }
+        #result-list dt { color: #b9cbe1; }
+        #result-list dd { margin: 0; font-family: monospace; text-align: right; }
+        #status {
+            min-height: 38px; margin-top: 8px; padding: 8px;
+            border: 1px solid #304969; border-radius: 6px;
+            color: #dce8f7; background: #0d1a2c; font-size: 11px;
+        }
+        #legend { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; font-size: 10px; }
+        .legend-item { display: flex; align-items: center; gap: 6px; }
+        .swatch { width: 17px; height: 3px; flex: 0 0 17px; background: currentColor; }
+        .dot { width: 10px; height: 10px; border-radius: 50%; background: currentColor; }
+        .map-label { color: #fff; background: #172a45; border: 1px solid #fff; border-radius: 11px; padding: 2px 5px; font-weight: 700; }
+        .vector-arrow { display: inline-block; color: #fff; font-size: 22px; line-height: 22px; text-shadow: 0 0 3px #111; }
+        @media (max-width: 880px) {
+            #workspace { grid-template-columns: minmax(0, 1fr) 320px; }
+        }
+        @media (max-width: 700px) {
+            #workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: 45% 55%; }
+        }
+    </style>
+</head>
+<body>
+<main id="workspace">
+    <div id="map" aria-label="Bản đồ kiểm thử NCTEF offline"></div>
+    <aside id="panel">
+        <div id="panel-content">
+            <h1>Bản đồ + Test thuật toán</h1>
+            <div class="subtitle">Nonlinear Cross-Track Error Feedback · NCTEF</div>
+            <div class="offline-note">
+                Chế độ offline. Controller nhận Local NED ngang; tọa độ hiển thị dùng Descartes với gốc O do bạn chọn.
+                Không kết nối và không gửi lệnh đến PX4/UAV. NCTEF hiện đặt v_D = 0;
+                độ cao bám 3D sau này lấy từ ô Takeoff trên trang UAV.
+            </div>
+
+            <section class="section">
+                <h2>Chọn điểm trên bản đồ</h2>
+                <div class="button-grid">
+                    <button id="choose-origin" type="button">⭕ Chọn gốc O</button>
+                    <button id="choose-uav" type="button">📍 Chọn vị trí UAV</button>
+                    <button id="choose-segment" type="button">↔ Chọn lại A và B</button>
+                    <button id="clear-origin" type="button">Xóa gốc O</button>
+                </div>
+                <div class="button-row" style="margin-top:6px">
+                    <button id="clear-uav" type="button">Xóa UAV</button>
+                    <button id="clear-segment" type="button">Xóa A/B</button>
+                    <button id="load-example" type="button">Load Example</button>
+                    <button id="clear-all" type="button">Clear All</button>
+                </div>
+                <div id="origin-state" class="small" style="margin-top:6px">Gốc tọa độ O: chưa chọn</div>
+                <div id="status" role="status" aria-live="polite">Chọn vị trí UAV và hai điểm A, B trên bản đồ hoặc Load Example.</div>
+            </section>
+
+            <section class="section">
+                <h2>Dữ liệu đầu vào · Descartes gốc O (m)</h2>
+                <div class="grid-2">
+                    <div class="point-card"><strong>UAV / P</strong>
+                        <label class="small">x (East)</label><input id="uav-x" readonly value="—">
+                        <label class="small">y (North)</label><input id="uav-y" readonly value="—">
+                    </div>
+                    <div class="point-card"><strong>Điểm A</strong>
+                        <label class="small">x (East)</label><input id="a-x" readonly value="—">
+                        <label class="small">y (North)</label><input id="a-y" readonly value="—">
+                    </div>
+                    <div class="point-card"><strong>Điểm B</strong>
+                        <label class="small">x (East)</label><input id="b-x" readonly value="—">
+                        <label class="small">y (North)</label><input id="b-y" readonly value="—">
+                    </div>
+                    <div class="point-card"><strong>Trạng thái</strong>
+                        <div id="input-state" class="small">Chưa đủ P, A, B</div>
+                    </div>
+                </div>
+            </section>
+
+            <section class="section">
+                <h2>Hình học đường AB</h2>
+                <div id="line-frame" class="small">Chọn gốc O trên bản đồ: x = East − East_O, y = North − North_O; O = (0, 0).</div>
+                <div id="line-general" class="equation">Phương trình tổng quát: —</div>
+                <div id="line-parametric" class="equation">Phương trình tham số: —</div>
+                <div class="grid-2" style="margin-top:6px">
+                    <div id="line-length" class="small">L = —</div>
+                    <div id="line-heading" class="small">Heading = —</div>
+                    <div id="line-tangent" class="small">t (x,y) = —</div>
+                    <div id="line-normal" class="small">n (x,y) = —</div>
+                </div>
+            </section>
+
+            <section class="section">
+                <h2>Thông số NCTEF</h2>
+                <div class="grid-2">
+                    <div><label class="field-label" for="v-ref">V_ref (m/s)</label>
+                        <input id="v-ref" type="number" min="0.01" step="0.1" value="3.0"></div>
+                    <div><label class="field-label" for="k-e">k_e (m⁻¹)</label>
+                        <input id="k-e" type="number" min="0" step="0.01" value="0.3"></div>
+                </div>
+                <div class="small">V_ref là độ lớn vận tốc ngang tham chiếu; luật hiện tại giữ |V_d| = V_ref.</div>
+                <label class="field-label" for="velocity-scale">Tỷ lệ vẽ vector vận tốc tổng hợp (m / (m/s))</label>
+                <input id="velocity-scale" type="number" min="0.1" step="0.5" value="5.0">
+                <div class="small">Chỉ đổi độ dài mũi tên V_d trên bản đồ, không đổi phép tính NCTEF.</div>
+                <div class="button-grid" style="margin-top:7px">
+                    <button id="run-algorithm" class="primary" type="button" disabled>Run Algorithm</button>
+                    <button id="reset-result" type="button">Reset Result</button>
+                </div>
+            </section>
+
+            <section class="section">
+                <h2>Kết quả từ module NCTEF</h2>
+                <dl id="result-list">
+                    <dt>Điểm chiếu Q (x,y) · m</dt><dd id="result-g">—</dd>
+                    <dt>Khoảng cách UAV–quỹ đạo · m</dt><dd id="result-distance">—</dd>
+                    <dt>Sai số cross-track e_ct · m</dt><dd id="result-ect">—</dd>
+                    <dt>Tangent t (x,y)</dt><dd id="result-tangent">—</dd>
+                    <dt>Pháp tuyến n (x,y)</dt><dd id="result-normal">—</dd>
+                    <dt>Hướng quỹ đạo · độ</dt><dd id="result-path-heading">—</dd>
+                    <dt>Góc hiệu chỉnh δ · độ</dt><dd id="result-correction">—</dd>
+                    <dt>Hướng vận tốc mong muốn · độ</dt><dd id="result-heading">—</dd>
+                    <dt>V_t·t (x,y) · m/s</dt><dd id="result-vt">—</dd>
+                    <dt>V_n·n (x,y) · m/s</dt><dd id="result-vn">—</dd>
+                    <dt>V_d (x,y) · m/s</dt><dd id="result-vdesired">—</dd>
+                    <dt>|V_d| · m/s</dt><dd id="result-vmag">—</dd>
+                    <dt>V_down · m/s</dt><dd id="result-vdown">—</dd>
+                </dl>
+                <div class="small">Vector hiển thị theo Descartes: x = East, y = North. Hai thành phần V_t·t và V_n·n chỉ hiển thị số liệu, không vẽ trên bản đồ.</div>
+            </section>
+
+            <section class="section">
+                <h2>Chú giải bản đồ</h2>
+                <div id="legend">
+                    <div class="legend-item" style="color:#00bcd4"><i class="dot"></i> Gốc O</div>
+                    <div class="legend-item" style="color:#e53935"><i class="dot"></i> UAV / P</div>
+                    <div class="legend-item" style="color:#43a047"><i class="dot"></i> A</div>
+                    <div class="legend-item" style="color:#8e24aa"><i class="dot"></i> B</div>
+                    <div class="legend-item" style="color:#fdd835"><i class="dot"></i> Điểm chiếu Q</div>
+                    <div class="legend-item" style="color:#d32f2f"><i class="swatch"></i> Đường AB nét đứt</div>
+                    <div class="legend-item" style="color:#eeeeee"><i class="swatch"></i> Sai số P–Q</div>
+                    <div class="legend-item" style="color:#1976d2"><i class="swatch"></i> Vector tangent t</div>
+                    <div class="legend-item" style="color:#2e7d32"><i class="swatch"></i> Vector pháp tuyến n</div>
+                    <div class="legend-item" style="color:#8e24aa"><i class="swatch"></i> Vận tốc tổng hợp V_d</div>
+                </div>
+            </section>
+        </div>
+    </aside>
+</main>
+<script src="tracking_test.js"></script>
+</body>
+</html>
