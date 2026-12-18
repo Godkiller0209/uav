@@ -41,6 +41,10 @@ class GPSMap(QWidget):
         self.bridge = self.map_page.bridge
         self.tracking_test_page = TrackingTestPage(self)
         self.uav_page = UavPage(self)
+        self.tracking_test_page.set_drone_client(self.uav_page.drone_client)
+        self.uav_page.telemetry_updated.connect(
+            self.tracking_test_page.update_vehicle_state
+        )
         self.uav_page.connection_state_changed.connect(
             self._update_connection_header
         )

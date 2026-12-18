@@ -1,4 +1,4 @@
-"""Offline NCTEF map page with an isolated, read-only algorithm bridge."""
+"""NCTEF offline and SITL Offboard test map page."""
 
 from pathlib import Path
 
@@ -14,7 +14,7 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 
 
 class TrackingTestPage(QWidget):
-    """Host the offline test map; it has no DroneClient or MAVSDK access."""
+    """Host map UI and route Offboard requests through UavPage's worker."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -31,3 +31,9 @@ class TrackingTestPage(QWidget):
 
         html_path = PROJECT_DIR / "assets" / "tracking_test.html"
         self.map_view.load(QUrl.fromLocalFile(str(html_path)))
+
+    def set_drone_client(self, drone_client):
+        self.bridge.set_drone_client(drone_client)
+
+    def update_vehicle_state(self, snapshot):
+        self.bridge.update_vehicle_state(snapshot)

@@ -30,12 +30,14 @@ luồng Mission cũ được giữ lại để tiếp tục dùng.
 - Phase 1 và Phase 3 được người dùng xác nhận hoàn thành trên SITL: GPS gần
   origin, NED/Fresh, disconnect stale/source reset, reconnect và 11 coordinate
   tests đạt.
-- Phase 5 đang triển khai bộ NCTEF thuần Python cho một đường thẳng và trang
-  **Bản đồ + Test thuật toán** để thử offline. Trang chưa dùng telemetry và
-  không gửi lệnh tới PX4; cần người dùng kiểm tra GUI để nghiệm thu phase.
+- Phase 5 hoàn thành theo xác nhận của người dùng: NCTEF offline cho một
+  đường thẳng, có trang **Bản đồ + Test thuật toán**. Trang không dùng telemetry
+  và không gửi lệnh tới PX4; chưa triển khai bám tuyến nhiều đoạn.
+- Phase 6 đã có giao diện và dịch vụ Offboard velocity giới hạn cho PX4 SITL;
+  cần kiểm thử SITL trước khi đánh dấu hoàn thành.
 - PX4 hiện có cảnh báo `Yaw estimate error`; không Arm/Takeoff khi cảnh báo còn.
-- Chưa triển khai bám tuyến đa đoạn, điều khiển độ cao 3D, Cascaded PID,
-  Backstepping, Offboard setpoint liên tục hay điều phối nhiều UAV.
+- Chưa triển khai bám tuyến đa đoạn, profile độ cao theo tuyến, Cascaded PID,
+  Backstepping hay điều phối nhiều UAV.
 
 ## Phương pháp Archimedean Spiral
 
@@ -232,10 +234,36 @@ luật NCTEF hiện tại giữ `|V_d|=V_ref`. Tỷ lệ vector chỉ điều ch
 mũi tên tổng hợp màu tím trên bản đồ, không thay đổi vận tốc tính toán. Hai
 vector thành phần tiếp tuyến/pháp tuyến chỉ hiện trong bảng kết quả.
 
-Trang này không kết nối UAV, không dùng Mission API, không Arm/Takeoff và
-không gửi lệnh MAVSDK/Offboard. NCTEF ở phase này là controller ngang 2D với
+Chế độ **Test NCTEF** không kết nối UAV, không dùng Mission API, không
+Arm/Takeoff và không gửi lệnh MAVSDK/Offboard. NCTEF là controller ngang 2D với
 `v_D=0`; quy tắc độ cao Polygonal Spiral lấy từ ô `Độ cao Takeoff` trên trang
 UAV chỉ áp dụng khi triển khai bám tuyến 3D ở phase sau.
+
+### Kiểm thử Offboard Phase 6 trên SITL
+
+Trong trang **Bản đồ + Test thuật toán**, nút **Test Offboard** đổi panel bên
+phải sang bảng vận tốc. Kết nối PX4 SITL ở trang UAV, xác nhận kết nối SITL,
+kiểm tra telemetry Fresh/local position OK và đảm bảo PX4 không có cảnh báo
+preflight/failsafe. Trang chỉ cho Start khi UAV đã Armed và đang ở trên không;
+ứng dụng không tự Arm hoặc Takeoff.
+
+Setpoint ngang dùng NED: North dương đi Bắc, East dương đi Đông. Phase 6 giới
+hạn độ lớn vận tốc ngang tổng hợp ở 1.0 m/s. Khi bấm **Start Offboard**, ứng
+dụng lấy Local NED Down từ telemetry hiện tại rồi giữ tọa độ Down đó làm mục
+tiêu độ cao; vì vậy UAV giữ độ cao đang có tại thời điểm bắt đầu. Không có lệnh
+vận tốc Down trong panel. Tám preset cardinal/diagonal đều nằm trong giới hạn.
+Ứng dụng prestream setpoint kết hợp vị trí và vận tốc trước khi vào mode;
+MAVSDK 4.0.6 tiếp tục phát ở 20 Hz. **Dừng Offboard · Hold** gọi MAVSDK
+Offboard stop, yêu cầu PX4 chuyển sang Hold. Watchdog dừng dịch vụ khi telemetry
+hoặc flight mode không còn an toàn. Marker UAV trên bản đồ lấy từ GPS telemetry
+của phiên SITL.
+
+Thử từng hướng riêng ở tốc độ thấp; xác nhận Flight Mode `OFFBOARD`, UAV đi
+đúng hướng và giữ gần độ cao AGL đã hiển thị tại thời điểm Start. Sau đó Stop
+và xác nhận mode về `HOLD`, vận tốc giảm về 0. Kiểm tra thêm telemetry stale,
+thu hồi xác nhận SITL và disconnect theo checklist Phase 6 trong
+[`AGENTS.md`](AGENTS.md). Chỉ dùng PX4 SITL; không tiếp tục nếu PX4 báo preflight
+hoặc failsafe.
 
 ## Kiểm tra
 

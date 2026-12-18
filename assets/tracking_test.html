@@ -23,6 +23,7 @@
             font: 13px "Segoe UI", Arial, sans-serif;
         }
         button, input { font: inherit; }
+        [hidden] { display: none !important; }
         #workspace {
             display: grid; grid-template-columns: minmax(0, 1fr) 390px;
             gap: 10px; width: 100%; height: 100%; padding: 9px;
@@ -100,14 +101,20 @@
 </head>
 <body>
 <main id="workspace">
-    <div id="map" aria-label="Bản đồ kiểm thử NCTEF offline"></div>
+    <div id="map" aria-label="Bản đồ kiểm thử NCTEF và Offboard SITL"></div>
     <aside id="panel">
         <div id="panel-content">
             <h1>Bản đồ + Test thuật toán</h1>
-            <div class="subtitle">Nonlinear Cross-Track Error Feedback · NCTEF</div>
+            <div class="subtitle">NCTEF offline · MAVSDK Offboard chỉ dành cho PX4 SITL</div>
+            <div class="button-grid" style="margin-bottom:8px">
+                <button id="mode-nctef" class="active" type="button">Test NCTEF</button>
+                <button id="mode-offboard" type="button">Test Offboard</button>
+            </div>
+
+            <div id="nctef-panel">
             <div class="offline-note">
                 Chế độ offline. Controller nhận Local NED ngang; tọa độ hiển thị dùng Descartes với gốc O do bạn chọn.
-                Không kết nối và không gửi lệnh đến PX4/UAV. NCTEF hiện đặt v_D = 0;
+                NCTEF không gửi lệnh đến PX4/UAV. NCTEF hiện đặt v_D = 0;
                 độ cao bám 3D sau này lấy từ ô Takeoff trên trang UAV.
             </div>
 
@@ -216,6 +223,63 @@
                     <div class="legend-item" style="color:#8e24aa"><i class="swatch"></i> Vận tốc tổng hợp V_d</div>
                 </div>
             </section>
+            </div>
+
+            <div id="offboard-panel" hidden>
+                <div class="offline-note">
+                    Gửi vận tốc ngang NED cố định qua MAVSDK Offboard tới PX4 SITL. Khi Start,
+                    hệ thống chốt độ cao Local NED hiện tại và giữ mục tiêu đó trong suốt lượt bay.
+                    Chỉ bật Start khi SITL được xác nhận, telemetry Fresh, local position OK, UAV đã
+                    Armed và đang bay. Trang không tự Arm/Takeoff. Tốc độ ngang tổng hợp tối đa 1.0 m/s.
+                </div>
+                <section class="section">
+                    <h2>Trạng thái UAV</h2>
+                    <div class="grid-2">
+                        <div class="point-card"><strong>Kết nối</strong><div id="offboard-connected" class="small">Chưa kết nối</div></div>
+                        <div class="point-card"><strong>Telemetry</strong><div id="offboard-freshness" class="small">Stale / chưa nhận</div></div>
+                        <div class="point-card"><strong>Nguồn điều khiển</strong><div id="offboard-source" class="small">UNKNOWN</div></div>
+                        <div class="point-card"><strong>Armed / In-air</strong><div id="offboard-flight-state" class="small">—</div></div>
+                        <div class="point-card"><strong>Flight Mode</strong><div id="offboard-flight-mode" class="small">—</div></div>
+                        <div class="point-card"><strong>PX4 status gần nhất</strong><div id="offboard-px4-status" class="small">—</div></div>
+                        <div class="point-card"><strong>Local position health</strong><div id="offboard-local-health" class="small">—</div></div>
+                        <div class="point-card"><strong>Độ cao tương đối AGL (m)</strong><div id="offboard-altitude" class="small">—</div></div>
+                        <div class="point-card"><strong>Vị trí NED (m)</strong><div id="offboard-position" class="small">—</div></div>
+                        <div class="point-card"><strong>Vận tốc thực NED (m/s)</strong><div id="offboard-velocity" class="small">—</div></div>
+                    </div>
+                    <div id="offboard-altitude-lock" class="small" style="margin-top:7px">
+                        Độ cao mục tiêu sẽ được chốt theo Local NED khi bấm Start.
+                    </div>
+                    <div id="offboard-readiness" class="small" style="margin-top:7px">Chờ trạng thái PX4 SITL.</div>
+                </section>
+
+                <section class="section">
+                    <h2>Setpoint vận tốc ngang NED (m/s)</h2>
+                    <div class="grid-2">
+                        <div><label class="field-label" for="offboard-north">North · Bắc</label>
+                            <input id="offboard-north" type="number" min="-1" max="1" step="0.1" value="0"></div>
+                        <div><label class="field-label" for="offboard-east">East · Đông</label>
+                            <input id="offboard-east" type="number" min="-1" max="1" step="0.1" value="0"></div>
+                        <div><label class="field-label" for="offboard-yaw">Yaw giữ theo heading hiện tại (°)</label>
+                            <input id="offboard-yaw" type="text" readonly value="—"></div>
+                    </div>
+                    <div class="small">N/E điều khiển chuyển động ngang. Trục Down được giữ tại độ cao đo được lúc Start; mỗi lần Start lấy heading hiện tại làm yaw setpoint.</div>
+                    <div class="button-grid" style="margin-top:7px">
+                        <button type="button" data-offboard-preset="0.5,0">Bắc +0.5</button>
+                        <button type="button" data-offboard-preset="-0.5,0">Nam −0.5</button>
+                        <button type="button" data-offboard-preset="0,0.5">Đông +0.5</button>
+                        <button type="button" data-offboard-preset="0,-0.5">Tây −0.5</button>
+                        <button type="button" data-offboard-preset="0.5,0.5">Đông Bắc +0.5/+0.5</button>
+                        <button type="button" data-offboard-preset="0.5,-0.5">Tây Bắc +0.5/−0.5</button>
+                        <button type="button" data-offboard-preset="-0.5,0.5">Đông Nam −0.5/+0.5</button>
+                        <button type="button" data-offboard-preset="-0.5,-0.5">Tây Nam −0.5/−0.5</button>
+                    </div>
+                    <div class="button-grid" style="margin-top:8px">
+                        <button id="offboard-start" class="primary" type="button" disabled>Start Offboard</button>
+                        <button id="offboard-stop" type="button" disabled>Dừng Offboard · Hold</button>
+                    </div>
+                    <div id="offboard-status" role="status">Offboard chưa hoạt động.</div>
+                </section>
+            </div>
         </div>
     </aside>
 </main>

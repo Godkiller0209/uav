@@ -1,13 +1,13 @@
-"""Offline-only QWebChannel bridge for the NCTEF test page.
+"""QWebChannel bridge for offline NCTEF and SITL-only Offboard tests.
 
-This bridge accepts map clicks and controller inputs, then serializes results.
-It does not connect to the DroneClient, MAVSDK, or any PX4 command API.
+NCTEF remains offline. Offboard requests are forwarded to the existing
+DroneClient worker, which enforces the SITL and telemetry safety gates.
 """
 
 import json
 import math
 
-from PyQt5.QtCore import QObject, pyqtSlot
+from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
 
 from trajectory_planning.coordinate_transform import (
     GeodeticPoint,
@@ -26,11 +26,85 @@ from trajectory_tracking.services.tracking_service import TrackingService
 class TrackingTestBridge(QObject):
     """Convert offline map inputs and invoke the standalone tracking service."""
 
+    vehicle_state_changed = pyqtSignal(str)
+    offboard_state_changed = pyqtSignal(str, str)
+    offboard_action_finished = pyqtSignal(str, bool, str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._map_origin = None
         self._cartesian_origin_ned = None
         self._tracking_service = TrackingService()
+        self._drone_client = None
+        self._vehicle_state = {
+            "connected": False,
+            "telemetry_stale": True,
+            "source_type": "UNKNOWN",
+        }
+        self._offboard_state = (
+            "IDLE", "Offboard đã dừng; chưa gửi lệnh nào."
+        )
+
+    def set_drone_client(self, drone_client):
+        """Attach the already-running MAVSDK worker owned by UavPage."""
+        if self._drone_client is drone_client:
+            return
+        if self._drone_client is not None:
+            self._drone_client.offboard_state_changed.disconnect(
+                self._on_offboard_state_changed
+            )
+            self._drone_client.operation_finished.disconnect(
+                self._on_operation_finished
+            )
+        self._drone_client = drone_client
+        if drone_client is not None:
+            drone_client.offboard_state_changed.connect(
+                self._on_offboard_state_changed
+            )
+            drone_client.operation_finished.connect(
+                self._on_operation_finished
+            )
+
+    def update_vehicle_state(self, snapshot):
+        self._vehicle_state = dict(snapshot or {})
+        self.vehicle_state_changed.emit(json.dumps(
+            self._vehicle_state, allow_nan=False
+        ))
+
+    @pyqtSlot(result=str)
+    def get_vehicle_state(self):
+        return json.dumps(self._vehicle_state, allow_nan=False)
+
+    @pyqtSlot(result=str)
+    def get_offboard_state(self):
+        state, message = self._offboard_state
+        return json.dumps({"state": state, "message": message})
+
+    @pyqtSlot(float, float, result=str)
+    def request_offboard_start(self, north_m_s, east_m_s):
+        if self._drone_client is None:
+            return "Trang UAV chưa khởi tạo MAVSDK DroneClient."
+        if not self._vehicle_state.get("connected"):
+            return "Chưa kết nối UAV; hãy kết nối PX4 SITL ở trang UAV."
+        self._drone_client.start_offboard_velocity(north_m_s, east_m_s)
+        return "Đã gửi yêu cầu Start Offboard vào MAVSDK worker."
+
+    @pyqtSlot(result=str)
+    def request_offboard_stop(self):
+        if self._drone_client is None:
+            return "Trang UAV chưa khởi tạo MAVSDK DroneClient."
+        self._drone_client.stop_offboard_velocity()
+        return "Đã gửi yêu cầu Stop Offboard vào MAVSDK worker."
+
+    def _on_offboard_state_changed(self, state, message):
+        self._offboard_state = (str(state), str(message))
+        self.offboard_state_changed.emit(*self._offboard_state)
+
+    def _on_operation_finished(self, name, succeeded, message):
+        if str(name).startswith("Offboard"):
+            self.offboard_action_finished.emit(
+                str(name), bool(succeeded), str(message)
+            )
 
     @pyqtSlot(float, float)
     def set_map_origin(self, latitude_deg, longitude_deg):

@@ -9,6 +9,12 @@ from threading import Lock
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
+from drone.offboard_service import (
+    MAX_HORIZONTAL_SPEED_M_S,
+    OffboardService,
+    SDK_STOP_ATTEMPTS,
+    SDK_STOP_TIMEOUT_S,
+)
 from drone.vehicle_state import PositionSource, VehicleState
 
 
@@ -29,6 +35,7 @@ class DroneClient(QThread):
     operation_finished = pyqtSignal(str, bool, str)
     mission_progress = pyqtSignal(int, int)
     mission_state_changed = pyqtSignal(str)
+    offboard_state_changed = pyqtSignal(str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -39,6 +46,9 @@ class DroneClient(QThread):
         self._action = None
         self._telemetry = None
         self._mission = None
+        self._offboard_service = None
+        self._velocity_ned_yaw_type = None
+        self._position_ned_yaw_type = None
         self._connected = False
         self._connected_at_monotonic = None
         self._tasks = set()
@@ -109,12 +119,20 @@ class DroneClient(QThread):
         """Set explicit operator confirmation that this connection is SITL."""
         authorized = bool(authorized)
         with self._control_state_lock:
+            was_authorized = self._sitl_control_authorized
             self._sitl_control_authorized = authorized
             self._position_source = (
                 PositionSource.PX4_SITL
                 if authorized
                 else PositionSource.UNKNOWN
             )
+        if was_authorized and not authorized:
+            loop = self._loop
+            if loop is not None and self.isRunning():
+                loop.call_soon_threadsafe(
+                    self._schedule_offboard_safety_stop,
+                    "Đã thu hồi xác nhận PX4 SITL.",
+                )
 
     def _assert_sitl_control_authorized(self):
         with self._control_state_lock:
@@ -149,6 +167,12 @@ class DroneClient(QThread):
     def land(self):
         self._submit(self._land())
 
+    def start_offboard_velocity(self, north_m_s, east_m_s):
+        self._submit(self._start_offboard_velocity(north_m_s, east_m_s))
+
+    def stop_offboard_velocity(self):
+        self._submit(self._stop_offboard_velocity())
+
     def upload_mission(self, mission_definition, signature):
         self._submit(self._upload_mission(mission_definition, signature))
 
@@ -167,9 +191,23 @@ class DroneClient(QThread):
         self._submit(self._resume_mission())
 
     def stop_worker(self):
+        if self.isRunning():
+            loop = self._loop
+            if loop is not None:
+                future = asyncio.run_coroutine_threadsafe(
+                    self._shutdown_offboard(), loop
+                )
+                try:
+                    future.result(
+                        timeout=SDK_STOP_TIMEOUT_S * SDK_STOP_ATTEMPTS + 1.0
+                    )
+                except Exception as error:
+                    self.log_message.emit(
+                        f"UAV 1: Không xác nhận được dừng Offboard khi đóng ứng dụng: {error}"
+                    )
         self._stop_requested = True
         if self.isRunning():
-            self.wait(3000)
+            self.wait(int((SDK_STOP_TIMEOUT_S * SDK_STOP_ATTEMPTS + 2.0) * 1000))
 
     def _submit(self, coroutine):
         if self._loop is None or not self.isRunning():
@@ -212,6 +250,11 @@ class DroneClient(QThread):
             from mavsdk.asyncio import ComponentType, Configuration, Mavsdk
             from mavsdk.asyncio.plugins.action import ActionAsync
             from mavsdk.asyncio.plugins.mission import MissionAsync
+            from mavsdk.asyncio.plugins.offboard import (
+                OffboardAsync,
+                PositionNedYaw,
+                VelocityNedYaw,
+            )
             from mavsdk.asyncio.plugins.telemetry import TelemetryAsync
         except ImportError as error:
             self.connection_changed.emit(
@@ -254,6 +297,18 @@ class DroneClient(QThread):
             self._action = ActionAsync(drone)
             self._mission = MissionAsync(drone)
             self._telemetry = TelemetryAsync(drone)
+            self._velocity_ned_yaw_type = VelocityNedYaw
+            self._position_ned_yaw_type = PositionNedYaw
+            self._offboard_service = OffboardService(
+                OffboardAsync(drone),
+                VelocityNedYaw,
+                PositionNedYaw,
+                self._check_offboard_safety,
+                self.offboard_state_changed.emit,
+            )
+            self.offboard_state_changed.emit(
+                "IDLE", "Offboard sẵn sàng; cần SITL + telemetry đạt điều kiện."
+            )
             self._connected = True
             self._disconnect_reported = False
             self._uploaded_signature = None
@@ -292,6 +347,9 @@ class DroneClient(QThread):
             self._drone = None
             self._action = None
             self._mission = None
+            self._offboard_service = None
+            self._velocity_ned_yaw_type = None
+            self._position_ned_yaw_type = None
             self._telemetry = None
 
     def _start_background_task(self, coroutine):
@@ -757,6 +815,11 @@ class DroneClient(QThread):
         await self._require_live_telemetry()
         if not await self._telemetry.in_air():
             raise RuntimeError("Hold thủ công chỉ khả dụng khi UAV đang bay.")
+        if self._offboard_service is not None and self._offboard_service.active:
+            await self._offboard_service.stop(
+                "Lệnh Hold từ trang UAV yêu cầu dừng Offboard."
+            )
+            return "Đã dừng Offboard; MAVSDK yêu cầu PX4 Hold."
         await self._action.hold()
         return "PX4 đã chấp nhận lệnh Hold; đây không phải Pause Mission."
 
@@ -767,6 +830,7 @@ class DroneClient(QThread):
         await self._read_safety_state()
         if not await self._telemetry.in_air():
             raise RuntimeError("RTL chỉ được gửi khi UAV đang bay.")
+        await self._stop_offboard_before_navigation("RTL")
         await self._action.return_to_launch()
         return "PX4 đã chấp nhận lệnh Return to Launch."
 
@@ -777,8 +841,128 @@ class DroneClient(QThread):
         await self._require_live_telemetry()
         if not await self._telemetry.in_air():
             raise RuntimeError("Land chỉ được gửi khi UAV đang bay.")
+        await self._stop_offboard_before_navigation("Land")
         await self._action.land()
         return "PX4 đã chấp nhận lệnh Land tại vị trí hiện tại."
+
+    async def _start_offboard_velocity(self, north_m_s, east_m_s):
+        async def start():
+            if (
+                self._offboard_service is None
+                or self._velocity_ned_yaw_type is None
+                or self._position_ned_yaw_type is None
+            ):
+                raise RuntimeError("Dịch vụ MAVSDK Offboard chưa khởi tạo.")
+            await self._require_offboard_multicopter()
+            await self._check_offboard_safety()
+            yaw_deg = self._latest.get("heading_deg")
+            if yaw_deg is None or not math.isfinite(float(yaw_deg)):
+                raise RuntimeError("Chưa có heading telemetry hợp lệ để giữ yaw.")
+            hold_down_m = self._latest.get("position_down_m")
+            if hold_down_m is None or not math.isfinite(float(hold_down_m)):
+                raise RuntimeError(
+                    "Chưa có Local NED Down hợp lệ để khóa độ cao khi vào Offboard."
+                )
+            hold_relative_altitude_m = self._latest.get("relative_altitude_m")
+            if (hold_relative_altitude_m is not None
+                    and not math.isfinite(float(hold_relative_altitude_m))):
+                hold_relative_altitude_m = None
+            await self._offboard_service.start(
+                float(north_m_s),
+                float(east_m_s),
+                float(yaw_deg) % 360.0,
+                float(hold_down_m),
+                hold_relative_altitude_m,
+            )
+            return (
+                "Offboard đã chạy; giữ độ cao được chốt tại thời điểm Start. "
+                f"Vận tốc ngang tổng hợp ≤ {MAX_HORIZONTAL_SPEED_M_S:.1f} m/s."
+            )
+
+        await self._run_operation("Offboard Start", start)
+
+    async def _stop_offboard_velocity(self):
+        async def stop():
+            if self._offboard_service is None:
+                return "Offboard chưa được khởi tạo hoặc đã ngắt kết nối."
+            return await self._offboard_service.stop()
+
+        # Stop chỉ kết thúc một phiên Offboard đã được mở dưới SITL interlock.
+        # Cho phép gọi stop dù telemetry vừa stale để thoát khỏi Offboard.
+        await self._run_operation("Offboard Stop", stop, requires_sitl=False)
+
+    async def _check_offboard_safety(self):
+        await self._require_live_telemetry()
+        if self._latest.get("armed") is not True:
+            raise RuntimeError("UAV chưa Armed; Offboard không tự Arm UAV.")
+        if self._latest.get("in_air") is not True:
+            raise RuntimeError("UAV chưa ở trên không; Offboard không tự Takeoff.")
+        if self._latest.get("health_local_ok") is not True:
+            raise RuntimeError("PX4 chưa xác nhận local position health.")
+        if self._mission_running or self._latest.get("flight_mode") == "MISSION":
+            raise RuntimeError("Mission đang chạy; không thể mở Offboard đồng thời.")
+        status = str(self._latest.get("px4_status_text", "")).lower()
+        severity = str(
+            self._latest.get("px4_status_severity", "")
+        ).upper()
+        if ("failsafe active" in status or "failsafe activated" in status
+                or self._latest.get("flight_mode") == "TERMINATION"):
+            raise RuntimeError("PX4 đang ở Failsafe/Termination.")
+        if severity in {"CRITICAL", "ALERT", "EMERGENCY"}:
+            raise RuntimeError(
+                f"PX4 còn cảnh báo {severity}: "
+                f"{self._latest.get('px4_status_text') or 'không rõ nguyên nhân'}"
+            )
+        return self._latest.get("flight_mode")
+
+    async def _require_offboard_multicopter(self):
+        vehicle_type_method = getattr(self._drone, "vehicle_type", None)
+        if vehicle_type_method is None:
+            raise RuntimeError(
+                "Không xác định được loại phương tiện; MAVSDK NED velocity "
+                "Offboard chỉ được mở cho multicopter ở Phase 6."
+            )
+        vehicle_type = await self._maybe_await(vehicle_type_method())
+        vehicle_name = getattr(vehicle_type, "name", str(vehicle_type)).upper()
+        supported_types = {
+            "MULTICOPTER", "GENERICMULTIROTOR", "GENERIC_MULTIROTOR",
+            "QUADROTOR", "COAXIAL", "HEXAROTOR", "OCTOROTOR", "TRICOPTER",
+        }
+        if vehicle_name not in supported_types:
+            raise RuntimeError(
+                f"PX4 báo loại phương tiện {vehicle_name}; Offboard velocity NED "
+                "Phase 6 hiện chỉ hỗ trợ multicopter."
+            )
+
+    async def _stop_offboard_before_navigation(self, command_name):
+        if self._offboard_service is not None and self._offboard_service.active:
+            await self._offboard_service.stop(
+                f"Dừng Offboard trước lệnh {command_name}."
+            )
+
+    async def _shutdown_offboard(self):
+        if self._offboard_service is not None:
+            try:
+                await self._offboard_service.stop(
+                    "Ứng dụng đang đóng; dừng Offboard và yêu cầu PX4 Hold."
+                )
+            except Exception as error:
+                self.log_message.emit(
+                    f"UAV 1: OFFBOARD STOP khi đóng ứng dụng thất bại — {error}"
+                )
+
+    def _schedule_offboard_safety_stop(self, reason):
+        service = self._offboard_service
+        if service is not None and service.active:
+            self._start_background_task(self._stop_offboard_for_safety(reason))
+
+    async def _stop_offboard_for_safety(self, reason):
+        service = self._offboard_service
+        if service is not None and service.active:
+            try:
+                await service.stop(reason)
+            except Exception as error:
+                self.log_message.emit(f"UAV 1: OFFBOARD SAFETY STOP FAILED — {error}")
 
     async def _upload_mission(self, mission_definition, signature):
         async def upload():
@@ -984,6 +1168,15 @@ class DroneClient(QThread):
         if self._disconnect_reported:
             return
         self._disconnect_reported = True
+        if self._offboard_service is not None and self._offboard_service.active:
+            try:
+                await self._offboard_service.stop(
+                    f"Kết nối/telemetry bị mất ({reason}); dừng Offboard để PX4 Hold."
+                )
+            except Exception as error:
+                self.log_message.emit(
+                    f"UAV 1: Không xác nhận được Offboard stop khi mất kết nối: {error}"
+                )
         self._connected = False
         self.set_sitl_control_authorized(False)
         self._uploaded_signature = None
@@ -1007,6 +1200,12 @@ class DroneClient(QThread):
         self._action = None
         self._telemetry = None
         self._mission = None
+        self._offboard_service = None
+        self._velocity_ned_yaw_type = None
+        self._position_ned_yaw_type = None
+        self.offboard_state_changed.emit(
+            "DISCONNECTED", "Offboard không còn gắn với phiên kết nối hiện tại."
+        )
         if mavsdk is not None:
             mavsdk.destroy()
 

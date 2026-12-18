@@ -17,12 +17,17 @@
 
     const baseLayer = L.layerGroup().addTo(map);
     const resultLayer = L.layerGroup().addTo(map);
+    const liveUavLayer = L.layerGroup().addTo(map);
     const points = { uav: null, a: null, b: null };
     const cartesianPoints = { uav: null, a: null, b: null };
     const mapPoints = { origin: null, uav: null, a: null, b: null };
     const pointRequestIds = { uav: 0, a: 0, b: 0 };
     const cartesianRequestIds = { uav: 0, a: 0, b: 0 };
     let bridge = null;
+    let vehicleState = {};
+    let offboardState = 'IDLE';
+    let showingOffboardPanel = false;
+    let liveUavMarker = null;
     let cartesianOrigin = null;
     let chooseMode = null;
     let segmentClickCount = 0;
@@ -43,12 +48,20 @@
     new QWebChannel(qt.webChannelTransport, channel => {
         bridge = channel.objects.trackingTestBridge;
         bridge.set_map_origin(MAP_ORIGIN.lat, MAP_ORIGIN.lon);
+        bridge.vehicle_state_changed.connect(renderVehicleStateJson);
+        bridge.offboard_state_changed.connect(renderOffboardState);
+        bridge.offboard_action_finished.connect(renderOffboardAction);
+        bridge.get_vehicle_state(renderVehicleStateJson);
+        bridge.get_offboard_state(responseText => {
+            const current = parseJson(responseText);
+            if (current.state) renderOffboardState(current.state, current.message);
+        });
         updateControls();
-        setStatus('Bản đồ sẵn sàng. Chọn gốc O, UAV/P và hai điểm A, B, hoặc dùng Load Example.');
+        setStatus('Bản đồ sẵn sàng. Chọn gốc O, UAV/P và A/B, hoặc dùng Load Example.');
     });
 
     map.on('click', event => {
-        if (!bridge || !chooseMode) return;
+        if (!bridge || !chooseMode || showingOffboardPanel) return;
         const requestedMode = chooseMode;
         if (requestedMode === 'origin') {
             selectCartesianOrigin(event.latlng);
@@ -362,6 +375,42 @@
         );
     });
 
+    byId('mode-nctef').addEventListener('click', () => setPanelMode(false));
+    byId('mode-offboard').addEventListener('click', () => setPanelMode(true));
+
+    document.querySelectorAll('[data-offboard-preset]').forEach(button => {
+        button.addEventListener('click', () => {
+            if (offboardState === 'ACTIVE' || offboardState === 'STARTING') return;
+            const [north, east] = button.dataset.offboardPreset.split(',').map(Number);
+            byId('offboard-north').value = north;
+            byId('offboard-east').value = east;
+            updateOffboardControls();
+        });
+    });
+
+    ['offboard-north', 'offboard-east'].forEach(id => {
+        byId(id).addEventListener('input', updateOffboardControls);
+    });
+
+    byId('offboard-start').addEventListener('click', () => {
+        if (!bridge || !offboardInputsAreValid() || !offboardVehicleReady()) return;
+        const answer = window.confirm(
+            'Gửi vận tốc ngang tới PX4 SITL đang kết nối và giữ độ cao hiện tại? '
+            + 'UAV phải đã Armed và đang bay. Ứng dụng không tự Arm hoặc Takeoff.'
+        );
+        if (!answer) return;
+        const north = numberValue('offboard-north');
+        const east = numberValue('offboard-east');
+        bridge.request_offboard_start(north, east, message => {
+            setOffboardStatus(message, false);
+        });
+    });
+
+    byId('offboard-stop').addEventListener('click', () => {
+        if (!bridge) return;
+        bridge.request_offboard_stop(message => setOffboardStatus(message, false));
+    });
+
     byId('run-algorithm').addEventListener('click', () => {
         if (!bridge || !inputsAreValid()) return;
         const requestRevision = revision;
@@ -430,6 +479,162 @@
                 }
             });
         }
+    }
+
+    function setPanelMode(showOffboard) {
+        showingOffboardPanel = Boolean(showOffboard);
+        byId('nctef-panel').hidden = showingOffboardPanel;
+        byId('offboard-panel').hidden = !showingOffboardPanel;
+        byId('mode-nctef').classList.toggle('active', !showingOffboardPanel);
+        byId('mode-offboard').classList.toggle('active', showingOffboardPanel);
+        if (showingOffboardPanel) {
+            chooseMode = null;
+            segmentClickCount = 0;
+            setActiveButton(null);
+            setOffboardStatus(
+                'Bảng Offboard đang mở. Thao tác click trên bản đồ đã tắt.', false
+            );
+            updateOffboardControls();
+        }
+        window.setTimeout(() => map.invalidateSize(), 50);
+    }
+
+    function renderVehicleStateJson(value) {
+        const parsed = typeof value === 'string' ? parseJson(value) : value;
+        if (!parsed || parsed.error) return;
+        vehicleState = parsed;
+        updateLiveUavMarker();
+        updateOffboardTelemetryPanel();
+        updateOffboardControls();
+    }
+
+    function updateLiveUavMarker() {
+        if (!hasFiniteNumber(vehicleState.lat) || !hasFiniteNumber(vehicleState.lon)) {
+            if (liveUavMarker) liveUavLayer.removeLayer(liveUavMarker);
+            liveUavMarker = null;
+            return;
+        }
+        const lat = Number(vehicleState.lat);
+        const lon = Number(vehicleState.lon);
+        if (!liveUavMarker) {
+            liveUavMarker = L.circleMarker([lat, lon], {
+                radius: 10, color: '#063746', weight: 3,
+                fillColor: '#26c6da', fillOpacity: 1
+            }).bindTooltip('UAV thực tế · telemetry PX4', {
+                permanent: true, direction: 'bottom', className: 'map-label'
+            }).addTo(liveUavLayer);
+        } else {
+            liveUavMarker.setLatLng([lat, lon]);
+        }
+    }
+
+    function updateOffboardTelemetryPanel() {
+        const state = vehicleState;
+        byId('offboard-connected').textContent = state.connected ? 'Connected' : 'Disconnected';
+        byId('offboard-freshness').textContent = state.telemetry_stale === false
+            ? `Fresh · ${fmt(state.telemetry_age_s || 0)} s`
+            : 'Stale / chưa nhận';
+        byId('offboard-source').textContent = state.source_type || 'UNKNOWN';
+        byId('offboard-flight-state').textContent =
+            `${state.armed === true ? 'Armed' : (state.armed === false ? 'Disarmed' : '—')} / `
+            + `${state.in_air === true ? 'In-air' : (state.in_air === false ? 'Landed' : '—')}`;
+        byId('offboard-flight-mode').textContent = state.flight_mode || '—';
+        byId('offboard-px4-status').textContent = state.px4_status_text
+            ? `${state.px4_status_severity || 'INFO'}: ${state.px4_status_text}` : '—';
+        byId('offboard-local-health').textContent =
+            state.health_local_ok === true ? 'OK' : (state.health_local_ok === false ? 'Chưa đạt' : '—');
+        byId('offboard-altitude').textContent = optionalNumber(state.relative_altitude_m);
+        byId('offboard-position').textContent =
+            `${optionalNumber(state.position_north_m)}, ${optionalNumber(state.position_east_m)}, `
+            + `${optionalNumber(state.position_down_m)}`;
+        byId('offboard-velocity').textContent =
+            `${optionalNumber(state.velocity_north_m_s)}, ${optionalNumber(state.velocity_east_m_s)}, `
+            + `${optionalNumber(state.velocity_down_m_s)}`;
+        byId('offboard-yaw').value = hasFiniteNumber(state.heading_deg)
+            ? fmt(state.heading_deg) : '—';
+
+        const readiness = [];
+        if (!state.connected) readiness.push('chưa kết nối');
+        if (state.telemetry_stale !== false) readiness.push('telemetry chưa Fresh');
+        if (state.source_type !== 'PX4_SITL') readiness.push('chưa xác nhận PX4 SITL ở trang UAV');
+        if (state.armed !== true) readiness.push('UAV chưa Armed');
+        if (state.in_air !== true) readiness.push('UAV chưa ở trên không');
+        if (state.health_local_ok !== true) readiness.push('local position health chưa OK');
+        if (!hasFiniteNumber(state.heading_deg)) readiness.push('chưa có heading');
+        if (['CRITICAL', 'ALERT', 'EMERGENCY'].includes(
+            String(state.px4_status_severity || '').toUpperCase()
+        )) readiness.push(`PX4 ${state.px4_status_severity}: ${state.px4_status_text || 'cảnh báo'}`);
+        if (state.flight_mode === 'MISSION' || state.flight_mode === 'TERMINATION') {
+            readiness.push(`Flight Mode ${state.flight_mode} không được hỗ trợ`);
+        }
+        byId('offboard-readiness').textContent = readiness.length
+            ? `Chưa sẵn sàng: ${readiness.join('; ')}.`
+            : 'Sẵn sàng gửi vận tốc ngang Offboard; độ cao sẽ được chốt khi Start.';
+    }
+
+    function offboardVehicleReady() {
+        return vehicleState.connected === true
+            && vehicleState.telemetry_stale === false
+            && vehicleState.source_type === 'PX4_SITL'
+            && vehicleState.armed === true
+            && vehicleState.in_air === true
+            && vehicleState.health_local_ok === true
+            && hasFiniteNumber(vehicleState.heading_deg)
+            && !['CRITICAL', 'ALERT', 'EMERGENCY'].includes(
+                String(vehicleState.px4_status_severity || '').toUpperCase()
+            )
+            && !['MISSION', 'TERMINATION'].includes(vehicleState.flight_mode);
+    }
+
+    function offboardInputsAreValid() {
+        const north = numberValue('offboard-north');
+        const east = numberValue('offboard-east');
+        return Number.isFinite(north) && Number.isFinite(east)
+            && Math.hypot(north, east) <= 1.0;
+    }
+
+    function updateOffboardControls() {
+        const busy = ['STARTING', 'ACTIVE', 'STOPPING'].includes(offboardState);
+        const faulted = ['FAULT', 'RECOVERY_REQUIRED'].includes(offboardState);
+        byId('offboard-start').disabled = !bridge || busy || faulted
+            || !offboardVehicleReady() || !offboardInputsAreValid();
+        byId('offboard-stop').disabled = !['ACTIVE', 'FAULT'].includes(offboardState);
+        document.querySelectorAll('[data-offboard-preset]').forEach(button => {
+            button.disabled = busy || faulted;
+        });
+        ['offboard-north', 'offboard-east'].forEach(id => {
+            byId(id).disabled = busy || faulted;
+        });
+    }
+
+    function renderOffboardState(state, message) {
+        offboardState = String(state || 'UNKNOWN');
+        if (['STARTING', 'ACTIVE'].includes(offboardState) && message) {
+            byId('offboard-altitude-lock').textContent = message;
+        }
+        setOffboardStatus(`${offboardState}: ${message || ''}`, ['FAULT', 'FAILED',
+            'RECOVERY_REQUIRED'].includes(offboardState));
+        updateOffboardControls();
+    }
+
+    function renderOffboardAction(name, succeeded, message) {
+        setOffboardStatus(`${name}: ${message}`, !succeeded);
+    }
+
+    function setOffboardStatus(message, isError) {
+        const status = byId('offboard-status');
+        status.textContent = message;
+        status.style.borderColor = isError ? '#c62828' : '#304969';
+        status.style.color = isError ? '#ff8a80' : '#dce8f7';
+    }
+
+    function optionalNumber(value) {
+        return hasFiniteNumber(value) ? fmt(value) : '—';
+    }
+
+    function hasFiniteNumber(value) {
+        return value !== null && value !== undefined && value !== ''
+            && Number.isFinite(Number(value));
     }
 
     function updateLineDescription() {
