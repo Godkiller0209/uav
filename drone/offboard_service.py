@@ -15,12 +15,13 @@ SDK_STOP_ATTEMPTS = 2
 
 
 class OffboardService:
-    """Hold current local altitude while controlling horizontal NED velocity.
+    """Control horizontal NED velocity while holding a Down position target.
 
     The combined setpoint leaves horizontal position uncontrolled (NaN), fixes
-    local NED Down at the altitude captured when Start was requested, and sets
-    horizontal N/E velocity. MAVSDK OffboardAsync retransmits it at 20 Hz. This
-    service prestreams before entering Offboard and supervises safety conditions.
+    local NED Down at the target passed to ``start``, and sets horizontal N/E
+    velocity. Callers may pass the current Down position or convert an AGL
+    target into the active local frame. MAVSDK retransmits at 20 Hz; this
+    service prestreams before entering Offboard and supervises safety.
     """
 
     def __init__(
@@ -41,10 +42,16 @@ class OffboardService:
         self._active = False
         self._faulted = False
         self._started_at = None
+        self._position_setpoint = None
+        self._yaw_deg = None
 
     @property
     def active(self):
         return self._active
+
+    @property
+    def faulted(self):
+        return self._faulted
 
     async def start(
         self,
@@ -87,8 +94,10 @@ class OffboardService:
             )
             self._state_changed(
                 "STARTING",
-                "Đang gửi setpoint ngang và chốt độ cao NED hiện tại trước khi vào Offboard.",
+                "Đang gửi setpoint kết hợp ngang/độ cao trước khi vào Offboard.",
             )
+            self._position_setpoint = position_setpoint
+            self._yaw_deg = yaw_deg
             start_requested = False
             try:
                 deadline = time.monotonic() + SETPOINT_PRESTREAM_DURATION_S
@@ -109,6 +118,8 @@ class OffboardService:
                 # telemetry, or flight state may change while its RPC is pending.
                 await self._safety_check()
             except Exception as error:
+                self._position_setpoint = None
+                self._yaw_deg = None
                 if start_requested:
                     try:
                         await self._stop_sdk_with_retry()
@@ -136,11 +147,33 @@ class OffboardService:
                 f"vận tốc ngang N/E=({north_m_s:.2f}, {east_m_s:.2f}) m/s; "
                 f"khóa Local NED Down={hold_down_m:.2f} m"
                 + (
-                    f" (độ cao tương đối lúc Start {hold_relative_altitude_m:.2f} m)"
+                    f" (mục tiêu độ cao tương đối {hold_relative_altitude_m:.2f} m)"
                     if hold_relative_altitude_m is not None
                     else ""
                 )
                 + f"; yaw={yaw_deg:.1f}°.",
+            )
+
+    async def update_horizontal_velocity(self, north_m_s, east_m_s):
+        """Update N/E velocity without changing the active Down position target."""
+        async with self._lock:
+            if not self._active or self._position_setpoint is None:
+                raise RuntimeError("Offboard chưa hoạt động để cập nhật vận tốc.")
+            (
+                north_m_s,
+                east_m_s,
+                _yaw_deg,
+                _hold_down_m,
+                _hold_relative_altitude_m,
+            ) = self._validate_command(
+                north_m_s, east_m_s, self._yaw_deg, 0.0, None
+            )
+            velocity_setpoint = self._velocity_ned_yaw_type(
+                north_m_s, east_m_s, 0.0, self._yaw_deg
+            )
+            await self._safety_check()
+            await self._offboard.set_position_velocity_ned(
+                self._position_setpoint, velocity_setpoint
             )
 
     async def stop(self, reason="Dừng Offboard theo yêu cầu."):
@@ -176,6 +209,8 @@ class OffboardService:
 
             self._active = False
             self._started_at = None
+            self._position_setpoint = None
+            self._yaw_deg = None
             state = "RECOVERY_REQUIRED" if self._faulted else "STOPPED"
             detail = "Offboard đã dừng; MAVSDK yêu cầu PX4 Hold."
             if self._faulted:

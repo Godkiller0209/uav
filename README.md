@@ -33,9 +33,12 @@ luồng Mission cũ được giữ lại để tiếp tục dùng.
 - Phase 5 hoàn thành theo xác nhận của người dùng: NCTEF offline cho một
   đường thẳng, có trang **Bản đồ + Test thuật toán**. Trang không dùng telemetry
   và không gửi lệnh tới PX4; chưa triển khai bám tuyến nhiều đoạn.
-- Phase 6 đã có giao diện và dịch vụ Offboard velocity giới hạn cho PX4 SITL;
-  cần kiểm thử SITL trước khi đánh dấu hoàn thành.
-- PX4 hiện có cảnh báo `Yaw estimate error`; không Arm/Takeoff khi cảnh báo còn.
+- Phase 6 Offboard được nghiệm thu trong luồng bám tích hợp Phase 7 theo xác nhận
+  người dùng; không có xác nhận riêng cho lượt thử Offboard độc lập.
+- Phase 7 **hoàn thành theo xác nhận người dùng trên PX4 SITL**: NCTEF dùng
+  telemetry thật để bám một đoạn AB. Chi tiết từng phép đo SITL không được ghi lại.
+- PX4 từng báo `Yaw estimate error`; kiểm tra trạng thái preflight hiện tại và
+  không Arm/Takeoff nếu cảnh báo còn.
 - Chưa triển khai bám tuyến đa đoạn, profile độ cao theo tuyến, Cascaded PID,
   Backstepping hay điều phối nhiều UAV.
 
@@ -224,6 +227,7 @@ Python và vẽ hình học/vector lên bản đồ. Cần Internet để tải 
    Cartesian `(x,y)=(East,North)`.
 5. Đổi vị trí hoặc tham số sẽ xóa kết quả cũ. **Reset Result** chỉ xóa kết quả;
    **Xóa UAV**, **Xóa A/B**, **Xóa gốc O** và **Clear All** xóa dữ liệu tương ứng.
+   **Clear All** cũng xóa Q, P–Q, vệt bay và các số liệu trực quan của lượt bám trước.
 
 `V_ref` phải dương, `k_e` không âm và A/B không được trùng nhau. Phương trình
 hình học và controller dùng đường thẳng vô hạn qua A/B; vị trí hình chiếu có
@@ -234,36 +238,57 @@ luật NCTEF hiện tại giữ `|V_d|=V_ref`. Tỷ lệ vector chỉ điều ch
 mũi tên tổng hợp màu tím trên bản đồ, không thay đổi vận tốc tính toán. Hai
 vector thành phần tiếp tuyến/pháp tuyến chỉ hiện trong bảng kết quả.
 
-Chế độ **Test NCTEF** không kết nối UAV, không dùng Mission API, không
-Arm/Takeoff và không gửi lệnh MAVSDK/Offboard. NCTEF là controller ngang 2D với
-`v_D=0`; quy tắc độ cao Polygonal Spiral lấy từ ô `Độ cao Takeoff` trên trang
-UAV chỉ áp dụng khi triển khai bám tuyến 3D ở phase sau.
+Hai tham số `V_ref` và `k_e` trong tab **Setup** và **UAV** được đồng bộ hai
+chiều: sửa ở tab nào thì ô bên kia cập nhật theo. `V_ref` phải nằm trong khoảng
+`0.1–1.0 m/s`; **Run Algorithm** dùng giá trị chung cho phép thử offline, còn
+**Bắt đầu bám đường** dùng nó cho UAV SITL. `k_e` phải không âm. **Load Example**
+đặt `V_ref = 0.5 m/s` và `k_e = 0.3 m⁻¹`.
 
-### Kiểm thử Offboard Phase 6 trên SITL
+Trong tab **Setup**, NCTEF chạy offline: không cần kết nối, không dùng Mission
+API và không gửi lệnh MAVSDK/Offboard. NCTEF là controller ngang 2D với
+`v_D=0`. Tab **UAV** là workflow riêng để bám đoạn AB trên PX4 SITL; nó lấy
+mục tiêu độ cao AGL từ ô `Độ cao Takeoff` trên trang UAV.
 
-Trong trang **Bản đồ + Test thuật toán**, nút **Test Offboard** đổi panel bên
-phải sang bảng vận tốc. Kết nối PX4 SITL ở trang UAV, xác nhận kết nối SITL,
-kiểm tra telemetry Fresh/local position OK và đảm bảo PX4 không có cảnh báo
-preflight/failsafe. Trang chỉ cho Start khi UAV đã Armed và đang ở trên không;
-ứng dụng không tự Arm hoặc Takeoff.
+### Bám một đoạn thẳng · Phase 7 hoàn thành trên SITL
 
-Setpoint ngang dùng NED: North dương đi Bắc, East dương đi Đông. Phase 6 giới
-hạn độ lớn vận tốc ngang tổng hợp ở 1.0 m/s. Khi bấm **Start Offboard**, ứng
-dụng lấy Local NED Down từ telemetry hiện tại rồi giữ tọa độ Down đó làm mục
-tiêu độ cao; vì vậy UAV giữ độ cao đang có tại thời điểm bắt đầu. Không có lệnh
-vận tốc Down trong panel. Tám preset cardinal/diagonal đều nằm trong giới hạn.
-Ứng dụng prestream setpoint kết hợp vị trí và vận tốc trước khi vào mode;
-MAVSDK 4.0.6 tiếp tục phát ở 20 Hz. **Dừng Offboard · Hold** gọi MAVSDK
-Offboard stop, yêu cầu PX4 chuyển sang Hold. Watchdog dừng dịch vụ khi telemetry
-hoặc flight mode không còn an toàn. Marker UAV trên bản đồ lấy từ GPS telemetry
-của phiên SITL.
+Trong trang **Bản đồ + Test thuật toán**, cột bên phải có hai tab **Setup** và
+**UAV**. Setup dùng để chọn gốc O, vẽ đoạn AB, xem phương trình và kiểm tra
+NCTEF offline. Điểm P chọn bằng tay chỉ dành cho phép tính offline. Tab UAV dùng
+cùng kết nối MAVSDK với trang UAV chính; không tạo kết nối thứ hai.
 
-Thử từng hướng riêng ở tốc độ thấp; xác nhận Flight Mode `OFFBOARD`, UAV đi
-đúng hướng và giữ gần độ cao AGL đã hiển thị tại thời điểm Start. Sau đó Stop
-và xác nhận mode về `HOLD`, vận tốc giảm về 0. Kiểm tra thêm telemetry stale,
-thu hồi xác nhận SITL và disconnect theo checklist Phase 6 trong
-[`AGENTS.md`](AGENTS.md). Chỉ dùng PX4 SITL; không tiếp tục nếu PX4 báo preflight
-hoặc failsafe.
+Các bước dưới đây là quy trình có thể dùng để lặp lại kiểm tra; người dùng đã
+xác nhận Phase 7 hoàn thành trên PX4 SITL. Log chi tiết từng bước không được lưu.
+
+1. Khởi động PX4 SITL/Gazebo. Trong tab **UAV**, kết nối, xác nhận PX4 SITL và
+   đợi telemetry Fresh cùng local position health OK. Nếu PX4 hiện `Yaw estimate
+   error` hoặc cảnh báo preflight/failsafe, đừng Arm/Takeoff.
+2. Arm và Takeoff thủ công ở trang **UAV** chính. Đặt độ cao Takeoff mong muốn
+   rồi đợi UAV ổn định; tab test không tự Arm hoặc Takeoff.
+3. Trong tab **Setup**, chọn O rồi chọn A và B để tạo đoạn ngắn theo hướng bay
+   mong muốn, sao cho B nằm phía trước UAV. Kiểm tra đường và phương trình. O
+   chỉ đổi hệ tọa độ Descartes dùng để hiển thị; điều khiển dùng tọa độ GPS đổi
+   sang local NED theo telemetry hiện tại.
+4. Sang tab **UAV**, kiểm tra mục tiêu AGL lấy từ ô Takeoff; dùng `V_ref` chung
+   khoảng 0.3–0.5 m/s cho lần đầu rồi bấm **Bắt đầu bám đường**. Backend yêu cầu SITL
+   được xác nhận, telemetry Fresh, local position OK, UAV Armed/In-air, không
+   chạy Mission và PX4 không còn status nghiêm trọng. Vận tốc ngang tổng hợp
+   không vượt 1.0 m/s.
+5. Xác nhận Flight Mode `OFFBOARD`, UAV đi về AB, cross-track `e_ct` giảm, Q nằm
+   trên đường và độ cao giữ gần mục tiêu. Khi UAV tới trong 1.5 m quanh B (hoặc
+   qua B với cross-track nhỏ), controller dừng và PX4 chuyển `HOLD`.
+6. Thử **Pause · Hold**, **Resume** và **Stop · Hold**. Kiểm tra thu hồi xác
+   nhận SITL hoặc disconnect khi đang bám; xác nhận controller dừng/failsafe PX4
+   hoạt động theo cấu hình.
+
+Tab UAV hiển thị kết nối, nguồn, freshness, Armed/In-air, flight mode, local
+health, GPS, vị trí NED, AGL, độ cao mục tiêu, vận tốc và PX4 status. Bản đồ
+hiển thị marker UAV thật, điểm chiếu Q, sai số P–Q và vệt bay. NCTEF cập nhật
+10 Hz từ local NED trong MAVSDK worker; endpoint kết thúc phiên bằng Hold.
+
+Chỉ thử với PX4 SITL, không dùng UAV thật. Nếu có preflight/failsafe hoặc Stop
+không xác nhận Hold, không Start lại cho tới khi đã kiểm tra trạng thái PX4.
+Phase 7 đã được người dùng xác nhận hoàn thành; Phase 6 được kiểm tra trong tích
+hợp đó, nhưng lượt Offboard độc lập không được ghi nhận riêng.
 
 ## Kiểm tra
 
@@ -378,23 +403,3 @@ dừng PX4/Gazebo. Đóng GUI bằng nút đóng cửa sổ hoặc **Ctrl+C** �
   ```
 
 - Nếu bản đồ không tải, cần kết nối Internet để nạp Leaflet/MapTiler.
-
-
-
-
-**Terminal 1 — PX4/Gazebo:**
-
-```bash
-cd /home/god/uav_code
-bash scripts/start_sitl_ho_guom.sh /home/god/PX4-Autopilot
-```
-
-Đường dẫn `/home/god/PX4-Autopilot` là checkout trên máy phát triển hiện tại;
-nếu PX4 nằm ở nơi khác, thay bằng đường dẫn thư mục PX4 của bạn. Giữ Terminal 1
-mở. Script khởi chạy Gazebo với world có GPS gốc Hồ Gươm, rồi chạy PX4 SITL.
-
-**Terminal 2 — ứng dụng GUI:**
-
-```bash
-cd /home/god/uav_code
-python3 main.py

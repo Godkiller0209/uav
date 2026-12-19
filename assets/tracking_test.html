@@ -3,7 +3,7 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Bản đồ + Test thuật toán</title>
+    <title>Bản đồ + Setup và bám đường thẳng</title>
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
@@ -72,14 +72,14 @@
         .point-card strong { display: block; margin-bottom: 5px; }
         .point-card input { margin-top: 4px; }
         .small { color: var(--muted); font-size: 10px; line-height: 1.35; }
-        .equation, #result-list {
+        .equation, #result-list, #tracking-result-list {
             padding: 7px; border: 1px solid #304969; border-radius: 6px;
             background: #0d1a2c; overflow-wrap: anywhere;
         }
         .equation { margin-top: 5px; font: 11px/1.5 monospace; }
-        #result-list { display: grid; grid-template-columns: 1fr auto; gap: 5px 9px; margin: 0; }
-        #result-list dt { color: #b9cbe1; }
-        #result-list dd { margin: 0; font-family: monospace; text-align: right; }
+        #result-list, #tracking-result-list { display: grid; grid-template-columns: 1fr auto; gap: 5px 9px; margin: 0; }
+        #result-list dt, #tracking-result-list dt { color: #b9cbe1; }
+        #result-list dd, #tracking-result-list dd { margin: 0; font-family: monospace; text-align: right; }
         #status {
             min-height: 38px; margin-top: 8px; padding: 8px;
             border: 1px solid #304969; border-radius: 6px;
@@ -101,28 +101,28 @@
 </head>
 <body>
 <main id="workspace">
-    <div id="map" aria-label="Bản đồ kiểm thử NCTEF và Offboard SITL"></div>
+    <div id="map" aria-label="Bản đồ Setup và bám đường trên PX4 SITL"></div>
     <aside id="panel">
         <div id="panel-content">
-            <h1>Bản đồ + Test thuật toán</h1>
-            <div class="subtitle">NCTEF offline · MAVSDK Offboard chỉ dành cho PX4 SITL</div>
+            <h1>Test NCTEF · Bám đường thẳng</h1>
+            <div class="subtitle">Setup quỹ đạo · UAV dùng NCTEF feedback và MAVSDK Offboard</div>
             <div class="button-grid" style="margin-bottom:8px">
-                <button id="mode-nctef" class="active" type="button">Test NCTEF</button>
-                <button id="mode-offboard" type="button">Test Offboard</button>
+                <button id="mode-nctef" class="active" type="button">Setup</button>
+                <button id="mode-offboard" type="button">UAV</button>
             </div>
 
             <div id="nctef-panel">
             <div class="offline-note">
-                Chế độ offline. Controller nhận Local NED ngang; tọa độ hiển thị dùng Descartes với gốc O do bạn chọn.
-                NCTEF không gửi lệnh đến PX4/UAV. NCTEF hiện đặt v_D = 0;
-                độ cao bám 3D sau này lấy từ ô Takeoff trên trang UAV.
+                Tab Setup dùng để chọn gốc O và đoạn AB, xem phương trình và kiểm tra NCTEF offline.
+                Điểm P chọn thủ công chỉ dùng cho phép tính offline; tab UAV dùng vị trí thật từ telemetry.
+                Khi bám, mục tiêu AGL lấy từ ô Takeoff của trang UAV.
             </div>
 
             <section class="section">
                 <h2>Chọn điểm trên bản đồ</h2>
                 <div class="button-grid">
                     <button id="choose-origin" type="button">⭕ Chọn gốc O</button>
-                    <button id="choose-uav" type="button">📍 Chọn vị trí UAV</button>
+                    <button id="choose-uav" type="button">📍 Chọn P · offline</button>
                     <button id="choose-segment" type="button">↔ Chọn lại A và B</button>
                     <button id="clear-origin" type="button">Xóa gốc O</button>
                 </div>
@@ -174,11 +174,11 @@
                 <h2>Thông số NCTEF</h2>
                 <div class="grid-2">
                     <div><label class="field-label" for="v-ref">V_ref (m/s)</label>
-                        <input id="v-ref" type="number" min="0.01" step="0.1" value="3.0"></div>
+                        <input id="v-ref" type="number" min="0.1" max="1.0" step="0.1" value="0.5"></div>
                     <div><label class="field-label" for="k-e">k_e (m⁻¹)</label>
                         <input id="k-e" type="number" min="0" step="0.01" value="0.3"></div>
                 </div>
-                <div class="small">V_ref là độ lớn vận tốc ngang tham chiếu; luật hiện tại giữ |V_d| = V_ref.</div>
+                <div class="small">V_ref là độ lớn vận tốc ngang tham chiếu; V_ref và k_e được đồng bộ giữa hai tab. V_ref giới hạn 0.1–1.0 m/s; k_e phải không âm. Luật hiện tại giữ |V_d| = V_ref.</div>
                 <label class="field-label" for="velocity-scale">Tỷ lệ vẽ vector vận tốc tổng hợp (m / (m/s))</label>
                 <input id="velocity-scale" type="number" min="0.1" step="0.5" value="5.0">
                 <div class="small">Chỉ đổi độ dài mũi tên V_d trên bản đồ, không đổi phép tính NCTEF.</div>
@@ -212,7 +212,8 @@
                 <h2>Chú giải bản đồ</h2>
                 <div id="legend">
                     <div class="legend-item" style="color:#00bcd4"><i class="dot"></i> Gốc O</div>
-                    <div class="legend-item" style="color:#e53935"><i class="dot"></i> UAV / P</div>
+                    <div class="legend-item" style="color:#26c6da"><i class="dot"></i> UAV telemetry</div>
+                    <div class="legend-item" style="color:#e53935"><i class="dot"></i> P offline</div>
                     <div class="legend-item" style="color:#43a047"><i class="dot"></i> A</div>
                     <div class="legend-item" style="color:#8e24aa"><i class="dot"></i> B</div>
                     <div class="legend-item" style="color:#fdd835"><i class="dot"></i> Điểm chiếu Q</div>
@@ -227,57 +228,69 @@
 
             <div id="offboard-panel" hidden>
                 <div class="offline-note">
-                    Gửi vận tốc ngang NED cố định qua MAVSDK Offboard tới PX4 SITL. Khi Start,
-                    hệ thống chốt độ cao Local NED hiện tại và giữ mục tiêu đó trong suốt lượt bay.
-                    Chỉ bật Start khi SITL được xác nhận, telemetry Fresh, local position OK, UAV đã
-                    Armed và đang bay. Trang không tự Arm/Takeoff. Tốc độ ngang tổng hợp tối đa 1.0 m/s.
+                    UAV lấy vị trí thật từ PX4 telemetry, tính lại NCTEF 10 Hz và cập nhật vận tốc ngang
+                    qua Offboard. Độ cao mục tiêu được chốt từ ô Takeoff khi bắt đầu lượt bám; thay đổi ô đó
+                    trong lúc bay chỉ áp dụng cho lượt sau. Trang này không tự Arm/Takeoff; chỉ dùng PX4 SITL,
+                    telemetry Fresh và local position health OK.
                 </div>
                 <section class="section">
-                    <h2>Trạng thái UAV</h2>
-                    <div class="grid-2">
-                        <div class="point-card"><strong>Kết nối</strong><div id="offboard-connected" class="small">Chưa kết nối</div></div>
-                        <div class="point-card"><strong>Telemetry</strong><div id="offboard-freshness" class="small">Stale / chưa nhận</div></div>
-                        <div class="point-card"><strong>Nguồn điều khiển</strong><div id="offboard-source" class="small">UNKNOWN</div></div>
-                        <div class="point-card"><strong>Armed / In-air</strong><div id="offboard-flight-state" class="small">—</div></div>
-                        <div class="point-card"><strong>Flight Mode</strong><div id="offboard-flight-mode" class="small">—</div></div>
-                        <div class="point-card"><strong>PX4 status gần nhất</strong><div id="offboard-px4-status" class="small">—</div></div>
-                        <div class="point-card"><strong>Local position health</strong><div id="offboard-local-health" class="small">—</div></div>
-                        <div class="point-card"><strong>Độ cao tương đối AGL (m)</strong><div id="offboard-altitude" class="small">—</div></div>
-                        <div class="point-card"><strong>Vị trí NED (m)</strong><div id="offboard-position" class="small">—</div></div>
-                        <div class="point-card"><strong>Vận tốc thực NED (m/s)</strong><div id="offboard-velocity" class="small">—</div></div>
+                    <h2>Kết nối PX4 SITL</h2>
+                    <label class="field-label" for="tracking-connection-uri">Connection URI</label>
+                    <input id="tracking-connection-uri" type="text" value="udpin://0.0.0.0:14540">
+                    <div class="button-grid" style="margin-top:6px">
+                        <button id="tracking-connect" class="primary" type="button">Connect</button>
+                        <button id="tracking-disconnect" type="button">Disconnect</button>
                     </div>
-                    <div id="offboard-altitude-lock" class="small" style="margin-top:7px">
-                        Độ cao mục tiêu sẽ được chốt theo Local NED khi bấm Start.
-                    </div>
-                    <div id="offboard-readiness" class="small" style="margin-top:7px">Chờ trạng thái PX4 SITL.</div>
+                    <div id="tracking-connection-message" class="small" role="status" style="margin-top:6px">Chưa kết nối.</div>
+                    <label class="small" style="display:flex;align-items:flex-start;gap:7px;margin-top:8px">
+                        <input id="tracking-sitl-confirm" type="checkbox" style="width:auto;min-height:auto;margin-top:1px">
+                        Tôi xác nhận phiên hiện tại là PX4 SITL + Gazebo
+                    </label>
                 </section>
 
                 <section class="section">
-                    <h2>Setpoint vận tốc ngang NED (m/s)</h2>
+                    <h2>Trạng thái UAV</h2>
                     <div class="grid-2">
-                        <div><label class="field-label" for="offboard-north">North · Bắc</label>
-                            <input id="offboard-north" type="number" min="-1" max="1" step="0.1" value="0"></div>
-                        <div><label class="field-label" for="offboard-east">East · Đông</label>
-                            <input id="offboard-east" type="number" min="-1" max="1" step="0.1" value="0"></div>
-                        <div><label class="field-label" for="offboard-yaw">Yaw giữ theo heading hiện tại (°)</label>
-                            <input id="offboard-yaw" type="text" readonly value="—"></div>
+                        <div class="point-card"><strong>Kết nối</strong><div id="tracking-connected" class="small">Chưa kết nối</div></div>
+                        <div class="point-card"><strong>Telemetry</strong><div id="tracking-freshness" class="small">Stale / chưa nhận</div></div>
+                        <div class="point-card"><strong>Nguồn vị trí</strong><div id="tracking-source" class="small">UNKNOWN</div></div>
+                        <div class="point-card"><strong>Armed / In-air</strong><div id="tracking-flight-state" class="small">—</div></div>
+                        <div class="point-card"><strong>Flight mode</strong><div id="tracking-flight-mode" class="small">—</div></div>
+                        <div class="point-card"><strong>Local position health</strong><div id="tracking-local-health" class="small">—</div></div>
+                        <div class="point-card"><strong>GPS (lat, lon)</strong><div id="tracking-gps" class="small">—</div></div>
+                        <div class="point-card"><strong>Vị trí local NED (m)</strong><div id="tracking-position" class="small">—</div></div>
+                        <div class="point-card"><strong>Độ cao tương đối AGL</strong><div id="tracking-altitude" class="small">—</div></div>
+                        <div class="point-card"><strong>Độ cao mục tiêu Takeoff</strong><div id="tracking-target-altitude" class="small">3.0 m AGL</div></div>
+                        <div class="point-card"><strong>Vận tốc NED (m/s)</strong><div id="tracking-velocity" class="small">—</div></div>
+                        <div class="point-card"><strong>PX4 status / lỗi</strong><div id="tracking-px4-status" class="small">—</div></div>
                     </div>
-                    <div class="small">N/E điều khiển chuyển động ngang. Trục Down được giữ tại độ cao đo được lúc Start; mỗi lần Start lấy heading hiện tại làm yaw setpoint.</div>
+                    <div id="tracking-readiness" class="small" style="margin-top:7px">Chờ trạng thái PX4 SITL.</div>
+                </section>
+
+                <section class="section">
+                    <h2>Đoạn bám và tham số điều khiển</h2>
+                    <div id="tracking-line-summary" class="equation">Chưa chọn đủ A và B trong tab Setup.</div>
+                    <div class="grid-2">
+                        <div><label class="field-label" for="tracking-speed">Tốc độ bám V_ref (m/s)</label>
+                            <input id="tracking-speed" type="number" min="0.1" max="1.0" step="0.1" value="0.5"></div>
+                        <div><label class="field-label" for="tracking-gain">k_e (m⁻¹)</label>
+                            <input id="tracking-gain" type="number" min="0" step="0.01" value="0.3"></div>
+                    </div>
+                    <div class="small">V_ref và k_e dùng chung với Setup; V_ref giới hạn 0.1–1.0 m/s, k_e không âm. Chọn hướng A→B sao cho B nằm phía trước UAV; nếu đã vượt B, đảo A/B hoặc chọn đoạn mới. Độ cao mục tiêu đọc từ ô Takeoff; Arm/Takeoff thủ công ở trang UAV.</div>
                     <div class="button-grid" style="margin-top:7px">
-                        <button type="button" data-offboard-preset="0.5,0">Bắc +0.5</button>
-                        <button type="button" data-offboard-preset="-0.5,0">Nam −0.5</button>
-                        <button type="button" data-offboard-preset="0,0.5">Đông +0.5</button>
-                        <button type="button" data-offboard-preset="0,-0.5">Tây −0.5</button>
-                        <button type="button" data-offboard-preset="0.5,0.5">Đông Bắc +0.5/+0.5</button>
-                        <button type="button" data-offboard-preset="0.5,-0.5">Tây Bắc +0.5/−0.5</button>
-                        <button type="button" data-offboard-preset="-0.5,0.5">Đông Nam −0.5/+0.5</button>
-                        <button type="button" data-offboard-preset="-0.5,-0.5">Tây Nam −0.5/−0.5</button>
+                        <button id="tracking-start" class="primary" type="button" disabled>Bắt đầu bám đường</button>
+                        <button id="tracking-pause" type="button" disabled>Pause · Hold</button>
+                        <button id="tracking-resume" type="button" disabled>Resume</button>
+                        <button id="tracking-stop" type="button" disabled>Stop · Hold</button>
                     </div>
-                    <div class="button-grid" style="margin-top:8px">
-                        <button id="offboard-start" class="primary" type="button" disabled>Start Offboard</button>
-                        <button id="offboard-stop" type="button" disabled>Dừng Offboard · Hold</button>
-                    </div>
-                    <div id="offboard-status" role="status">Offboard chưa hoạt động.</div>
+                    <div id="tracking-status" role="status">Chưa bắt đầu bám đường.</div>
+                    <dl id="tracking-result-list" style="margin-top:7px">
+                        <dt>Cross-track e_ct (m)</dt><dd id="tracking-ect">—</dd>
+                        <dt>Along-track s (m)</dt><dd id="tracking-along">—</dd>
+                        <dt>Khoảng cách tới B (m)</dt><dd id="tracking-distance-end">—</dd>
+                        <dt>Điểm chiếu Q (GPS)</dt><dd id="tracking-q">—</dd>
+                        <dt>Vận tốc đặt N/E (m/s)</dt><dd id="tracking-velocity-setpoint">—</dd>
+                    </dl>
                 </section>
             </div>
         </div>

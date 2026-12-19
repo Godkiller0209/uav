@@ -1,7 +1,7 @@
-"""QWebChannel bridge for offline NCTEF and SITL-only Offboard tests.
+"""QWebChannel bridge for setup and SITL-only line tracking.
 
-NCTEF remains offline. Offboard requests are forwarded to the existing
-DroneClient worker, which enforces the SITL and telemetry safety gates.
+Offline NCTEF remains available. Live tracking uses the existing UavPage
+DroneClient worker and its SITL/telemetry safety gates.
 """
 
 import json
@@ -27,8 +27,11 @@ class TrackingTestBridge(QObject):
     """Convert offline map inputs and invoke the standalone tracking service."""
 
     vehicle_state_changed = pyqtSignal(str)
+    connection_state_changed = pyqtSignal(bool, str)
     offboard_state_changed = pyqtSignal(str, str)
     offboard_action_finished = pyqtSignal(str, bool, str)
+    line_tracking_state_changed = pyqtSignal(str)
+    takeoff_altitude_changed = pyqtSignal(float)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -36,6 +39,12 @@ class TrackingTestBridge(QObject):
         self._cartesian_origin_ned = None
         self._tracking_service = TrackingService()
         self._drone_client = None
+        self._uav_page = None
+        self._takeoff_altitude_m = 3.0
+        self._line_tracking_state = {
+            "state": "IDLE",
+            "message": "Thiết lập đoạn AB trước khi bắt đầu bám.",
+        }
         self._vehicle_state = {
             "connected": False,
             "telemetry_stale": True,
@@ -53,6 +62,9 @@ class TrackingTestBridge(QObject):
             self._drone_client.offboard_state_changed.disconnect(
                 self._on_offboard_state_changed
             )
+            self._drone_client.line_tracking_state_changed.disconnect(
+                self._on_line_tracking_state_changed
+            )
             self._drone_client.operation_finished.disconnect(
                 self._on_operation_finished
             )
@@ -61,9 +73,28 @@ class TrackingTestBridge(QObject):
             drone_client.offboard_state_changed.connect(
                 self._on_offboard_state_changed
             )
+            drone_client.line_tracking_state_changed.connect(
+                self._on_line_tracking_state_changed
+            )
             drone_client.operation_finished.connect(
                 self._on_operation_finished
             )
+
+    def set_uav_page(self, uav_page):
+        if self._uav_page is not None:
+            self._uav_page.connection_state_changed.disconnect(
+                self._on_connection_state_changed
+            )
+        self._uav_page = uav_page
+        if uav_page is not None:
+            uav_page.connection_state_changed.connect(
+                self._on_connection_state_changed
+            )
+        self.set_drone_client(uav_page.drone_client if uav_page else None)
+
+    def update_takeoff_altitude(self, altitude_m):
+        self._takeoff_altitude_m = float(altitude_m)
+        self.takeoff_altitude_changed.emit(self._takeoff_altitude_m)
 
     def update_vehicle_state(self, snapshot):
         self._vehicle_state = dict(snapshot or {})
@@ -79,6 +110,90 @@ class TrackingTestBridge(QObject):
     def get_offboard_state(self):
         state, message = self._offboard_state
         return json.dumps({"state": state, "message": message})
+
+    @pyqtSlot(result=str)
+    def get_line_tracking_state(self):
+        return json.dumps(self._line_tracking_state, allow_nan=False)
+
+    @pyqtSlot(result=float)
+    def get_takeoff_altitude(self):
+        return self._takeoff_altitude_m
+
+    @pyqtSlot(str, result=str)
+    def request_connect(self, connection_uri):
+        if self._uav_page is None:
+            return "Trang UAV chưa sẵn sàng."
+        return self._uav_page.connect_from_tracking(connection_uri)
+
+    @pyqtSlot(result=str)
+    def request_disconnect(self):
+        if self._uav_page is None:
+            return "Trang UAV chưa sẵn sàng."
+        return self._uav_page.disconnect_from_tracking()
+
+    @pyqtSlot(bool, result=str)
+    def confirm_sitl_control(self, confirmed):
+        if self._uav_page is None:
+            return "Trang UAV chưa sẵn sàng."
+        return self._uav_page.confirm_sitl_control_from_tracking(confirmed)
+
+    @pyqtSlot(str, result=str)
+    def request_start_line_tracking(self, tracking_request_json):
+        if self._drone_client is None:
+            return "Trang UAV chưa khởi tạo MAVSDK DroneClient."
+        try:
+            request = json.loads(tracking_request_json)
+            point_a = GeodeticPoint(
+                request["a"]["latitude_deg"],
+                request["a"]["longitude_deg"],
+                0.0,
+            )
+            point_b = GeodeticPoint(
+                request["b"]["latitude_deg"],
+                request["b"]["longitude_deg"],
+                0.0,
+            )
+            reference_speed = float(request["reference_speed_m_s"])
+            cross_track_gain = float(request["cross_track_gain_per_m"])
+            if (not math.isfinite(reference_speed)
+                    or not 0.0 < reference_speed <= 1.0):
+                raise ValueError("Tốc độ bám phải lớn hơn 0 và không quá 1.0 m/s.")
+            if not math.isfinite(cross_track_gain) or cross_track_gain < 0.0:
+                raise ValueError("k_e phải là số hữu hạn không âm.")
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+            return f"Thiết lập bám đường không hợp lệ: {error}"
+
+        self._drone_client.start_line_tracking(
+            point_a.latitude_deg,
+            point_a.longitude_deg,
+            point_b.latitude_deg,
+            point_b.longitude_deg,
+            reference_speed,
+            cross_track_gain,
+            self._takeoff_altitude_m,
+        )
+        return "Đã gửi yêu cầu bám đường vào MAVSDK worker hiện tại."
+
+    @pyqtSlot(result=str)
+    def request_pause_line_tracking(self):
+        if self._drone_client is None:
+            return "Trang UAV chưa khởi tạo MAVSDK DroneClient."
+        self._drone_client.pause_line_tracking()
+        return "Đã gửi yêu cầu Pause/Hold bám đường."
+
+    @pyqtSlot(result=str)
+    def request_resume_line_tracking(self):
+        if self._drone_client is None:
+            return "Trang UAV chưa khởi tạo MAVSDK DroneClient."
+        self._drone_client.resume_line_tracking()
+        return "Đã gửi yêu cầu tiếp tục bám đường."
+
+    @pyqtSlot(result=str)
+    def request_stop_line_tracking(self):
+        if self._drone_client is None:
+            return "Trang UAV chưa khởi tạo MAVSDK DroneClient."
+        self._drone_client.stop_line_tracking()
+        return "Đã gửi yêu cầu Stop/Hold bám đường."
 
     @pyqtSlot(float, float, result=str)
     def request_offboard_start(self, north_m_s, east_m_s):
@@ -100,8 +215,23 @@ class TrackingTestBridge(QObject):
         self._offboard_state = (str(state), str(message))
         self.offboard_state_changed.emit(*self._offboard_state)
 
+    def _on_line_tracking_state_changed(self, state_json):
+        try:
+            self._line_tracking_state = json.loads(state_json)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            self._line_tracking_state = {
+                "state": "ERROR",
+                "message": "Không đọc được trạng thái bám đường.",
+            }
+        self.line_tracking_state_changed.emit(json.dumps(
+            self._line_tracking_state, allow_nan=False
+        ))
+
+    def _on_connection_state_changed(self, connected, message):
+        self.connection_state_changed.emit(bool(connected), str(message))
+
     def _on_operation_finished(self, name, succeeded, message):
-        if str(name).startswith("Offboard"):
+        if str(name).startswith(("Offboard", "Line tracking")):
             self.offboard_action_finished.emit(
                 str(name), bool(succeeded), str(message)
             )
@@ -243,7 +373,7 @@ class TrackingTestBridge(QObject):
             return json.dumps({
                 "input": {
                     **{name: _point_dict(point) for name, point in points.items()},
-                    "reference_speed_m_s": 3.0,
+                    "reference_speed_m_s": 0.5,
                     "cross_track_gain_per_m": 0.3,
                 },
                 "map_points": mapped,

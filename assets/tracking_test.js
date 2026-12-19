@@ -1,8 +1,10 @@
-/* Offline map UI for the Python NCTEF package. No controller math lives here. */
+/* Map/setup UI; NCTEF and live tracking calculations stay in Python. */
 (function () {
     'use strict';
 
     const MAP_ORIGIN = { lat: 21.0285, lon: 105.8542 };
+    const MIN_REFERENCE_SPEED_M_S = 0.1;
+    const MAX_REFERENCE_SPEED_M_S = 1.0;
     const COLORS = {
         origin: '#00bcd4', uav: '#e53935', a: '#43a047', b: '#8e24aa', g: '#fdd835',
         reference: '#d32f2f', crossTrack: '#eeeeee'
@@ -18,6 +20,7 @@
     const baseLayer = L.layerGroup().addTo(map);
     const resultLayer = L.layerGroup().addTo(map);
     const liveUavLayer = L.layerGroup().addTo(map);
+    const trackingLayer = L.layerGroup().addTo(map);
     const points = { uav: null, a: null, b: null };
     const cartesianPoints = { uav: null, a: null, b: null };
     const mapPoints = { origin: null, uav: null, a: null, b: null };
@@ -25,10 +28,17 @@
     const cartesianRequestIds = { uav: 0, a: 0, b: 0 };
     let bridge = null;
     let vehicleState = {};
-    let offboardState = 'IDLE';
+    let lineTrackingState = { state: 'IDLE' };
     let showingOffboardPanel = false;
     let liveUavMarker = null;
+    let projectionMarker = null;
+    let crossTrackLine = null;
+    let trackingTrail = null;
+    let trackingTrailPoints = [];
     let cartesianOrigin = null;
+    let configuredTakeoffAltitude = 3.0;
+    let targetTakeoffAltitude = 3.0;
+    let trackingConnectionPending = false;
     let chooseMode = null;
     let segmentClickCount = 0;
     let revision = 0;
@@ -49,19 +59,22 @@
         bridge = channel.objects.trackingTestBridge;
         bridge.set_map_origin(MAP_ORIGIN.lat, MAP_ORIGIN.lon);
         bridge.vehicle_state_changed.connect(renderVehicleStateJson);
-        bridge.offboard_state_changed.connect(renderOffboardState);
+        bridge.connection_state_changed.connect(renderConnectionState);
         bridge.offboard_action_finished.connect(renderOffboardAction);
+        bridge.line_tracking_state_changed.connect(renderLineTrackingStateJson);
+        bridge.takeoff_altitude_changed.connect(renderTakeoffAltitude);
         bridge.get_vehicle_state(renderVehicleStateJson);
-        bridge.get_offboard_state(responseText => {
+        bridge.get_line_tracking_state(responseText => {
             const current = parseJson(responseText);
-            if (current.state) renderOffboardState(current.state, current.message);
+            if (current.state) renderLineTrackingState(current);
         });
+        bridge.get_takeoff_altitude(renderTakeoffAltitude);
         updateControls();
-        setStatus('Bản đồ sẵn sàng. Chọn gốc O, UAV/P và A/B, hoặc dùng Load Example.');
+        setStatus('Setup sẵn sàng. Chọn gốc O và đoạn AB; P chỉ dùng cho kiểm tra NCTEF offline.');
     });
 
     map.on('click', event => {
-        if (!bridge || !chooseMode || showingOffboardPanel) return;
+        if (!bridge || !chooseMode || showingOffboardPanel || lineRouteLocked()) return;
         const requestedMode = chooseMode;
         if (requestedMode === 'origin') {
             selectCartesianOrigin(event.latlng);
@@ -313,10 +326,11 @@
         segmentClickCount = 0;
         setActiveButton(null);
         invalidateResult();
+        clearTrackingVisualization();
         renderBaseGeometry();
         updateLineDescription();
         updateControls();
-        setStatus('Đã xóa toàn bộ điểm, gốc tọa độ và kết quả.');
+        setStatus('Đã xóa toàn bộ điểm, gốc tọa độ, kết quả NCTEF và dấu vết/Q của lượt bám trước.');
     });
 
     byId('load-example').addEventListener('click', () => {
@@ -359,8 +373,8 @@
                     mapPoints.uav = response.map_points.uav_position;
                     mapPoints.a = response.map_points.segment_start;
                     mapPoints.b = response.map_points.segment_end;
-                    byId('v-ref').value = response.input.reference_speed_m_s;
-                    byId('k-e').value = response.input.cross_track_gain_per_m;
+                    setReferenceSpeed(response.input.reference_speed_m_s);
+                    setCrossTrackGain(response.input.cross_track_gain_per_m);
                     chooseMode = null;
                     setActiveButton(null);
                     invalidateResult();
@@ -369,7 +383,7 @@
                     Object.keys(points).forEach(updateCartesianPoint);
                     updateControls();
                     fitSelectedPoints();
-                    setStatus('Đã nạp ví dụ NED P=(0,0), A=(-2,2), B=(2,4), V_ref=3, k_e=0.3. Tọa độ hiển thị theo gốc O.');
+                    setStatus(`Đã nạp ví dụ NED P=(0,0), A=(-2,2), B=(2,4), V_ref=${fmt(numberValue('v-ref'))}, k_e=0.3. Tọa độ hiển thị theo gốc O.`);
                 });
             }
         );
@@ -378,37 +392,74 @@
     byId('mode-nctef').addEventListener('click', () => setPanelMode(false));
     byId('mode-offboard').addEventListener('click', () => setPanelMode(true));
 
-    document.querySelectorAll('[data-offboard-preset]').forEach(button => {
-        button.addEventListener('click', () => {
-            if (offboardState === 'ACTIVE' || offboardState === 'STARTING') return;
-            const [north, east] = button.dataset.offboardPreset.split(',').map(Number);
-            byId('offboard-north').value = north;
-            byId('offboard-east').value = east;
-            updateOffboardControls();
+    byId('tracking-connect').addEventListener('click', () => {
+        if (!bridge) return;
+        const uri = byId('tracking-connection-uri').value.trim();
+        trackingConnectionPending = true;
+        updateTrackingConnectionControls();
+        bridge.request_connect(uri, message => {
+            byId('tracking-connection-message').textContent = message;
         });
     });
 
-    ['offboard-north', 'offboard-east'].forEach(id => {
-        byId(id).addEventListener('input', updateOffboardControls);
+    byId('tracking-disconnect').addEventListener('click', () => {
+        if (!bridge) return;
+        bridge.request_disconnect(message => {
+            byId('tracking-connection-message').textContent = message;
+        });
     });
 
-    byId('offboard-start').addEventListener('click', () => {
-        if (!bridge || !offboardInputsAreValid() || !offboardVehicleReady()) return;
+    byId('tracking-sitl-confirm').addEventListener('change', event => {
+        if (!bridge) return;
+        bridge.confirm_sitl_control(event.target.checked, message => {
+            byId('tracking-connection-message').textContent = message;
+        });
+    });
+
+    byId('v-ref').addEventListener('input', () => syncReferenceSpeed('v-ref'));
+    byId('tracking-speed').addEventListener('input', () => syncReferenceSpeed('tracking-speed'));
+    byId('k-e').addEventListener('input', () => syncCrossTrackGain('k-e'));
+    byId('tracking-gain').addEventListener('input', () => syncCrossTrackGain('tracking-gain'));
+
+    byId('tracking-start').addEventListener('click', () => {
+        if (!bridge || !trackingInputsAreValid() || !trackingVehicleReady()) return;
         const answer = window.confirm(
-            'Gửi vận tốc ngang tới PX4 SITL đang kết nối và giữ độ cao hiện tại? '
-            + 'UAV phải đã Armed và đang bay. Ứng dụng không tự Arm hoặc Takeoff.'
+            `Bắt đầu bám đoạn AB bằng PX4 SITL ở ${fmt(numberValue('tracking-speed'))} m/s, `
+            + `mục tiêu ${fmt(targetTakeoffAltitude)} m AGL? `
+            + 'UAV phải được Arm và Takeoff thủ công; ứng dụng không tự làm hai việc này.'
         );
         if (!answer) return;
-        const north = numberValue('offboard-north');
-        const east = numberValue('offboard-east');
-        bridge.request_offboard_start(north, east, message => {
-            setOffboardStatus(message, false);
+        const request = {
+            a: {
+                latitude_deg: mapPoints.a.lat,
+                longitude_deg: mapPoints.a.lon
+            },
+            b: {
+                latitude_deg: mapPoints.b.lat,
+                longitude_deg: mapPoints.b.lon
+            },
+            reference_speed_m_s: numberValue('tracking-speed'),
+            cross_track_gain_per_m: numberValue('k-e')
+        };
+        clearTrackingVisualization();
+        bridge.request_start_line_tracking(JSON.stringify(request), message => {
+            setTrackingStatus(message, false);
         });
     });
 
-    byId('offboard-stop').addEventListener('click', () => {
+    byId('tracking-pause').addEventListener('click', () => {
         if (!bridge) return;
-        bridge.request_offboard_stop(message => setOffboardStatus(message, false));
+        bridge.request_pause_line_tracking(message => setTrackingStatus(message, false));
+    });
+
+    byId('tracking-resume').addEventListener('click', () => {
+        if (!bridge) return;
+        bridge.request_resume_line_tracking(message => setTrackingStatus(message, false));
+    });
+
+    byId('tracking-stop').addEventListener('click', () => {
+        if (!bridge) return;
+        bridge.request_stop_line_tracking(message => setTrackingStatus(message, false));
     });
 
     byId('run-algorithm').addEventListener('click', () => {
@@ -436,10 +487,11 @@
         setStatus('Đã reset kết quả; các đầu vào vẫn được giữ lại.');
     });
 
-    ['v-ref', 'k-e', 'velocity-scale'].forEach(id => {
+    ['velocity-scale'].forEach(id => {
         byId(id).addEventListener('input', () => {
             invalidateResult();
             updateControls();
+            updateTrackingLineSummary();
         });
     });
 
@@ -471,7 +523,7 @@
                     L.polyline(response.line_map_points.map(toLatLng), {
                         color: COLORS.reference, weight: 3, opacity: 0.9,
                         dashArray: '5 5'
-                    }).bindTooltip('Đường tham chiếu AB (đường thẳng vô hạn)')
+                    }).bindTooltip('Đoạn bám AB · điểm cuối B sẽ dừng và chuyển Hold')
                         .addTo(baseLayer);
                     pointMarkers.forEach(marker => marker.bringToFront());
                 } else if (previewLine) {
@@ -491,10 +543,11 @@
             chooseMode = null;
             segmentClickCount = 0;
             setActiveButton(null);
-            setOffboardStatus(
-                'Bảng Offboard đang mở. Thao tác click trên bản đồ đã tắt.', false
+            setTrackingStatus(
+                'Tab UAV đang mở. Chọn A/B ở tab Setup; click bản đồ đã tắt.', false
             );
-            updateOffboardControls();
+            updateTrackingLineSummary();
+            updateTrackingControls();
         }
         window.setTimeout(() => map.invalidateSize(), 50);
     }
@@ -504,8 +557,8 @@
         if (!parsed || parsed.error) return;
         vehicleState = parsed;
         updateLiveUavMarker();
-        updateOffboardTelemetryPanel();
-        updateOffboardControls();
+        updateTrackingTelemetryPanel();
+        updateTrackingControls();
     }
 
     function updateLiveUavMarker() {
@@ -528,35 +581,41 @@
         }
     }
 
-    function updateOffboardTelemetryPanel() {
+    function updateTrackingTelemetryPanel() {
         const state = vehicleState;
-        byId('offboard-connected').textContent = state.connected ? 'Connected' : 'Disconnected';
-        byId('offboard-freshness').textContent = state.telemetry_stale === false
+        byId('tracking-connected').textContent = state.connected ? 'Connected' : 'Disconnected';
+        byId('tracking-freshness').textContent = state.telemetry_stale === false
             ? `Fresh · ${fmt(state.telemetry_age_s || 0)} s`
             : 'Stale / chưa nhận';
-        byId('offboard-source').textContent = state.source_type || 'UNKNOWN';
-        byId('offboard-flight-state').textContent =
+        byId('tracking-source').textContent = state.source_type || 'UNKNOWN';
+        byId('tracking-flight-state').textContent =
             `${state.armed === true ? 'Armed' : (state.armed === false ? 'Disarmed' : '—')} / `
             + `${state.in_air === true ? 'In-air' : (state.in_air === false ? 'Landed' : '—')}`;
-        byId('offboard-flight-mode').textContent = state.flight_mode || '—';
-        byId('offboard-px4-status').textContent = state.px4_status_text
+        byId('tracking-flight-mode').textContent = state.flight_mode || '—';
+        byId('tracking-px4-status').textContent = state.px4_status_text
             ? `${state.px4_status_severity || 'INFO'}: ${state.px4_status_text}` : '—';
-        byId('offboard-local-health').textContent =
+        byId('tracking-local-health').textContent =
             state.health_local_ok === true ? 'OK' : (state.health_local_ok === false ? 'Chưa đạt' : '—');
-        byId('offboard-altitude').textContent = optionalNumber(state.relative_altitude_m);
-        byId('offboard-position').textContent =
+        byId('tracking-gps').textContent =
+            `${optionalNumber(state.lat)}, ${optionalNumber(state.lon)}`;
+        byId('tracking-altitude').textContent =
+            `${optionalNumber(state.relative_altitude_m)} m AGL`;
+        byId('tracking-position').textContent =
             `${optionalNumber(state.position_north_m)}, ${optionalNumber(state.position_east_m)}, `
             + `${optionalNumber(state.position_down_m)}`;
-        byId('offboard-velocity').textContent =
+        byId('tracking-velocity').textContent =
             `${optionalNumber(state.velocity_north_m_s)}, ${optionalNumber(state.velocity_east_m_s)}, `
             + `${optionalNumber(state.velocity_down_m_s)}`;
-        byId('offboard-yaw').value = hasFiniteNumber(state.heading_deg)
-            ? fmt(state.heading_deg) : '—';
+        const sitlCheckbox = byId('tracking-sitl-confirm');
+        sitlCheckbox.disabled = state.connected !== true;
+        sitlCheckbox.checked = state.source_type === 'PX4_SITL';
+        if (state.connected === true) trackingConnectionPending = false;
+        updateTrackingConnectionControls();
 
         const readiness = [];
         if (!state.connected) readiness.push('chưa kết nối');
         if (state.telemetry_stale !== false) readiness.push('telemetry chưa Fresh');
-        if (state.source_type !== 'PX4_SITL') readiness.push('chưa xác nhận PX4 SITL ở trang UAV');
+        if (state.source_type !== 'PX4_SITL') readiness.push('chưa xác nhận PX4 SITL');
         if (state.armed !== true) readiness.push('UAV chưa Armed');
         if (state.in_air !== true) readiness.push('UAV chưa ở trên không');
         if (state.health_local_ok !== true) readiness.push('local position health chưa OK');
@@ -567,12 +626,27 @@
         if (state.flight_mode === 'MISSION' || state.flight_mode === 'TERMINATION') {
             readiness.push(`Flight Mode ${state.flight_mode} không được hỗ trợ`);
         }
-        byId('offboard-readiness').textContent = readiness.length
+        byId('tracking-readiness').textContent = readiness.length
             ? `Chưa sẵn sàng: ${readiness.join('; ')}.`
-            : 'Sẵn sàng gửi vận tốc ngang Offboard; độ cao sẽ được chốt khi Start.';
+            : `Sẵn sàng bám trên SITL · mục tiêu ${fmt(targetTakeoffAltitude)} m AGL.`;
     }
 
-    function offboardVehicleReady() {
+    function renderConnectionState(connected, message) {
+        trackingConnectionPending = !connected
+            && String(message || '').startsWith('Đang kết nối');
+        byId('tracking-connection-message').textContent = message || (
+            connected ? 'Connected.' : 'Disconnected.'
+        );
+        updateTrackingConnectionControls();
+    }
+
+    function updateTrackingConnectionControls() {
+        const connected = vehicleState.connected === true;
+        byId('tracking-connect').disabled = connected || trackingConnectionPending;
+        byId('tracking-disconnect').disabled = !connected;
+    }
+
+    function trackingVehicleReady() {
         return vehicleState.connected === true
             && vehicleState.telemetry_stale === false
             && vehicleState.source_type === 'PX4_SITL'
@@ -586,43 +660,174 @@
             && !['MISSION', 'TERMINATION'].includes(vehicleState.flight_mode);
     }
 
-    function offboardInputsAreValid() {
-        const north = numberValue('offboard-north');
-        const east = numberValue('offboard-east');
-        return Number.isFinite(north) && Number.isFinite(east)
-            && Math.hypot(north, east) <= 1.0;
+    function trackingInputsAreValid() {
+        const speed = numberValue('tracking-speed');
+        const gain = numberValue('k-e');
+        if (!mapPoints.a || !mapPoints.b || !points.a || !points.b) return false;
+        const length = Math.hypot(
+            points.b.north_m - points.a.north_m,
+            points.b.east_m - points.a.east_m
+        );
+        return length > 1e-6 && Number.isFinite(speed)
+            && speed >= MIN_REFERENCE_SPEED_M_S
+            && speed <= MAX_REFERENCE_SPEED_M_S
+            && Number.isFinite(gain) && gain >= 0;
     }
 
-    function updateOffboardControls() {
-        const busy = ['STARTING', 'ACTIVE', 'STOPPING'].includes(offboardState);
-        const faulted = ['FAULT', 'RECOVERY_REQUIRED'].includes(offboardState);
-        byId('offboard-start').disabled = !bridge || busy || faulted
-            || !offboardVehicleReady() || !offboardInputsAreValid();
-        byId('offboard-stop').disabled = !['ACTIVE', 'FAULT'].includes(offboardState);
-        document.querySelectorAll('[data-offboard-preset]').forEach(button => {
-            button.disabled = busy || faulted;
-        });
-        ['offboard-north', 'offboard-east'].forEach(id => {
-            byId(id).disabled = busy || faulted;
-        });
+    function updateTrackingControls() {
+        const state = String(lineTrackingState.state || 'IDLE');
+        const busy = ['STARTING', 'ACTIVE', 'STOPPING', 'FAULT'].includes(state);
+        const routeLocked = lineRouteLocked();
+        byId('tracking-start').disabled = !bridge || busy
+            || !trackingVehicleReady() || !trackingInputsAreValid();
+        byId('tracking-pause').disabled = state !== 'ACTIVE';
+        byId('tracking-resume').disabled = state !== 'PAUSED'
+            || !trackingVehicleReady();
+        byId('tracking-stop').disabled = ![
+            'ACTIVE', 'PAUSED', 'FAILED', 'FAULT'
+        ].includes(state);
+        byId('tracking-speed').disabled = routeLocked;
+        byId('tracking-gain').disabled = routeLocked;
+        [
+            'choose-origin', 'choose-uav', 'choose-segment', 'clear-origin',
+            'clear-uav', 'clear-segment', 'load-example', 'clear-all',
+            'v-ref', 'k-e', 'velocity-scale', 'run-algorithm', 'reset-result'
+        ].forEach(id => { byId(id).disabled = routeLocked; });
     }
 
-    function renderOffboardState(state, message) {
-        offboardState = String(state || 'UNKNOWN');
-        if (['STARTING', 'ACTIVE'].includes(offboardState) && message) {
-            byId('offboard-altitude-lock').textContent = message;
-        }
-        setOffboardStatus(`${offboardState}: ${message || ''}`, ['FAULT', 'FAILED',
-            'RECOVERY_REQUIRED'].includes(offboardState));
-        updateOffboardControls();
+    function lineRouteLocked() {
+        return ['STARTING', 'ACTIVE', 'PAUSED', 'STOPPING', 'FAULT'].includes(
+            String(lineTrackingState.state || 'IDLE')
+        );
+    }
+
+    function renderTakeoffAltitude(value) {
+        if (!hasFiniteNumber(value)) return;
+        configuredTakeoffAltitude = Number(value);
+        if (!lineRouteLocked()) targetTakeoffAltitude = configuredTakeoffAltitude;
+        updateTakeoffTargetLabel();
+        updateTrackingTelemetryPanel();
+        updateTrackingControls();
+    }
+
+    function updateTakeoffTargetLabel() {
+        const liveTarget = lineRouteLocked()
+            ? ' · đã chốt cho lượt này' : '';
+        byId('tracking-target-altitude').textContent =
+            `${fmt(targetTakeoffAltitude)} m AGL${liveTarget}`;
     }
 
     function renderOffboardAction(name, succeeded, message) {
-        setOffboardStatus(`${name}: ${message}`, !succeeded);
+        setTrackingStatus(`${name}: ${message}`, !succeeded);
     }
 
-    function setOffboardStatus(message, isError) {
-        const status = byId('offboard-status');
+    function renderLineTrackingStateJson(value) {
+        const parsed = typeof value === 'string' ? parseJson(value) : value;
+        if (!parsed || parsed.error) return;
+        renderLineTrackingState(parsed);
+    }
+
+    function renderLineTrackingState(state) {
+        lineTrackingState = state || { state: 'UNKNOWN' };
+        const currentState = String(lineTrackingState.state || 'UNKNOWN');
+        if (hasFiniteNumber(lineTrackingState.target_altitude_agl_m)) {
+            targetTakeoffAltitude = Number(lineTrackingState.target_altitude_agl_m);
+        } else if (!lineRouteLocked()) {
+            targetTakeoffAltitude = configuredTakeoffAltitude;
+        }
+        updateTakeoffTargetLabel();
+        const isError = ['FAILED', 'FAULT', 'RECOVERY_REQUIRED'].includes(currentState);
+        setTrackingStatus(`${currentState}: ${lineTrackingState.message || ''}`, isError);
+        if (hasFiniteNumber(lineTrackingState.cross_track_error_m)) {
+            byId('tracking-ect').textContent = `${fmt(lineTrackingState.cross_track_error_m)} m`;
+            byId('tracking-along').textContent =
+                `${fmt(lineTrackingState.along_track_m)} / ${fmt(lineTrackingState.segment_length_m)} m`;
+            byId('tracking-distance-end').textContent =
+                `${fmt(lineTrackingState.distance_to_endpoint_m)} m`;
+            byId('tracking-q').textContent =
+                `${fmt(lineTrackingState.q_latitude_deg)}, ${fmt(lineTrackingState.q_longitude_deg)}`;
+            byId('tracking-velocity-setpoint').textContent =
+                `N ${fmt(lineTrackingState.desired_velocity_north_m_s)}, `
+                + `E ${fmt(lineTrackingState.desired_velocity_east_m_s)}`;
+            updateProjectionMarker(lineTrackingState);
+        }
+        updateTrackingControls();
+    }
+
+    function updateProjectionMarker(state) {
+        if (!hasFiniteNumber(state.q_latitude_deg)
+                || !hasFiniteNumber(state.q_longitude_deg)) return;
+        const q = [Number(state.q_latitude_deg), Number(state.q_longitude_deg)];
+        const p = hasFiniteNumber(vehicleState.lat) && hasFiniteNumber(vehicleState.lon)
+            ? [Number(vehicleState.lat), Number(vehicleState.lon)] : null;
+        if (!projectionMarker) {
+            projectionMarker = L.circleMarker(q, {
+                radius: 7, color: '#172a45', weight: 2,
+                fillColor: COLORS.g, fillOpacity: 1
+            }).bindTooltip('Q · Hình chiếu UAV lên đường').addTo(trackingLayer);
+        } else {
+            projectionMarker.setLatLng(q);
+        }
+        if (p) {
+            if (!crossTrackLine) {
+                crossTrackLine = L.polyline([p, q], {
+                    color: COLORS.crossTrack, weight: 3, dashArray: '6 5'
+                }).bindTooltip('Sai số cross-track P–Q').addTo(trackingLayer);
+            } else {
+                crossTrackLine.setLatLngs([p, q]);
+            }
+            if (String(state.state) === 'ACTIVE') {
+                const last = trackingTrailPoints[trackingTrailPoints.length - 1];
+                if (!last || map.distance(last, p) >= 0.25) {
+                    trackingTrailPoints.push(p);
+                    if (trackingTrailPoints.length > 300) trackingTrailPoints.shift();
+                    if (!trackingTrail) {
+                        trackingTrail = L.polyline(trackingTrailPoints, {
+                            color: '#ff9800', weight: 2, opacity: 0.75
+                        }).bindTooltip('Vệt bay trong lượt bám').addTo(trackingLayer);
+                    } else {
+                        trackingTrail.setLatLngs(trackingTrailPoints);
+                    }
+                }
+            }
+        }
+    }
+
+    function clearTrackingVisualization() {
+        trackingLayer.clearLayers();
+        projectionMarker = null;
+        crossTrackLine = null;
+        trackingTrail = null;
+        trackingTrailPoints = [];
+        ['tracking-ect', 'tracking-along', 'tracking-distance-end',
+            'tracking-q', 'tracking-velocity-setpoint'].forEach(id => {
+            byId(id).textContent = '—';
+        });
+    }
+
+    function updateTrackingLineSummary() {
+        const speed = numberValue('tracking-speed');
+        const gain = numberValue('k-e');
+        if (!mapPoints.a || !mapPoints.b || !points.a || !points.b) {
+            byId('tracking-line-summary').textContent =
+                'Chưa chọn đủ A và B trong tab Setup.';
+            updateTrackingControls();
+            return;
+        }
+        const length = Math.hypot(
+            points.b.north_m - points.a.north_m,
+            points.b.east_m - points.a.east_m
+        );
+        byId('tracking-line-summary').textContent =
+            `A (${fmt(mapPoints.a.lat)}, ${fmt(mapPoints.a.lon)}) → `
+            + `B (${fmt(mapPoints.b.lat)}, ${fmt(mapPoints.b.lon)}) · `
+            + `${fmt(length)} m · O chỉ dùng hiển thị Descartes; `
+            + `V_ref=${Number.isFinite(speed) ? fmt(speed) : '—'} m/s`;
+        updateTrackingControls();
+    }
+
+    function setTrackingStatus(message, isError) {
+        const status = byId('tracking-status');
         status.textContent = message;
         status.style.borderColor = isError ? '#c62828' : '#304969';
         status.style.color = isError ? '#ff8a80' : '#dce8f7';
@@ -837,6 +1042,7 @@
         byId('input-state').textContent = missing.length
             ? `Thiếu ${missing.join(', ')}`
             : 'Đã có O, P, A, B';
+        updateTrackingLineSummary();
     }
 
     function inputsAreValid() {
@@ -847,7 +1053,9 @@
         const speed = numberValue('v-ref');
         const gain = numberValue('k-e');
         const scale = numberValue('velocity-scale');
-        return Number.isFinite(speed) && speed > 0
+        return Number.isFinite(speed)
+            && speed >= MIN_REFERENCE_SPEED_M_S
+            && speed <= MAX_REFERENCE_SPEED_M_S
             && Number.isFinite(gain) && gain >= 0
             && Number.isFinite(scale) && scale > 0;
     }
@@ -856,6 +1064,39 @@
         const raw = byId(id).value.trim();
         if (!raw) return NaN;
         return Number(raw);
+    }
+
+    function syncReferenceSpeed(sourceId) {
+        const targetId = sourceId === 'v-ref' ? 'tracking-speed' : 'v-ref';
+        byId(targetId).value = byId(sourceId).value;
+        invalidateResult();
+        updateControls();
+    }
+
+    function syncCrossTrackGain(sourceId) {
+        const targetId = sourceId === 'k-e' ? 'tracking-gain' : 'k-e';
+        byId(targetId).value = byId(sourceId).value;
+        invalidateResult();
+        updateControls();
+    }
+
+    function setReferenceSpeed(value) {
+        const numeric = Number(value);
+        const speed = Number.isFinite(numeric)
+            ? Math.min(MAX_REFERENCE_SPEED_M_S,
+                Math.max(MIN_REFERENCE_SPEED_M_S, numeric))
+            : 0.5;
+        const display = String(Number(speed.toFixed(2)));
+        byId('v-ref').value = display;
+        byId('tracking-speed').value = display;
+    }
+
+    function setCrossTrackGain(value) {
+        const numeric = Number(value);
+        const display = Number.isFinite(numeric) && numeric >= 0
+            ? String(Number(numeric.toFixed(4))) : '0.3';
+        byId('k-e').value = display;
+        byId('tracking-gain').value = display;
     }
 
     function setActiveButton(id) {

@@ -431,6 +431,39 @@ class UavPage(QWidget):
         self._refresh_controls()
         self.drone_client.connect_drone(self.connection_uri_input.text())
 
+    def connect_from_tracking(self, connection_uri):
+        """Connect through the same UI state and DroneClient as this page."""
+        if self._connected:
+            return "UAV đã kết nối; dùng kết nối hiện tại."
+        if self._connecting:
+            return "Đang kết nối MAVSDK; hãy đợi trạng thái kết nối."
+        self.connection_uri_input.setText(str(connection_uri or "").strip())
+        self._connect_uav()
+        return "Đã gửi yêu cầu kết nối qua MAVSDK worker hiện tại."
+
+    def disconnect_from_tracking(self):
+        """Disconnect the shared MAVSDK connection using the existing warning."""
+        if not self._connected:
+            return "UAV chưa kết nối."
+        self.drone_disconnect()
+        return "Đã gửi yêu cầu ngắt kết nối nếu xác nhận cảnh báo."
+
+    def confirm_sitl_control_from_tracking(self, confirmed):
+        """Synchronize the compact test panel with the existing SITL interlock."""
+        confirmed = bool(confirmed)
+        if confirmed and not self.sitl_control_checkbox.isEnabled():
+            return "Cần kết nối và nhận telemetry Fresh trước khi xác nhận PX4 SITL."
+        self.sitl_control_checkbox.setChecked(confirmed)
+        return (
+            "Đã xác nhận phiên PX4 SITL."
+            if self._sitl_control_confirmed
+            else "Điều khiển đã khóa; cần xác nhận PX4 SITL."
+        )
+
+    def tracking_takeoff_altitude_m(self):
+        """Return the AGL target already configured for manual Takeoff."""
+        return float(self.takeoff_altitude.value())
+
     def drone_disconnect(self):
         if self._connected and self._telemetry_snapshot.get("in_air"):
             answer = QMessageBox.warning(

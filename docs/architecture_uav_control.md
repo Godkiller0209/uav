@@ -9,13 +9,16 @@ local position/velocity NED, timestamp/freshness và hiển thị stale; ngườ
 xác nhận Connect, Disconnect, reconnect và telemetry Fresh trên PX4 SITL.
 Người dùng cũng xác nhận Phase 2 action/safety và Phase 3 coordinate/world
 validation thành công trên SITL. Một preflight `Yaw estimate error` vẫn được
-hiển thị. Phase 5 có NCTEF offline cho một đường thẳng và đã được người dùng
-xác nhận hoàn thành; Phase 6 đã thêm Offboard velocity trên SITL nhưng chưa
-được nghiệm thu tích hợp. Chưa có multi-segment path following.
+hiển thị trong các ảnh SITL trước đó; trạng thái hiện tại chưa được xác nhận
+riêng. Phase 5 có NCTEF offline cho một đường thẳng và đã được người dùng xác
+nhận hoàn thành. Người dùng xác nhận Phase 7 bám một đoạn thẳng hoàn thành trên
+PX4 SITL; Phase 6 Offboard được kiểm tra trong tích hợp đó. Chưa có
+multi-segment path following.
 
 Phần audit ghi nhận trạng thái nền trước khi sửa. Sơ đồ và bảng trạng thái được
 cập nhật theo các phase đã triển khai; Phase 5 được người dùng nghiệm thu.
-Phase 6 có mã Offboard và panel kiểm thử, đang chờ nghiệm thu PX4 SITL.
+Phase 6 Offboard được xác nhận trong tích hợp Phase 7; người dùng đã nghiệm thu
+Phase 7 trên PX4 SITL. Không có log chi tiết từng tiêu chí SITL trong repository.
 
 ## Luồng module hiện tại
 
@@ -27,7 +30,7 @@ flowchart LR
     MapPage --> Web[assets/map.html + map.js]
     Window --> TrackingPage[GUI.tracking_test_page.TrackingTestPage]
     TrackingPage --> TrackingBridge[GUI.tracking_test_bridge.TrackingTestBridge]
-    TrackingBridge -->|Offboard Start/Stop| Drone
+    TrackingBridge -->|line tracking commands| Drone
     TrackingPage --> TrackingWeb[assets/tracking_test.html + tracking_test.js]
     TrackingBridge --> TrackingService[trajectory_tracking.TrackingService]
     TrackingService --> NCTEF[NonlinearCrossTrackController]
@@ -38,6 +41,9 @@ flowchart LR
     Bridge --> Stores[data JSON stores]
     Window --> UavPage[GUI.uav_page.UavPage]
     UavPage --> Drone[drone.drone_client.DroneClient]
+    Drone --> TrackingService
+    Drone --> OffboardService[drone.offboard_service.OffboardService]
+    Window -->|shared DroneClient and telemetry| TrackingPage
     Drone --> Mavsdk[mavsdk.asyncio 4.0.6]
     Mavsdk --> PX4[PX4/SITL hoặc autopilot qua URI]
     Drone -->|telemetry_updated| UavPage
@@ -233,21 +239,21 @@ cả Zigzag, Archimedean và Polygonal planner gọi.
 - Freshness dựa trên mẫu position/velocity NED (hoặc velocity ở fallback),
   không dựa vào stream pin/status có thể tiếp tục cập nhật khi navigation đã
   mất. Telemetry stale quá 5 giây sẽ làm worker báo disconnected.
-- Phase 6 dùng `OffboardAsync` trong `drone/offboard_service.py`, được tạo và
+- Phase 6/7 dùng `OffboardAsync` trong `drone/offboard_service.py`, được tạo và
   gọi từ cùng worker/event loop `DroneClient`; không mở MAVSDK connection hay
   asyncio loop thứ hai. Runtime MAVSDK 4.0.6 dùng
   `TelemetryAsync.subscribe_position_velocity_ned()` và setpoint kết hợp
   `Offboard.set_position_velocity_ned(PositionNedYaw, VelocityNedYaw)`: N/E
-  position để NaN, Down position giữ ở mẫu hiện tại lúc Start, N/E velocity
-  theo lệnh và Down velocity bằng 0. Nhờ vậy bộ điều khiển vị trí dọc PX4 giữ
-  độ cao hiện tại trong khi điều khiển chuyển động ngang.
+  position để NaN, Down position giữ ở mục tiêu local NED, N/E velocity theo
+  lệnh và Down velocity bằng 0. Lệnh Offboard trực tiếp Phase 6 chốt độ cao
+  hiện tại; Phase 7 đổi độ cao AGL trong ô Takeoff sang Down theo local frame.
 - `UavPage` có URI chỉnh sửa, telemetry, action buttons và Mission workflow.
   SITL confirmation của người vận hành bật action interlock và gắn nhãn nguồn
   `PX4_SITL`; ứng dụng không tự nhận dạng được SITL hay UAV thật. REAL mode chưa
   được hỗ trợ.
 - Arm/Disarm/Takeoff/Hold/RTL/Land có kiểm tra trạng thái/health ở
   `DroneClient`; `UavPage` xác nhận một số hành động. Đây là logic điều khiển
-  cơ bản, không có path following.
+  cơ bản, tách biệt với line tracking.
 
 Dependency đang ghim trong `requirements.txt`: `mavsdk==4.0.6`, `PyQt5`,
 `PyQtWebEngine`. Runtime audit thấy MAVSDK 4.0.6 và PyQt5 5.15.11. Chưa có
@@ -258,15 +264,15 @@ dùng Python standard library; không có lý do audit để thêm dependency.
 
 | Năng lực | Trạng thái code hiện tại | Việc còn thiếu cho kế hoạch |
 |---|---|---|
-| GUI và điều hướng | `GPSMap`, `MapPage`, `UavPage`; Phase 5 thêm `TrackingTestPage`/QWebChannel offline | Phase 9 tích hợp trạng thái bám và metrics vào workflow bay |
+| GUI và điều hướng | `GPSMap`, `MapPage`, `UavPage`; `TrackingTestPage` có tab Setup offline và tab UAV cho bám đường SITL | Phase 9 bổ sung log/metrics và tích hợp hoàn chỉnh workflow |
 | Polygonal route | Planner, store theo area, map preview, adapter/validator và nạp tuyến đã lưu theo area | Controller nonlinear cross-track và progress; không viết lại planner/store |
-| Connection/telemetry | QThread + asyncio loop, MAVSDK 4.0.6, N/E/D, `VehicleState`, System ID, timestamp/stale, source label; người dùng xác nhận SITL lifecycle | Chưa nối trajectory vào cùng frame |
+| Connection/telemetry | QThread + asyncio loop, MAVSDK 4.0.6, N/E/D, `VehicleState`, System ID, timestamp/stale, source label; người dùng xác nhận SITL lifecycle | Line tracking đã nối GPS A/B vào local NED và được nghiệm thu cùng Phase 7 trên SITL |
 | Basic actions | Arm/disarm/takeoff/hold/RTL/land và mission actions; Phase 2 SITL được người dùng xác nhận | REAL mode chưa được hỗ trợ; interlock SITL là xác nhận của operator |
-| Coordinate frame | `trajectory_planning.coordinate_transform`: WGS84↔local NED, ENU↔NED, planner XY↔NED và explicit origin modes; custom Gazebo world/telemetry được người dùng xác nhận trên SITL; Phase 4 adapter dùng đổi XY→N/E ngang | Phase 5 map bridge dùng phép chiếu ngang; NCTEF chưa dùng telemetry/độ cao. Khi mở rộng điều khiển dọc 3D, target AGL lấy từ ô Takeoff và cần quy đổi theo vertical origin |
+| Coordinate frame | `trajectory_planning.coordinate_transform`: WGS84↔local NED, ENU↔NED, planner XY↔NED và explicit origin modes; Phase 7 chuyển các điểm map A/B sang local NED từ GPS/NED telemetry hiện tại; target AGL được chốt lúc Start rồi quy đổi sang local Down | Mở rộng cùng frame này sang tuyến nhiều đoạn ở Phase 8 |
 | Mission waypoint | Load/validate/build/upload/start qua Mission API | Giữ riêng; không dùng làm abstraction cho continuous path |
-| Path following | `PathSegment` hình học Phase 4; Phase 5 thêm NCTEF 2D thuần Python cho một đường thẳng và trang offline để nhập P/A/B, xem cross-track/vận tốc; người dùng xác nhận Phase 5 đạt | Chưa dùng `PathSegment`, chưa có progress/multi-segment, telemetry feedback hay mô phỏng theo thời gian |
-| Offboard | Phase 6 có `drone/offboard_service.py`, prestream setpoint vị trí/vận tốc kết hợp, giữ Local NED Down đo được khi Start, MAVSDK 20 Hz output, watchdog và Start/Stop Hold; chỉ SITL, tổng vận tốc ngang ≤1.0 m/s, chặn status PX4 mức nghiêm trọng; Stop lỗi cho phép thử lại nhưng khóa Start, sau recovery yêu cầu reconnect | Chưa nghiệm thu PX4 SITL; cần xác nhận tám hướng, giữ độ cao, Stop/Hold, stale và disconnect |
-| Tracking display/log | Phase 5 GUI hiển thị P/A/B/Q, P–Q, tangent/normal và V_d; bảng dùng Cartesian `(x,y)=(East,North)`; người dùng xác nhận GUI đạt | Kết nối tracker bay, active segment/along-track, actual N/E, CSV/metrics ở Phase 9 |
+| Path following | Phase 5 NCTEF offline đã được người dùng xác nhận; Phase 7 nối cùng `TrackingService` với telemetry local NED và cập nhật vận tốc ngang 10 Hz cho một đoạn AB; có endpoint capture, Pause/Resume/Stop và chặn Start nếu UAV đã vượt B; người dùng xác nhận SITL acceptance | Chưa dùng `PathSegment` polygonal, progress/multi-segment hoặc quản lý chuyển làn |
+| Offboard | Phase 6 có `drone/offboard_service.py`: prestream, setpoint kết hợp, MAVSDK output 20 Hz, watchdog, giới hạn ngang ≤1.0 m/s, safety gates và Stop/Hold; Phase 7 tái sử dụng để bám tuyến ngang và giữ target AGL, được nghiệm thu cùng luồng tích hợp | Kiểm thử Offboard độc lập/từng hướng không được ghi nhận riêng |
+| Tracking display/log | Phase 7 panel hiển thị trạng thái, cross-track, along-track, khoảng cách tới B, Q và vận tốc đặt; bản đồ hiển thị UAV, P–Q và vệt bay | CSV, actual/desired comparison và RMS/max/mean metrics thuộc Phase 9 |
 | Multi-UAV | Chưa có | Ngoài các phase hiện tại của kế hoạch |
 
 Mô hình hiện tại dùng một `DroneClient` và một UAV; không có
@@ -290,8 +296,9 @@ nhiệm rõ.
 | 3 · Frame | Equirectangular EN helpers riêng của planner Archimedean | **Đã tạo** `trajectory_planning/coordinate_transform.py` với origin `SIM_HOME`/`VEHICLE_START`/`FIXED_MAP_ORIGIN`, WGS84↔local NED (altitude AMSL), ENU↔NED và planner XY↔NED; **đã thêm** `PositionSource` label và UI field; **đã tạo** `simulation/worlds/uav_sar_ho_guom.sdf` với Gazebo systems Physics/UserCommands/SceneBroadcaster/IMU/AirPressure/NavSat/Sensors, launcher `scripts/start_sitl_ho_guom.sh` (Gazebo standalone để tránh PX4 ghi đè đường dẫn world), và `tests/test_coordinate_transform.py`. Launcher kiểm tra world clock và service tạo entity. 53 unit tests và SITL world/GPS/NED/Fresh/source/disconnect/reconnect đã được người dùng xác nhận. |
 | 4 · Trajectory adapter/validator | Polygonal store, ordered line segments và equation bậc nhất hiện có | **Hoàn thành theo xác nhận người dùng:** `trajectory_planning/trajectory_adapter.py` nạp theo area ID, kiểm tra schema/frame/độ dài/thứ tự/continuity/equation, tạo PathSegment NED ngang mà không sửa JSON gốc. `GUI/map_bridge.py`/`assets/map.js` load và preview record theo area. 62 unit tests đạt; người dùng xác nhận GUI Phase 4 ổn. Không route qua `MissionPlan`. |
 | 5 · NCTEF offline | PathSegment Phase 4; input controller độc lập là điểm NED P/A/B | **Hoàn thành theo xác nhận người dùng:** `trajectory_tracking/{models,geometry,controllers,services}` cho hình học/NCTEF/service; `GUI/tracking_test_page.py`, `GUI/tracking_test_bridge.py`, `assets/tracking_test.html`/`tracking_test.js`; bảng hiển thị Q, t/n và vận tốc theo Cartesian; bản đồ hiển thị AB nét đứt, tangent/normal và V_d. Người dùng xác nhận tiêu chí GUI và tự động đều đạt. Chưa dùng PathSegment hay MAVSDK/Offboard. |
-| 6 · Offboard | MAVSDK connection/async loop có; Offboard chưa dùng | **Đã triển khai, chờ SITL acceptance:** `drone/offboard_service.py`; `DroneClient` prestream/start/stop/watchdog trong loop hiện có; QWebChannel panel ở `TrackingTestPage` gọi cùng client của `UavPage`; telemetry UAV hiện trên map. Setpoint kết hợp giữ Local NED Down đo tại Start và điều khiển N/E; tổng vận tốc ngang ≤1.0 m/s; SITL/Fresh/local health/Armed/In-air gates. Chưa chạy unit/mock tests hoặc SITL sau cập nhật. Không tạo event loop thứ hai. |
-| 7–8 · SITL path following/progress | Mission state signals có nhưng chỉ cho Mission API | **Mở rộng/tạo** `trajectory_tracking/tracking_service.py` và `mission/mission_manager.py` nếu cần điều phối lifecycle; **sửa** `DroneClient`/UavPage để ghép state→controller→Offboard, transition, pause/stop/failsafe. Giữ Mission Mode độc lập. SITL acceptance phải qua từng bước. |
+| 6 · Offboard | MAVSDK connection/async loop có; Offboard service đã triển khai | **Tích hợp được người dùng xác nhận trong nghiệm thu Phase 7 trên SITL:** `drone/offboard_service.py`; `DroneClient` prestream/start/stop/watchdog trong loop hiện có. Setpoint kết hợp giữ Local NED Down và điều khiển N/E; tổng vận tốc ngang ≤1.0 m/s; SITL/Fresh/local health/Armed/In-air gates. Không có kết quả kiểm tra standalone riêng. |
+| 7 · Một đoạn thẳng | Phase 5 NCTEF, Phase 6 Offboard, Phase 4 coordinate conversion | **Hoàn thành theo xác nhận người dùng trên PX4 SITL:** `DroneClient` chuyển A/B GPS sang local NED, chạy NCTEF feedback 10 Hz, endpoint capture/Stop và kiểm tra hướng A→B; `TrackingTestBridge` dùng chung DroneClient; `TrackingTestPage`, `UavPage`, `main_window.py` nối giao diện/setup/telemetry; `tracking_test.html`/`.js` có tab Setup/UAV, trạng thái, controls, Q/P–Q/vệt bay. Unit/mock tests không được chạy lại trong lượt triển khai; người dùng xác nhận nghiệm thu SITL, nhưng log chi tiết không được lưu. |
+| 8 · Multi-segment | Phase 7 chỉ bám một line | Mở rộng progress theo từng `PathSegment`, endpoint transition/hysteresis, xử lý đoạn cuối và failsafe; giữ Mission Mode độc lập. |
 | 9 · UI/log/metrics | UavPage telemetry/action UI, map UAV marker/trail, text log | **Sửa** `GUI/uav_page.py`, `GUI/map_bridge.py`, `assets/map.js`; tùy độ lớn **tạo** `GUI/tracking_panel.py` và `trajectory_tracking/tracking_logger.py` cho e_ct/progress/setpoints/CSV. README cập nhật sau khi workflow chạy được. |
 | 10 · REAL readiness | Chưa có REAL-mode interlock/checklist | **Tạo/cập nhật** checklist trong `docs/` và README; chỉ làm sau khi SITL phases đạt acceptance. Không bật REAL mặc định và không tự takeoff. |
 

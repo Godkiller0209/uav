@@ -2,8 +2,10 @@
 
 Tài liệu này phân biệt hình học tuyến của planner với controller NCTEF. Phase
 5 triển khai controller cho **một đường thẳng tham chiếu trong mặt phẳng NED**
-và trang kiểm thử offline. Nó chưa nối các segment Polygonal Spiral, chưa lấy
-telemetry làm feedback và không gửi lệnh tới PX4.
+và trang kiểm thử offline. Phase 7 nối cùng controller vào telemetry PX4 và
+Offboard để bám một đoạn AB trên SITL; người dùng đã xác nhận Phase 7 hoàn thành
+trên SITL. Hai phase chưa nối các segment Polygonal Spiral thành một tuyến nhiều
+đoạn; log chi tiết từng phép thử Phase 7 không được lưu.
 
 ## NCTEF Phase 5
 
@@ -72,8 +74,11 @@ slope-intercept. Phương trình tham số cũng dùng cùng gốc O. Hình họ
 controller lõi vẫn dùng Local NED `(North, East)`; phép đổi trục/gốc này chỉ
 dùng để hiển thị tọa độ và phương trình trong GUI.
 
-Trang này là offline và không có tham chiếu tới `DroneClient`, MAVSDK, Arm,
-Takeoff hay Offboard.
+Tab **Setup** giữ nguyên chức năng kiểm thử offline và không cần `DroneClient`,
+MAVSDK, Arm hay Takeoff. Tab **UAV** dùng trong Phase 7 chia sẻ `DroneClient`
+của trang UAV, yêu cầu xác nhận SITL và UAV đã Armed/In-air thủ công; tab này
+dùng telemetry local NED làm feedback và gửi vận tốc ngang bằng MAVSDK Offboard.
+Nó không tự Arm/Takeoff và không dùng Mission API.
 
 ## Tích hợp quỹ đạo trong các phase sau
 
@@ -81,17 +86,17 @@ Phase 4 adapter hiện xác thực từng line trong
 `data/polygonal_spiral_trajectories.json`, giữ nguyên equation nguồn và tạo
 `PathSegment` trong bộ nhớ. Planner dùng X=East/Y=North; adapter đổi thành NED
 ngang với North=Y, East=X. Down bằng 0 ở đây chỉ biểu diễn offset ngang.
-Phase 5 chưa dùng các `PathSegment` đó để điều khiển; khi tích hợp multi-segment
-cần thêm progress/chuyển segment và xử lý segment cuối.
+Phase 7 chưa dùng các `PathSegment` Polygonal Spiral để điều khiển; hiện chỉ
+bám một đoạn AB do người dùng chọn trên bản đồ. Multi-segment cần thêm
+progress/chuyển segment và xử lý segment cuối.
 
-Độ cao mục tiêu khi bay Polygonal Spiral vẫn lấy đúng giá trị
-`UavPage.takeoff_altitude` (AGL), không thêm ô cấu hình riêng và không dùng
-elevation/AMSL của Gazebo làm độ cao Takeoff. Khi triển khai tham chiếu dọc
-NED, phải quy chiếu theo origin: với origin tại mặt đất/Home,
-`Down_target = -takeoff_altitude_m`; origin khác phải tính offset từ cao độ
-origin. Feedback độ cao thực tế lấy từ `relative_altitude_m`. Quy tắc này dành
-cho phase tích hợp điều khiển 3D; NCTEF Phase 5 đặt `v_D=0` và không điều
-khiển độ cao.
+Độ cao mục tiêu vẫn lấy đúng giá trị `UavPage.takeoff_altitude` (AGL), không
+thêm ô cấu hình riêng và không dùng elevation/AMSL của Gazebo làm độ cao
+Takeoff. MAVSDK Local NED có Down dương hướng xuống; Phase 7 đổi mục tiêu AGL
+sang local Down theo `Down_target = current_down + current_relative_altitude
+- target_altitude_agl`. Feedback độ cao thực tế lấy từ `relative_altitude_m`.
+NCTEF Phase 5 đặt `v_D=0` và không điều khiển độ cao. Phase 7 giữ độ cao bằng
+setpoint vị trí Down của Offboard trong khi NCTEF điều khiển chuyển động ngang.
 
 Các segment sau khi clip có thể rời nhau. Không đặt endpoint rời nhau thành
 hai mẫu liền kề trên timeline nếu chưa tạo/kiểm tra connector an toàn. Planner
