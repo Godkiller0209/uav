@@ -32,9 +32,11 @@ DEFAULT_CONNECTION_URI = "udpin://0.0.0.0:14540"
 SYSTEM_DISCOVERY_TIMEOUT_S = 15.0
 TELEMETRY_STALE_TIMEOUT_S = 5.0
 REQUIRED_MAVSDK_VERSION = "4.0.6"
-MAX_MANUAL_TAKEOFF_ALTITUDE_M = 20.0
+MAX_MANUAL_TAKEOFF_ALTITUDE_M = 100.0
+MAX_MANUAL_OFFBOARD_SPEED_M_S = 1.0
 LINE_TRACKING_RATE_HZ = 10.0
 LINE_END_CAPTURE_RADIUS_M = 1.5
+ROUTE_MAX_TURN_ANGLE_DEG = 150.0
 
 
 class DroneClient(QThread):
@@ -205,6 +207,21 @@ class DroneClient(QThread):
             start_longitude_deg,
             end_latitude_deg,
             end_longitude_deg,
+            reference_speed_m_s,
+            cross_track_gain_per_m,
+            target_altitude_agl_m,
+        ))
+
+    def start_route_tracking(
+        self,
+        route_segments_json,
+        reference_speed_m_s,
+        cross_track_gain_per_m,
+        target_altitude_agl_m,
+    ):
+        """Track a validated ordered list of GPS line segments."""
+        self._submit(self._start_route_tracking(
+            route_segments_json,
             reference_speed_m_s,
             cross_track_gain_per_m,
             target_altitude_agl_m,
@@ -915,6 +932,13 @@ class DroneClient(QThread):
                 or self._position_ned_yaw_type is None
             ):
                 raise RuntimeError("Dịch vụ MAVSDK Offboard chưa khởi tạo.")
+            north_m_s = _finite_command("Vận tốc North", north_m_s)
+            east_m_s = _finite_command("Vận tốc East", east_m_s)
+            if math.hypot(north_m_s, east_m_s) > MAX_MANUAL_OFFBOARD_SPEED_M_S:
+                raise ValueError(
+                    "Offboard thủ công giới hạn vận tốc ngang tổng hợp ở "
+                    f"{MAX_MANUAL_OFFBOARD_SPEED_M_S:.1f} m/s."
+                )
             await self._require_offboard_multicopter()
             await self._check_offboard_safety()
             yaw_deg = self._latest.get("heading_deg")
@@ -938,7 +962,7 @@ class DroneClient(QThread):
             )
             return (
                 "Offboard đã chạy; giữ độ cao được chốt tại thời điểm Start. "
-                f"Vận tốc ngang tổng hợp ≤ {MAX_HORIZONTAL_SPEED_M_S:.1f} m/s."
+                f"Vận tốc ngang tổng hợp ≤ {MAX_MANUAL_OFFBOARD_SPEED_M_S:.1f} m/s."
             )
 
         await self._run_operation("Offboard Start", start)
@@ -1021,6 +1045,16 @@ class DroneClient(QThread):
                 "cross_track_gain_per_m": gain,
                 "target_altitude_agl_m": target_altitude,
                 "segment_length_m": line.length_m,
+                "segments": [{
+                    "segment_start": start_ned,
+                    "segment_end": end_ned,
+                    "segment_length_m": line.length_m,
+                    "segment_kind": "line",
+                    "segment_number": 1,
+                }],
+                "active_segment_index": 0,
+                "segment_count": 1,
+                "route_tracking": False,
             }
             self._publish_line_tracking_state(
                 "STARTING",
@@ -1047,6 +1081,199 @@ class DroneClient(QThread):
 
         await self._run_operation("Line tracking Start", start)
 
+    async def _start_route_tracking(
+        self,
+        route_segments_json,
+        reference_speed_m_s,
+        cross_track_gain_per_m,
+        target_altitude_agl_m,
+    ):
+        async def start():
+            if self._offboard_service is None:
+                raise RuntimeError("Dịch vụ MAVSDK Offboard chưa khởi tạo.")
+            if self._line_tracking_session is not None:
+                raise RuntimeError(
+                    "Đã có phiên bám đường; dùng Resume hoặc Stop trước khi tạo phiên mới."
+                )
+            if self._line_tracking_task is not None:
+                raise RuntimeError("Vòng bám đường trước đó chưa kết thúc.")
+            await self._require_offboard_multicopter()
+            await self._check_offboard_safety()
+            if self._offboard_service.active:
+                raise RuntimeError("Hãy dừng Offboard hiện tại trước khi bám đường.")
+
+            try:
+                raw_segments = json.loads(route_segments_json)
+            except (TypeError, json.JSONDecodeError) as error:
+                raise ValueError("Danh sách đoạn bay không phải JSON hợp lệ.") from error
+            if not isinstance(raw_segments, list) or len(raw_segments) < 2:
+                raise ValueError("Tuyến phải có ít nhất hai đoạn thẳng liên tục.")
+            if len(raw_segments) > 2000:
+                raise ValueError("Tuyến có quá nhiều đoạn để bám an toàn.")
+
+            speed = _finite_command("V_ref", reference_speed_m_s)
+            gain = _finite_command("k_e", cross_track_gain_per_m)
+            target_altitude = _finite_command(
+                "Độ cao Takeoff", target_altitude_agl_m
+            )
+            if not 0.0 < speed <= MAX_HORIZONTAL_SPEED_M_S:
+                raise ValueError(
+                    "Tốc độ bám phải lớn hơn 0 và không quá "
+                    f"{MAX_HORIZONTAL_SPEED_M_S:.1f} m/s."
+                )
+            if gain < 0.0:
+                raise ValueError("k_e phải lớn hơn hoặc bằng 0 m⁻¹.")
+            if not 1.0 <= target_altitude <= MAX_MANUAL_TAKEOFF_ALTITUDE_M:
+                raise ValueError(
+                    "Độ cao bám phải nằm trong khoảng 1–"
+                    f"{MAX_MANUAL_TAKEOFF_ALTITUDE_M:g} m AGL."
+                )
+
+            current = self._require_tracking_position()
+            segments = []
+            previous_end = None
+            total_length = 0.0
+            for index, raw_segment in enumerate(raw_segments, start=1):
+                if not isinstance(raw_segment, dict):
+                    raise ValueError(f"Đoạn {index} phải là object.")
+                start_data = raw_segment.get("start")
+                end_data = raw_segment.get("end")
+                if not isinstance(start_data, dict) or not isinstance(end_data, dict):
+                    raise ValueError(f"Đoạn {index} thiếu đầu mút GPS.")
+                start_gps = GeodeticPoint(
+                    start_data.get("lat"), start_data.get("lon"), 0.0
+                )
+                end_gps = GeodeticPoint(
+                    end_data.get("lat"), end_data.get("lon"), 0.0
+                )
+                start_ned = self._gps_point_to_local_ned(start_gps, current)
+                end_ned = self._gps_point_to_local_ned(end_gps, current)
+                line = build_line_geometry(start_ned, end_ned)
+                if previous_end is not None and _point_distance(
+                        previous_end, start_ned) > 0.5:
+                    raise ValueError(
+                        f"Tuyến bị đứt giữa đoạn {index - 1} và {index}."
+                    )
+                segments.append({
+                    "segment_start": start_ned,
+                    "segment_end": end_ned,
+                    "segment_length_m": line.length_m,
+                    "segment_kind": str(raw_segment.get("kind") or "boundary_scan"),
+                    "segment_number": index,
+                    "segment_start_gps": {
+                        "lat": start_gps.latitude_deg,
+                        "lon": start_gps.longitude_deg,
+                    },
+                    "segment_end_gps": {
+                        "lat": end_gps.latitude_deg,
+                        "lon": end_gps.longitude_deg,
+                    },
+                })
+                previous_end = end_ned
+                total_length += line.length_m
+
+            current_gps = {
+                "lat": float(self._latest["lat"]),
+                "lon": float(self._latest["lon"]),
+            }
+            approach_length = _point_distance(
+                current, segments[0]["segment_start"]
+            )
+            tracking_segments = list(segments)
+            if approach_length > LINE_END_CAPTURE_RADIUS_M:
+                approach_line = build_line_geometry(
+                    current, segments[0]["segment_start"]
+                )
+                tracking_segments.insert(0, {
+                    "segment_start": current,
+                    "segment_end": segments[0]["segment_start"],
+                    "segment_length_m": approach_line.length_m,
+                    "segment_kind": "approach",
+                    "segment_number": 0,
+                    "segment_start_gps": current_gps,
+                    "segment_end_gps": segments[0]["segment_start_gps"],
+                })
+            else:
+                approach_length = 0.0
+
+            for previous, following in zip(
+                    tracking_segments, tracking_segments[1:]):
+                turn_angle = _turn_angle_degrees(
+                    previous["segment_start"],
+                    previous["segment_end"],
+                    following["segment_start"],
+                    following["segment_end"],
+                )
+                if turn_angle > ROUTE_MAX_TURN_ANGLE_DEG:
+                    previous_label = (
+                        "chặng tiếp cận" if previous["segment_kind"] == "approach"
+                        else f"đoạn {previous['segment_number']}"
+                    )
+                    raise ValueError(
+                        f"Góc chuyển giữa {previous_label} và "
+                        f"đoạn {following['segment_number']} là {turn_angle:.1f}°, "
+                        f"vượt giới hạn {ROUTE_MAX_TURN_ANGLE_DEG:.0f}°."
+                    )
+
+            total_tracking_length = total_length + approach_length
+            self._line_tracking_session = {
+                **tracking_segments[0],
+                "reference_speed_m_s": speed,
+                "cross_track_gain_per_m": gain,
+                "target_altitude_agl_m": target_altitude,
+                "segments": tracking_segments,
+                "active_segment_index": 0,
+                "segment_count": len(tracking_segments),
+                "route_segment_count": len(segments),
+                "route_tracking": True,
+                "route_ever_started": False,
+                "endpoint_capture_count": 0,
+                "route_area_id": str(raw_segments[0].get("area_id") or ""),
+            }
+            approach_description = (
+                f"chặng tiếp cận {approach_length:.1f} m rồi "
+                if approach_length > 0.0 else ""
+            )
+            self._publish_line_tracking_state(
+                "STARTING",
+                f"Đã kiểm tra tuyến {len(segments)} đoạn; {approach_description}"
+                "đang khởi tạo Offboard.",
+                segment_index=1,
+                segment_count=len(tracking_segments),
+                route_segment_count=len(segments),
+                route_segment_index=(
+                    tracking_segments[0]["segment_number"]
+                    if tracking_segments[0]["segment_kind"] != "approach"
+                    else None
+                ),
+                segment_type=tracking_segments[0]["segment_kind"],
+                segment_start_gps=tracking_segments[0].get("segment_start_gps"),
+                segment_end_gps=tracking_segments[0].get("segment_end_gps"),
+                route_length_m=total_tracking_length,
+                target_altitude_agl_m=target_altitude,
+            )
+            try:
+                await self._activate_line_tracking_session()
+            except Exception as error:
+                self._line_tracking_session = None
+                state = (
+                    "FAULT"
+                    if self._offboard_service.active
+                    or self._offboard_service.faulted
+                    else "FAILED"
+                )
+                self._publish_line_tracking_state(state, str(error))
+                raise
+            return (
+                f"Bắt đầu bám {len(segments)} đoạn tuyến"
+                + (f" sau chặng tiếp cận {approach_length:.1f} m"
+                   if approach_length > 0.0 else "")
+                + f", tổng dài {total_tracking_length:.1f} m; "
+                f"V_ref={speed:.2f} m/s, cao độ mục tiêu {target_altitude:.1f} m AGL."
+            )
+
+        await self._run_operation("Line tracking Start", start)
+
     async def _activate_line_tracking_session(self):
         session = self._line_tracking_session
         if session is None or self._offboard_service is None:
@@ -1061,6 +1288,33 @@ class DroneClient(QThread):
         distance_to_endpoint = _point_distance(
             current, session["segment_end"]
         )
+        if (distance_to_endpoint <= LINE_END_CAPTURE_RADIUS_M
+                and session.get("route_tracking")
+                and session["active_segment_index"] + 1 < session["segment_count"]):
+            next_segment = session["segments"][
+                session["active_segment_index"] + 1
+            ]
+            next_label = (
+                f"đoạn tuyến {next_segment['segment_number']}"
+                if next_segment["segment_kind"] != "approach"
+                else "chặng tiếp cận"
+            )
+            turn_angle = _turn_angle_degrees(
+                session["segment_start"],
+                session["segment_end"],
+                next_segment["segment_start"],
+                next_segment["segment_end"],
+            )
+            if turn_angle > ROUTE_MAX_TURN_ANGLE_DEG:
+                raise RuntimeError(
+                    f"Góc chuyển sang {next_label} "
+                    f"là {turn_angle:.1f}°, vượt giới hạn "
+                    f"{ROUTE_MAX_TURN_ANGLE_DEG:.0f}°."
+                )
+            session["active_segment_index"] += 1
+            session.update(next_segment)
+            await self._activate_line_tracking_session()
+            return
         if distance_to_endpoint <= LINE_END_CAPTURE_RADIUS_M:
             self._line_tracking_status = "COMPLETED"
             self._publish_line_tracking_sample(
@@ -1073,10 +1327,20 @@ class DroneClient(QThread):
             )
             self._line_tracking_session = None
             return
-        if output.projection_parameter_s * line.length_m >= line.length_m:
+        if (not session.get("route_tracking")
+                and output.projection_parameter_s * line.length_m >= line.length_m):
             raise RuntimeError(
                 "UAV đã vượt qua điểm B theo hướng A→B. Đảo chiều A/B hoặc "
                 "chọn điểm B nằm phía trước UAV rồi thử lại."
+            )
+        if (session.get("route_tracking")
+                and not session.get("route_ever_started")
+                and session.get("segment_kind") != "approach"
+                and output.projection_parameter_s * line.length_m >= line.length_m
+                and distance_to_endpoint > LINE_END_CAPTURE_RADIUS_M):
+            raise RuntimeError(
+                "UAV đã ở quá điểm cuối của đoạn đầu tuyến. Hãy tạo tuyến từ "
+                "vị trí hiện tại hoặc chọn khu vực có đầu tuyến ở phía trước UAV."
             )
 
         yaw_deg = _finite_command("Heading", self._latest.get("heading_deg"))
@@ -1099,6 +1363,8 @@ class DroneClient(QThread):
             target_down,
             session["target_altitude_agl_m"],
         )
+        if session.get("route_tracking"):
+            session["route_ever_started"] = True
         self._line_tracking_status = "ACTIVE"
         current = self._require_tracking_position()
         output = self._compute_line_tracking_output(current, session)
@@ -1138,15 +1404,78 @@ class DroneClient(QThread):
                     and abs(output.cross_track_error_m)
                     <= LINE_END_CAPTURE_RADIUS_M
                 )
-                if (distance_to_endpoint <= LINE_END_CAPTURE_RADIUS_M
-                        or endpoint_passed):
+                endpoint_captured = (
+                    distance_to_endpoint <= LINE_END_CAPTURE_RADIUS_M
+                    or endpoint_passed
+                )
+                if session.get("route_tracking"):
+                    session["endpoint_capture_count"] = (
+                        session.get("endpoint_capture_count", 0) + 1
+                        if endpoint_captured else 0
+                    )
+                    endpoint_captured = session["endpoint_capture_count"] >= 2
+
+                if endpoint_captured and session.get("route_tracking"):
+                    active_index = session["active_segment_index"]
+                    if active_index + 1 < session["segment_count"]:
+                        next_segment = session["segments"][active_index + 1]
+                        if session.get("segment_kind") == "approach":
+                            transition_message = (
+                                "Đã tới điểm đầu tuyến; bắt đầu đoạn tuyến "
+                                f"1/{session['route_segment_count']}."
+                            )
+                        else:
+                            transition_message = (
+                                f"Đã qua đoạn tuyến {session['segment_number']}; "
+                                f"chuyển sang đoạn tuyến "
+                                f"{next_segment['segment_number']}/"
+                                f"{session['route_segment_count']}."
+                            )
+                        turn_angle = _turn_angle_degrees(
+                            session["segment_start"],
+                            session["segment_end"],
+                            next_segment["segment_start"],
+                            next_segment["segment_end"],
+                        )
+                        if turn_angle > ROUTE_MAX_TURN_ANGLE_DEG:
+                            next_label = (
+                                f"đoạn tuyến {next_segment['segment_number']}"
+                                if next_segment["segment_kind"] != "approach"
+                                else "chặng tiếp cận"
+                            )
+                            raise RuntimeError(
+                                f"Góc chuyển sang {next_label} là "
+                                f"{turn_angle:.1f}°, vượt giới hạn "
+                                f"{ROUTE_MAX_TURN_ANGLE_DEG:.0f}°."
+                            )
+                        session["active_segment_index"] = active_index + 1
+                        session["endpoint_capture_count"] = 0
+                        session.update(next_segment)
+                        next_output = self._compute_line_tracking_output(
+                            current, session
+                        )
+                        await self._offboard_service.update_horizontal_velocity(
+                            next_output.velocity_north_m_s,
+                            next_output.velocity_east_m_s,
+                        )
+                        self._publish_line_tracking_sample(
+                            "ACTIVE",
+                            transition_message,
+                            session,
+                            current,
+                            next_output,
+                            _point_distance(current, session["segment_end"]),
+                        )
+                        continue
+
+                if endpoint_captured:
                     await self._offboard_service.stop(
-                        "Đã tới điểm cuối B; dừng bám và yêu cầu PX4 Hold."
+                        "Đã tới điểm cuối tuyến; dừng bám và yêu cầu PX4 Hold."
                     )
                     self._line_tracking_status = "COMPLETED"
                     self._publish_line_tracking_sample(
                         "COMPLETED",
-                        "Đã tới điểm cuối B; PX4 chuyển sang Hold.",
+                        "Đã tới đoạn cuối của tuyến; PX4 chuyển sang Hold.",
                         session,
                         current,
                         output,
@@ -1338,10 +1667,23 @@ class DroneClient(QThread):
             segment_length_m=line.length_m,
             distance_to_endpoint_m=distance_to_endpoint,
             target_altitude_agl_m=session["target_altitude_agl_m"],
+            segment_index=session.get("active_segment_index", 0) + 1,
+            segment_count=session.get("segment_count", 1),
+            segment_type=session.get("segment_kind", "line"),
+            route_area_id=session.get("route_area_id"),
             desired_velocity_north_m_s=output.velocity_north_m_s,
             desired_velocity_east_m_s=output.velocity_east_m_s,
             q_latitude_deg=q_gps.latitude_deg,
             q_longitude_deg=q_gps.longitude_deg,
+            route_segment_index=(
+                session.get("segment_number")
+                if session.get("route_tracking")
+                and session.get("segment_kind") != "approach"
+                else None
+            ),
+            route_segment_count=session.get("route_segment_count"),
+            segment_start_gps=session.get("segment_start_gps"),
+            segment_end_gps=session.get("segment_end_gps"),
         )
 
     def _publish_line_tracking_state(self, state, message, **values):
@@ -1748,4 +2090,19 @@ def _point_distance(first, second):
         first.north_m - second.north_m,
         first.east_m - second.east_m,
     )
+
+
+def _turn_angle_degrees(start_a, end_a, start_b, end_b):
+    first_n = end_a.north_m - start_a.north_m
+    first_e = end_a.east_m - start_a.east_m
+    second_n = end_b.north_m - start_b.north_m
+    second_e = end_b.east_m - start_b.east_m
+    first_length = math.hypot(first_n, first_e)
+    second_length = math.hypot(second_n, second_e)
+    if first_length <= 0.0 or second_length <= 0.0:
+        raise ValueError("Không xác định được hướng của đoạn chuyển.")
+    cosine = (
+        first_n * second_n + first_e * second_e
+    ) / (first_length * second_length)
+    return math.degrees(math.acos(max(-1.0, min(1.0, cosine))))
 

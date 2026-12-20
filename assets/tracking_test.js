@@ -4,7 +4,7 @@
 
     const MAP_ORIGIN = { lat: 21.0285, lon: 105.8542 };
     const MIN_REFERENCE_SPEED_M_S = 0.1;
-    const MAX_REFERENCE_SPEED_M_S = 1.0;
+    const MAX_REFERENCE_SPEED_M_S = 5.0;
     const COLORS = {
         origin: '#00bcd4', uav: '#e53935', a: '#43a047', b: '#8e24aa', g: '#fdd835',
         reference: '#d32f2f', crossTrack: '#eeeeee'

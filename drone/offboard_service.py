@@ -5,7 +5,7 @@ import math
 import time
 
 
-MAX_HORIZONTAL_SPEED_M_S = 1.0
+MAX_HORIZONTAL_SPEED_M_S = 5.0
 SETPOINT_PRESTREAM_RATE_HZ = 10.0
 SETPOINT_PRESTREAM_DURATION_S = 1.1
 WATCHDOG_INTERVAL_S = 0.2
@@ -286,7 +286,7 @@ class OffboardService:
         if math.hypot(north_m_s, east_m_s) > MAX_HORIZONTAL_SPEED_M_S:
             raise ValueError(
                 "Tốc độ ngang tổng hợp bị giới hạn ở "
-                f"{MAX_HORIZONTAL_SPEED_M_S:.1f} m/s trong Phase 6."
+                f"{MAX_HORIZONTAL_SPEED_M_S:.1f} m/s cho Offboard."
             )
         if not 0.0 <= yaw_deg < 360.0:
             raise ValueError("Yaw phải nằm trong khoảng [0, 360) độ.")

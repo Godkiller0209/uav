@@ -8,6 +8,7 @@ from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWebEngineWidgets import QWebEngineView
 
 from .map_bridge import MapBridge
+from .map_mission_bridge import MapMissionBridge
 
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -21,8 +22,10 @@ class MapPage(QWidget):
 
         self.map_view = QWebEngineView(self)
         self.bridge = MapBridge()
+        self.mission_bridge = MapMissionBridge()
         self.channel = QWebChannel(self.map_view.page())
         self.channel.registerObject("mapBridge", self.bridge)
+        self.channel.registerObject("missionBridge", self.mission_bridge)
         self.map_view.page().setWebChannel(self.channel)
 
         layout = QVBoxLayout(self)
@@ -32,3 +35,6 @@ class MapPage(QWidget):
 
         html_path = PROJECT_DIR / "assets" / "map.html"
         self.map_view.load(QUrl.fromLocalFile(str(html_path)))
+
+    def set_uav_page(self, uav_page):
+        self.mission_bridge.set_uav_page(uav_page)

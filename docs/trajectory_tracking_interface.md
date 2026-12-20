@@ -4,8 +4,8 @@ Tài liệu này phân biệt hình học tuyến của planner với controller
 5 triển khai controller cho **một đường thẳng tham chiếu trong mặt phẳng NED**
 và trang kiểm thử offline. Phase 7 nối cùng controller vào telemetry PX4 và
 Offboard để bám một đoạn AB trên SITL; người dùng đã xác nhận Phase 7 hoàn thành
-trên SITL. Hai phase chưa nối các segment Polygonal Spiral thành một tuyến nhiều
-đoạn; log chi tiết từng phép thử Phase 7 không được lưu.
+trên SITL. Phase 8 đã thêm giao diện Mission trên trang bản đồ chính và bám
+ordered Polygonal Spiral segments trong code, nhưng chưa được xác nhận trên SITL.
 
 ## NCTEF Phase 5
 
@@ -80,15 +80,46 @@ của trang UAV, yêu cầu xác nhận SITL và UAV đã Armed/In-air thủ cô
 dùng telemetry local NED làm feedback và gửi vận tốc ngang bằng MAVSDK Offboard.
 Nó không tự Arm/Takeoff và không dùng Mission API.
 
+## Bám nhiều đoạn Polygonal Spiral · Phase 8
+
+Trang bản đồ chính có tab **Khu vực** giữ planner hiện tại và tab **Mission**.
+`GUI/map_mission_bridge.py` nạp `data/polygonal_spiral_trajectories.json` theo
+area ID, gọi adapter Phase 4 để xác thực trước khi hiển thị hoặc gửi route.
+Đường quét/đường chuyển được tô màu riêng khi xem trước; segment đang bám được
+tô vàng. MissionPlan waypoint vẫn là luồng riêng.
+
+`DroneClient.start_route_tracking()` nhận GPS endpoints theo thứ tự đã kiểm tra,
+chiếu mỗi endpoint sang Local NED bằng GPS UAV và local position mới nhất lúc
+Start. Nó không dùng NED offset cũ từ thời điểm sinh tuyến. Nếu vị trí hiện tại
+cách điểm đầu tuyến hơn 1.5 m, phiên bám thêm một chặng tiếp cận thẳng từ GPS
+hiện tại tới endpoint đầu tiên; chặng này được hiển thị trên map và không ghi
+vào JSON. Khi tới điểm đầu, controller chuyển sang các đoạn lưu.
+
+NCTEF 10 Hz điều khiển segment hiện tại; endpoint được chấp nhận khi UAV trong
+1.5 m hoặc đã qua endpoint với cross-track không quá 1.5 m, đủ hai chu kỳ liên
+tiếp. Segment index chỉ tăng. Góc hướng giữa hai segment kế tiếp tối đa 150°.
+Không còn ngưỡng cross-track 25 m để chặn Start hoặc dừng phiên; các safety
+gate telemetry/SITL/Offboard vẫn giữ nguyên. Đoạn cuối kết thúc bằng Hold.
+
+Độ cao mục tiêu vẫn lấy đúng giá trị `UavPage.takeoff_altitude` (AGL), được chốt
+khi Start. `V_ref` tối đa là 5.0 m/s; Offboard thủ công vẫn giới hạn 1.0 m/s.
+PX4 có thể áp giới hạn vận tốc cấu hình riêng. Các safety gates Phase 6/7 giữ nguyên;
+không tự Arm/Takeoff, không bay khi Mission API đang chạy, và chỉ mở Offboard
+sau khi operator xác nhận PX4 SITL. Giao diện chính dùng lại `UavPage` và một
+`DroneClient`/async loop duy nhất.
+
+**Trạng thái:** kiểm tra cú pháp Python, parse JavaScript, HTML ID references và
+`git diff --check` đạt. Không chạy unit/mock tests, GUI tương tác hay PX4 SITL;
+Phase 8 chưa được nghiệm thu.
+
 ## Tích hợp quỹ đạo trong các phase sau
 
-Phase 4 adapter hiện xác thực từng line trong
+Phase 4 adapter xác thực từng line trong
 `data/polygonal_spiral_trajectories.json`, giữ nguyên equation nguồn và tạo
 `PathSegment` trong bộ nhớ. Planner dùng X=East/Y=North; adapter đổi thành NED
-ngang với North=Y, East=X. Down bằng 0 ở đây chỉ biểu diễn offset ngang.
-Phase 7 chưa dùng các `PathSegment` Polygonal Spiral để điều khiển; hiện chỉ
-bám một đoạn AB do người dùng chọn trên bản đồ. Multi-segment cần thêm
-progress/chuyển segment và xử lý segment cuối.
+ngang với North=Y, East=X. Down bằng 0 ở đây chỉ biểu diễn offset ngang. Phase 8
+dùng GPS endpoint nguồn từ từng segment, rồi đổi sang local NED telemetry của
+phiên bay hiện tại trước khi điều khiển.
 
 Độ cao mục tiêu vẫn lấy đúng giá trị `UavPage.takeoff_altitude` (AGL), không
 thêm ô cấu hình riêng và không dùng elevation/AMSL của Gazebo làm độ cao

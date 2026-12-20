@@ -138,8 +138,8 @@ class DroneActionSafetyTests(unittest.IsolatedAsyncioTestCase):
 
         client = self.make_client(armed=True)
         client._require_mission_multicopter = AsyncMock()
-        with self.assertRaisesRegex(ValueError, "1–20 m"):
-            await client._takeoff_impl(21.0)
+        with self.assertRaisesRegex(ValueError, "1–100 m"):
+            await client._takeoff_impl(101.0)
         client._action.takeoff.assert_not_awaited()
 
     async def test_arm_requires_all_health_checks(self):

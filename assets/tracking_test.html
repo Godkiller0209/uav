@@ -174,11 +174,11 @@
                 <h2>Thông số NCTEF</h2>
                 <div class="grid-2">
                     <div><label class="field-label" for="v-ref">V_ref (m/s)</label>
-                        <input id="v-ref" type="number" min="0.1" max="1.0" step="0.1" value="0.5"></div>
+                        <input id="v-ref" type="number" min="0.1" max="5.0" step="0.1" value="0.5"></div>
                     <div><label class="field-label" for="k-e">k_e (m⁻¹)</label>
                         <input id="k-e" type="number" min="0" step="0.01" value="0.3"></div>
                 </div>
-                <div class="small">V_ref là độ lớn vận tốc ngang tham chiếu; V_ref và k_e được đồng bộ giữa hai tab. V_ref giới hạn 0.1–1.0 m/s; k_e phải không âm. Luật hiện tại giữ |V_d| = V_ref.</div>
+                <div class="small">V_ref là độ lớn vận tốc ngang tham chiếu; V_ref và k_e được đồng bộ giữa hai tab. V_ref giới hạn 0.1–5.0 m/s; k_e phải không âm. Luật hiện tại giữ |V_d| = V_ref.</div>
                 <label class="field-label" for="velocity-scale">Tỷ lệ vẽ vector vận tốc tổng hợp (m / (m/s))</label>
                 <input id="velocity-scale" type="number" min="0.1" step="0.5" value="5.0">
                 <div class="small">Chỉ đổi độ dài mũi tên V_d trên bản đồ, không đổi phép tính NCTEF.</div>
@@ -272,11 +272,11 @@
                     <div id="tracking-line-summary" class="equation">Chưa chọn đủ A và B trong tab Setup.</div>
                     <div class="grid-2">
                         <div><label class="field-label" for="tracking-speed">Tốc độ bám V_ref (m/s)</label>
-                            <input id="tracking-speed" type="number" min="0.1" max="1.0" step="0.1" value="0.5"></div>
+                            <input id="tracking-speed" type="number" min="0.1" max="5.0" step="0.1" value="0.5"></div>
                         <div><label class="field-label" for="tracking-gain">k_e (m⁻¹)</label>
                             <input id="tracking-gain" type="number" min="0" step="0.01" value="0.3"></div>
                     </div>
-                    <div class="small">V_ref và k_e dùng chung với Setup; V_ref giới hạn 0.1–1.0 m/s, k_e không âm. Chọn hướng A→B sao cho B nằm phía trước UAV; nếu đã vượt B, đảo A/B hoặc chọn đoạn mới. Độ cao mục tiêu đọc từ ô Takeoff; Arm/Takeoff thủ công ở trang UAV.</div>
+                    <div class="small">V_ref và k_e dùng chung với Setup; V_ref giới hạn 0.1–5.0 m/s, k_e không âm. Chọn hướng A→B sao cho B nằm phía trước UAV; nếu đã vượt B, đảo A/B hoặc chọn đoạn mới. Độ cao mục tiêu đọc từ ô Takeoff; Arm/Takeoff thủ công ở trang UAV.</div>
                     <div class="button-grid" style="margin-top:7px">
                         <button id="tracking-start" class="primary" type="button" disabled>Bắt đầu bám đường</button>
                         <button id="tracking-pause" type="button" disabled>Pause · Hold</button>

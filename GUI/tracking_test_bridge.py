@@ -9,6 +9,7 @@ import math
 
 from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
 
+from drone.offboard_service import MAX_HORIZONTAL_SPEED_M_S
 from trajectory_planning.coordinate_transform import (
     GeodeticPoint,
     LocalNED,
@@ -156,8 +157,8 @@ class TrackingTestBridge(QObject):
             reference_speed = float(request["reference_speed_m_s"])
             cross_track_gain = float(request["cross_track_gain_per_m"])
             if (not math.isfinite(reference_speed)
-                    or not 0.0 < reference_speed <= 1.0):
-                raise ValueError("Tốc độ bám phải lớn hơn 0 và không quá 1.0 m/s.")
+                    or not 0.0 < reference_speed <= MAX_HORIZONTAL_SPEED_M_S):
+                raise ValueError("Tốc độ bám phải lớn hơn 0 và không quá 5.0 m/s.")
             if not math.isfinite(cross_track_gain) or cross_track_gain < 0.0:
                 raise ValueError("k_e phải là số hữu hạn không âm.")
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:

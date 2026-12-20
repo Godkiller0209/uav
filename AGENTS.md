@@ -13,18 +13,19 @@ Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinea
 - Phase 5: HOÀN THÀNH theo xác nhận người dùng. NCTEF 2D offline cho một đường thẳng; Q/P/A/B hiển thị theo Descartes gốc O, t/n và vận tốc hiển thị `(x,y)=(East,North)`. Bản đồ vẽ AB đỏ nét đứt, t xanh dương, n xanh lá và V_d tím; luật NCTEF giữ nguyên. Người dùng xác nhận toàn bộ tiêu chí kiểm thử GUI và tự động đạt. Bộ 80 tests đã đạt trước cập nhật giao diện gần nhất; phiên này không chạy lại tests.
 - Phase 6: Offboard setpoint kết hợp được nghiệm thu trong tích hợp bám Phase 7 theo xác nhận người dùng; kiểm thử standalone riêng không được ghi nhận.
 - Phase 7: HOÀN THÀNH THEO XÁC NHẬN NGƯỜI DÙNG TRÊN PX4 SITL. NCTEF bám một đoạn AB bằng telemetry thật và Offboard; tab trong trang test là **Setup** và **UAV**. Kiểm tra cú pháp/bridge tĩnh đạt; người dùng xác nhận phase hoàn tất. Không ghi riêng log hoặc kết quả từng tiêu chí SITL.
-- Phase 8–10: chưa bắt đầu.
+- Phase 8: ĐÃ TRIỂN KHAI CODE TRÊN TRANG BẢN ĐỒ CHÍNH; chờ người dùng kiểm thử PX4 SITL. Tab **Khu vực** giữ thao tác planner; tab **Mission** kết nối UAV, telemetry, lệnh thủ công và bám các đoạn Polygonal Spiral đã lưu theo area. Khi Start, `DroneClient` tạo chặng NCTEF từ vị trí hiện tại tới điểm đầu tuyến rồi bám các đoạn JSON ở 10 Hz; chuyển sau hai mẫu endpoint liên tiếp trong 1.5 m, giữ turn limit 150° và không còn ngưỡng cross-track 25 m. Chặng tiếp cận chỉ tồn tại trong phiên, không sửa JSON. Chưa nghiệm thu bay nhiều đoạn.
+- Phase 9–10: chưa bắt đầu.
 - PX4 từng báo `Yaw estimate error`; trạng thái cảnh báo hiện tại không được xác nhận riêng trong lần nghiệm thu Phase 7. Kiểm tra PX4 preflight trước mỗi lượt; không Arm/Takeoff nếu cảnh báo còn. Không thử UAV thật.
 
 ## Kiến trúc đang có
 
 - main.py mở GUI.main_window.GPSMap; GUI có trang bản đồ và trang UAV.
-- GUI.map_bridge.MapBridge nối bản đồ/QWebChannel với planner và JSON stores.
+- `GUI.map_bridge.MapBridge` nối bản đồ/QWebChannel với planner và JSON stores; `GUI.map_mission_bridge.MapMissionBridge` nạp tuyến Polygonal Spiral theo area và dùng lại `UavPage`/`DroneClient` hiện có cho bám tuyến SITL.
 - coverage_path_planning giữ Zigzag waypoint; mission/mission_service.py đọc data/waypoints.json và tạo MAVSDK MissionPlan.
 - trajectory_planning giữ Archimedean Spiral và Polygonal Inward Spiral. Giữ hai planner tách biệt.
 - drone/drone_client.py quản lý MAVSDK trong QThread và asyncio loop riêng. drone/vehicle_state.py chuẩn hóa telemetry cho GUI.
 - Planner Spiral dùng local XY: X=East, Y=North. Telemetry MAVSDK local position dùng NED: North, East, Down. `trajectory_planning/coordinate_transform.py` đổi các hệ này; adapter Phase 4 đổi XY sang N/E ngang; Phase 5 có NCTEF offline, Phase 7 dùng telemetry thật để bám một đoạn thẳng.
-- Mission waypoint là chức năng riêng; preview Spiral hiện không phải MissionPlan và chưa chạy bằng Offboard.
+- Mission waypoint vẫn là chức năng riêng. Tab Mission trên trang bản đồ dùng Offboard bám các line Polygonal Spiral đã lưu; không chuyển tuyến đó thành MissionPlan.
 
 ## Cách làm
 
@@ -55,7 +56,7 @@ Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinea
 
 ### Phase 2 — Lệnh cơ bản và safety · HOÀN THÀNH THEO XÁC NHẬN NGƯỜI DÙNG
 
-**Đã làm:** thêm xác nhận SITL mặc định khóa ở GUI và kiểm tra lại trong DroneClient; stale/mất kết nối khóa action; Arm/Takeoff cần health, GPS và Home đạt; Disarm bị chặn trên không; Hold/Land chỉ nhận khi airborne; RTL cần Home và airborne; disconnect khi đang bay hiện cảnh báo. Takeoff dùng ActionAsync API có trong MAVSDK 4.0.6, giới hạn độ cao 1–20 m (mặc định 3 m). Bỏ ô tốc độ Takeoff vì API native không có set_maximum_speed; tốc độ do PX4 điều khiển.
+**Đã làm:** thêm xác nhận SITL mặc định khóa ở GUI và kiểm tra lại trong DroneClient; stale/mất kết nối khóa action; Arm/Takeoff cần health, GPS và Home đạt; Disarm bị chặn trên không; Hold/Land chỉ nhận khi airborne; RTL cần Home và airborne; disconnect khi đang bay hiện cảnh báo. Takeoff dùng ActionAsync API có trong MAVSDK 4.0.6, giới hạn độ cao 1–100 m (mặc định 3 m). Bỏ ô tốc độ Takeoff vì API native không có set_maximum_speed; tốc độ do PX4 điều khiển.
 
 **Kiểm tra tự động:** mock tests trong `tests/test_drone_actions.py` kiểm tra interlock, telemetry stale, Takeoff, health, Disarm, Hold, Land và RTL.
 
@@ -103,7 +104,7 @@ Gazebo Sim hiện đại lấy vị trí địa lý từ `<spherical_coordinates
 
 ### Phase 6 — MAVSDK Offboard giữ độ cao và điều khiển ngang trên SITL
 
-**Đã triển khai trong code:** `drone/offboard_service.py` lấy `position_down_m` từ telemetry Fresh khi bấm Start, rồi prestream setpoint kết hợp 10 Hz trong 1.1 giây: vị trí N/E không khóa (`NaN`), vị trí Down khóa tại giá trị vừa đo, vận tốc N/E theo lệnh và vận tốc Down bằng 0. MAVSDK 4.0.6 tiếp tục phát setpoint kết hợp ở 20 Hz; watchdog kiểm tra safety/flight mode. Giới hạn vận tốc ngang tổng hợp ≤1.0 m/s. Chỉ start khi SITL được xác nhận, telemetry Fresh, local position health OK, Armed + In-air, heading hợp lệ, không chạy Mission và PX4 không còn status mức CRITICAL/ALERT/EMERGENCY. Không tự Arm/Takeoff. Stop gọi `Offboard.stop()` (PX4 Hold); stale/disconnect, thu hồi xác nhận SITL, đóng ứng dụng và Hold/RTL/Land đều dừng Offboard trước khi chuyển mode. Nếu PX4 chưa xác nhận Stop/Hold, trạng thái FAULT khóa Start, cho phép thử Stop lại. Khi Stop đã đạt sau một lỗi safety, cần disconnect/reconnect trước khi thử Offboard lại.
+**Đã triển khai trong code:** `drone/offboard_service.py` lấy `position_down_m` từ telemetry Fresh khi bấm Start, rồi prestream setpoint kết hợp 10 Hz trong 1.1 giây: vị trí N/E không khóa (`NaN`), vị trí Down khóa tại giá trị vừa đo, vận tốc N/E theo lệnh và vận tốc Down bằng 0. MAVSDK 4.0.6 tiếp tục phát setpoint kết hợp ở 20 Hz; watchdog kiểm tra safety/flight mode. Service hỗ trợ vận tốc tổng hợp đến 5.0 m/s cho controller bám đường; Offboard thủ công qua `DroneClient` vẫn giới hạn ở 1.0 m/s. Chỉ start khi SITL được xác nhận, telemetry Fresh, local position health OK, Armed + In-air, heading hợp lệ, không chạy Mission và PX4 không còn status mức CRITICAL/ALERT/EMERGENCY. Không tự Arm/Takeoff. Stop gọi `Offboard.stop()` (PX4 Hold); stale/disconnect, thu hồi xác nhận SITL, đóng ứng dụng và Hold/RTL/Land đều dừng Offboard trước khi chuyển mode. Nếu PX4 chưa xác nhận Stop/Hold, trạng thái FAULT khóa Start, cho phép thử Stop lại. Khi Stop đã đạt sau một lỗi safety, cần disconnect/reconnect trước khi thử Offboard lại.
 
 Giao diện Phase 7 dùng trang **Test NCTEF** với tab **Setup** và **UAV**. Tab UAV gọi cùng `DroneClient` của `UavPage`, hiển thị telemetry và điều khiển kết nối/xác nhận SITL. Panel vận tốc cố định trước đây được thay bằng điều khiển bám AB; dịch vụ Phase 6 vẫn được dùng bên dưới. Không tạo kết nối MAVSDK hay event loop thứ hai.
 
@@ -115,7 +116,7 @@ Giao diện Phase 7 dùng trang **Test NCTEF** với tab **Setup** và **UAV**. 
 
 **Đã triển khai trong code:** tab **Test NCTEF** đổi thành **Setup** và **UAV**. Setup giữ các công cụ chọn O/A/B, phương trình và phép thử NCTEF offline; P chọn tay chỉ dùng offline. Tab UAV kết nối/ngắt kết nối và xác nhận SITL qua chính `UavPage`/`DroneClient` đang có, hiển thị freshness, nguồn, health, trạng thái bay, flight mode, GPS, NED, độ cao tương đối, Takeoff target và PX4 status. Bám đường dùng GPS A/B chuyển sang local NED theo GPS+NED telemetry tại thời điểm Start; O chỉ làm gốc Descartes để xem phương trình.
 
-`DroneClient` tính NCTEF 10 Hz từ vị trí local NED mới nhất và cập nhật vận tốc ngang N/E qua `OffboardService`; setpoint Down được đổi từ độ cao tương đối hiện tại sang mục tiêu AGL trong ô **Takeoff**, chốt tại Start cho hết lượt bám. `V_ref` và `k_e` ở Setup/UAV đồng bộ hai chiều; `V_ref` giới hạn 0.1–1.0 m/s, `k_e` không âm. Run Algorithm và bám SITL dùng cùng hai tham số. Map hiển thị UAV telemetry, Q, đường P–Q và vệt bay; panel hiển thị cross-track, along-track, khoảng cách tới B và vận tốc đặt. Khi UAV vào bán kính 1.5 m quanh B (hoặc qua B với cross-track nhỏ), controller dừng và yêu cầu PX4 Hold. Lượt chạy bị chặn nếu UAV đã ở phía sau B theo hướng A→B. Có **Pause · Hold**, **Resume** và **Stop · Hold**. Safety gates Phase 6 vẫn áp dụng; ứng dụng không tự Arm/Takeoff. Không chạy Mission đồng thời.
+`DroneClient` tính NCTEF 10 Hz từ vị trí local NED mới nhất và cập nhật vận tốc ngang N/E qua `OffboardService`; setpoint Down được đổi từ độ cao tương đối hiện tại sang mục tiêu AGL trong ô **Takeoff**, chốt tại Start cho hết lượt bám. `V_ref` và `k_e` ở Setup/UAV đồng bộ hai chiều; `V_ref` giới hạn 0.1–5.0 m/s, `k_e` không âm. Run Algorithm và bám SITL dùng cùng hai tham số. Map hiển thị UAV telemetry, Q, đường P–Q và vệt bay; panel hiển thị cross-track, along-track, khoảng cách tới B và vận tốc đặt. Khi UAV vào bán kính 1.5 m quanh B (hoặc qua B với cross-track nhỏ), controller dừng và yêu cầu PX4 Hold. Lượt chạy bị chặn nếu UAV đã ở phía sau B theo hướng A→B. Có **Pause · Hold**, **Resume** và **Stop · Hold**. Safety gates Phase 6 vẫn áp dụng; ứng dụng không tự Arm/Takeoff. Không chạy Mission đồng thời.
 
 **Kiểm tra của Codex:** `py_compile` cho các module Python sửa đổi; parse JavaScript bằng Qt `QJSEngine`; đối chiếu 69 tham chiếu `byId` với HTML; `git diff --check` đều đạt. Không chạy unit/mock tests. **Kết quả SITL:** người dùng xác nhận Phase 7 hoàn tất; chi tiết từng bước/kết quả đo không được ghi lại.
 
@@ -129,15 +130,29 @@ Giao diện Phase 7 dùng trang **Test NCTEF** với tab **Setup** và **UAV**. 
 
 Người dùng xác nhận Phase 7 hoàn thành. Các bước trên ghi lại tiêu chí của phase; không có log chi tiết riêng cho từng thao tác để đối chiếu. Không thử UAV thật.
 
-### Phase 8 — Bám nhiều đoạn
+### Phase 8 — Bám nhiều đoạn · ĐÃ TRIỂN KHAI CODE, CHỜ SITL
 
-**Codex:** tính along-track s=(p-A)·t; chỉ chuyển đoạn khi đã qua ngưỡng cuối và đủ gần endpoint; thêm hysteresis, kiểm tra góc chuyển và xử lý segment cuối. Dừng và báo lỗi nếu lệch quá ngưỡng hoặc đoạn kế tiếp không an toàn.
+**Đã triển khai:** trang Bản đồ chính có tab **Khu vực** (giữ planner hiện tại) và tab **Mission**. Mission đọc `data/polygonal_spiral_trajectories.json` theo area ID, gọi adapter Phase 4 để xác thực schema/equations/continuity rồi xem trước từng đoạn quét và chuyển. Tab có Connect/Disconnect, xác nhận SITL, telemetry, trạng thái lỗi theo mức độ, Arm/Disarm/Takeoff/Hold/RTL/Land qua đúng handlers hiện tại của `UavPage`, cùng Start/Pause/Resume/Stop bám tuyến. MissionPlan `data/waypoints.json` vẫn tách riêng.
 
-**Bạn kiểm thử:** chạy tuyến nhiều đoạn trên SITL; xác nhận segment không nhảy/đảo qua lại, kết thúc có Hold/Loiter theo policy, Stop và failsafe hoạt động.
+Tab **Khu vực** có các công tắc hiển thị hình khu vực, đường quỹ đạo và đường bay UAV. Vệt GPS UAV màu xanh lá nét liền, `weight=2.6`; các lớp quỹ đạo planner/preview/active dùng nét đứt và giữ nguyên màu phân biệt. Giữ toàn bộ điểm đến khi người dùng chủ động xóa vệt. Nút xóa vệt không xóa dữ liệu tuyến đã lưu. Vệt được giữ khi telemetry ngắt; sau reconnect, điểm mới bắt đầu đoạn riêng để không vẽ đường nối qua khoảng mất tín hiệu.
+
+`DroneClient.start_route_tracking()` đổi GPS endpoint sang Local NED theo GPS và local position của telemetry tại Start; không dùng trực tiếp NED cũ ghi trong JSON. Nếu UAV cách điểm đầu tuyến hơn 1.5 m, tạo chặng tiếp cận thẳng từ vị trí GPS hiện tại tới điểm đầu rồi mới vào các đoạn lưu. Chặng này chỉ nằm trong phiên bám và hiện nét vàng đứt trên map. NCTEF tính ở 10 Hz trên đoạn hiện tại; chỉ tăng segment index (không lùi) khi endpoint được chạm hoặc vượt với cross-track trong 1.5 m ở hai chu kỳ liên tiếp. Góc giữa tangent hai đoạn kế tiếp không được vượt 150°. Không còn ngưỡng cross-track 25 m; các safety gate telemetry/SITL/Offboard vẫn giữ nguyên. Dừng và yêu cầu PX4 Hold khi tới cuối. `V_ref` tối đa 5.0 m/s; target AGL chốt theo ô Takeoff lúc Start. Không tự Arm/Takeoff và chỉ dùng SITL đã xác nhận.
+
+**Kiểm tra tĩnh đã chạy:** `py_compile` các module Python mới/sửa, Qt QJSEngine parse `assets/map.js`, đối chiếu ID HTML với các tham chiếu `getElementById`, và `git diff --check`. Không chạy unit/mock tests, không mở GUI tương tác, chưa chạy SITL.
+
+**Bạn kiểm thử trên PX4 SITL:**
+
+1. Tạo/lưu một Polygonal Inward Spiral cho polygon lồi. Trên tab **Khu vực**, xác nhận các đoạn đỏ (quét) và xanh (chuyển); mở **Mission**, kiểm tra area, số đoạn và tổng chiều dài khớp tuyến vừa tạo.
+2. Kết nối PX4 SITL, đợi Fresh/local position OK, xác nhận SITL. Kiểm tra preflight; nếu PX4 hiện yaw estimate error hoặc cảnh báo preflight/failsafe, không Arm/Takeoff.
+3. Arm và Takeoff thủ công bằng panel Mission hoặc trang UAV; độ cao lấy từ ô Takeoff hiện có. Đợi độ cao ổn định.
+4. Bắt đầu với `V_ref ≤ 0.5 m/s`, tuyến ngắn và vị trí UAV cách điểm đầu tuyến rõ ràng hơn 1.5 m. Nhấn **Bắt đầu bám đường**; xác nhận mode `OFFBOARD`, chặng **Tiếp cận** nét vàng đứt đi tới điểm đầu, sau đó progress chuyển tuần tự qua các đoạn lưu, cross-track giảm khi vào tuyến và độ cao giữ quanh target AGL. Xác nhận các đoạn transition cũng được đi qua.
+5. Thử **Pause · Hold**, **Resume**, rồi **Stop · Hold** trên tuyến an toàn. Có thể kiểm tra **Disarm** khi UAV đã hạ cánh; hệ thống phải chặn Disarm khi đang bay. Nếu tuyến hoàn tất, phải thấy `COMPLETED` và PX4 `HOLD`. Chỉ thử mất telemetry/disconnect nếu SITL có failsafe đã cấu hình và quan sát được; nếu Stop/Hold không được xác nhận thì không Start lại.
+
+**Chưa đạt phase:** cần người dùng kiểm thử SITL; static checks không thay thế xác nhận bám nhiều đoạn thật. Không thử UAV thật.
 
 ### Phase 9 — GUI, log và metrics
 
-**Codex:** hoàn thiện load/validate/preview/start/pause/resume/stop; hiển thị nguồn vị trí, segment hiện tại, cross-track/along-track, desired/actual velocity, controller state và map trail. Ghi CSV có timestamp, source, vị trí/vận tốc, e_ct, segment và setpoint; tính RMS/max/mean error, completion và số lần chuyển đoạn. Cập nhật README.
+**Codex:** bổ sung log CSV có timestamp, source, vị trí/vận tốc, e_ct, segment và setpoint; tính RMS/max/mean error, completion và số lần chuyển đoạn; hiển thị desired/actual velocity và cập nhật README theo workflow Phase 8 đã kiểm thử.
 
 **Bạn kiểm thử:** chạy workflow trên SITL, đối chiếu GUI/map với CSV; xác nhận metrics và trạng thái tracking/failsafe khớp dữ liệu.
 

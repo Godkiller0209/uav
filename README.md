@@ -144,7 +144,7 @@ hay Offboard. Chỉ kiểm thử với SITL:
 5. Sau khi telemetry Fresh, đánh dấu xác nhận **PX4 SITL + Gazebo**. Lệnh bay và
    Mission sẽ bị khóa nếu chưa xác nhận này; xác nhận được xóa khi ngắt kết nối.
 6. Arm chỉ được phép khi PX4 health đạt và UAV đang ở mặt đất. Takeoff cần Arm
-   trước, nhận độ cao 1–20 m (mặc định 3 m), rồi chờ telemetry báo UAV rời đất.
+   trước, nhận độ cao 1–100 m (mặc định 3 m), rồi chờ telemetry báo UAV rời đất.
    Tốc độ cất cánh do PX4 điều khiển; UI không gửi tham số tốc độ không được
    MAVSDK 4.0.6 hỗ trợ.
 7. Disarm bị từ chối khi UAV đang bay. Hold, RTL và Land chỉ gửi khi telemetry
@@ -209,6 +209,16 @@ Bản đồ phân biệt polygon, tâm Spiral và từng segment quỹ đạo. K
 thể tạo nhiều segment; không có đường nối ngoài vùng. Xóa/tạo lại bằng cách
 đổi tham số và nhấn Generate Trajectory. Zigzag cũ vẫn chọn được riêng.
 
+Trong tab **Khu vực**, phần **Hiển thị trên bản đồ** bật/tắt hình khu vực,
+đường quỹ đạo đã tạo và vệt GPS của UAV. Vệt bay hiển thị màu xanh lá nét liền,
+mỏng còn khoảng 65% so với trước; các đường quỹ đạo hiển thị nét đứt và vẫn giữ
+màu phân biệt giữa đoạn quét, đoạn chuyển và chặng đang bám. Nút **Xóa đường bay
+UAV** xóa toàn bộ vệt đang hiển thị, không xóa quỹ đạo
+trong file. Vệt được giữ đầy đủ cho tới khi bạn chủ động xóa, không tự cắt bỏ
+các điểm cũ khi UAV tiếp tục di chuyển.
+Vệt cũ được giữ khi telemetry ngắt; khi kết nối lại, đường mới bắt đầu thành
+một đoạn riêng để không nối liền qua khoảng mất tín hiệu.
+
 ## Dùng trang Bản đồ + Test thuật toán
 
 Phase 5 thêm trang kiểm thử NCTEF offline trong thanh điều hướng bên trái.
@@ -240,7 +250,7 @@ vector thành phần tiếp tuyến/pháp tuyến chỉ hiện trong bảng kế
 
 Hai tham số `V_ref` và `k_e` trong tab **Setup** và **UAV** được đồng bộ hai
 chiều: sửa ở tab nào thì ô bên kia cập nhật theo. `V_ref` phải nằm trong khoảng
-`0.1–1.0 m/s`; **Run Algorithm** dùng giá trị chung cho phép thử offline, còn
+`0.1–5.0 m/s`; **Run Algorithm** dùng giá trị chung cho phép thử offline, còn
 **Bắt đầu bám đường** dùng nó cho UAV SITL. `k_e` phải không âm. **Load Example**
 đặt `V_ref = 0.5 m/s` và `k_e = 0.3 m⁻¹`.
 
@@ -272,7 +282,8 @@ xác nhận Phase 7 hoàn thành trên PX4 SITL. Log chi tiết từng bước k
    khoảng 0.3–0.5 m/s cho lần đầu rồi bấm **Bắt đầu bám đường**. Backend yêu cầu SITL
    được xác nhận, telemetry Fresh, local position OK, UAV Armed/In-air, không
    chạy Mission và PX4 không còn status nghiêm trọng. Vận tốc ngang tổng hợp
-   không vượt 1.0 m/s.
+   không vượt `V_ref` đã đặt (tối đa 5.0 m/s). Offboard thủ công riêng vẫn bị
+   giới hạn ở 1.0 m/s.
 5. Xác nhận Flight Mode `OFFBOARD`, UAV đi về AB, cross-track `e_ct` giảm, Q nằm
    trên đường và độ cao giữ gần mục tiêu. Khi UAV tới trong 1.5 m quanh B (hoặc
    qua B với cross-track nhỏ), controller dừng và PX4 chuyển `HOLD`.

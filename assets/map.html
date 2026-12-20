@@ -83,6 +83,190 @@
             overflow: auto;
         }
 
+        .panel-tabs {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 6px;
+            padding: 9px 10px 0;
+        }
+
+        .panel-tab {
+            min-height: 36px;
+            border: 1px solid #385474;
+            border-radius: 7px 7px 0 0;
+            color: #b9cbe1;
+            background: #0d1a2c;
+            cursor: pointer;
+        }
+
+        .panel-tab.active {
+            color: white;
+            border-color: #2478dd;
+            background: #1769d2;
+            font-weight: 700;
+        }
+
+        .panel-content {
+            min-height: 0;
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            padding: 13px;
+            overflow: auto;
+        }
+
+        .mission-connection-row {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto auto;
+            gap: 6px;
+        }
+
+        .mission-connection-row input {
+            min-width: 0;
+            padding: 8px;
+            border: 1px solid #304969;
+            border-radius: 7px;
+            color: var(--text);
+            background: #0d1a2c;
+        }
+
+        .message {
+            min-height: 42px;
+            padding: 9px 10px;
+            border: 1px solid #304969;
+            border-radius: 7px;
+            color: #dce8f7;
+            background: #0d1a2c;
+            font-size: 12px;
+            line-height: 1.4;
+        }
+
+        .mission-check {
+            display: flex;
+            align-items: flex-start;
+            gap: 7px;
+            color: #d4e0ef;
+            font-size: 12px;
+            line-height: 1.4;
+        }
+
+        .map-layer-options {
+            display: grid;
+            gap: 8px;
+        }
+
+        .map-layer-toggle {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            color: #d4e0ef;
+            font-size: 12px;
+            cursor: pointer;
+        }
+
+        .map-layer-toggle input {
+            margin: 0;
+            accent-color: #43a047;
+        }
+
+        .map-layer-note {
+            color: var(--muted);
+            font-size: 11px;
+            line-height: 1.4;
+        }
+
+        .mission-telemetry {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 7px;
+        }
+
+        .telemetry-cell {
+            min-width: 0;
+            padding: 7px;
+            border: 1px solid #304969;
+            border-radius: 7px;
+            background: #0d1a2c;
+        }
+
+        .telemetry-cell span {
+            display: block;
+            color: var(--muted);
+            font-size: 11px;
+        }
+
+        .telemetry-cell strong {
+            display: block;
+            margin-top: 3px;
+            overflow-wrap: anywhere;
+            font-size: 12px;
+            font-weight: 600;
+        }
+
+        #mission-error {
+            padding: 9px;
+            border: 1px solid #35516f;
+            border-radius: 7px;
+            color: #dce8f7;
+            background: #0d1a2c;
+            font-size: 12px;
+            line-height: 1.4;
+        }
+
+        #mission-error.severity-info {
+            border-color: #287d8f;
+            color: #b9edf5;
+            background: #10313c;
+        }
+
+        #mission-error.severity-warning {
+            border-color: #b38324;
+            color: #ffe5a8;
+            background: #3d3016;
+        }
+
+        #mission-error.severity-error {
+            border-color: #df6d27;
+            color: #ffd0aa;
+            background: #492716;
+        }
+
+        #mission-error.severity-critical {
+            border-color: #c62828;
+            color: #ffe0e0;
+            background: #50191d;
+        }
+
+        .mission-settings {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 7px;
+        }
+
+        .mission-settings input {
+            width: 100%;
+            min-height: 36px;
+            padding: 7px;
+            border: 1px solid #304969;
+            border-radius: 7px;
+            color: var(--text);
+            background: #0d1a2c;
+        }
+
+        .mission-action-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 6px;
+        }
+
+        .mission-action-grid .control-button:disabled,
+        .mission-connection-row .control-button:disabled,
+        .mission-settings input:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
         .section {
             display: flex;
             flex-direction: column;
@@ -247,6 +431,10 @@
         <div id="map" aria-label="Bản đồ khu vực tìm kiếm"></div>
 
         <aside id="right-panel" aria-label="Chức năng bản đồ">
+            <div class="panel-tabs" role="tablist" aria-label="Chế độ bản đồ">
+                <button id="area-tab" class="panel-tab active" type="button" role="tab" aria-selected="true">Khu vực</button>
+                <button id="mission-tab" class="panel-tab" type="button" role="tab" aria-selected="false">Mission</button>
+            </div>
             <div id="map-panel-content">
                 <div class="section">
                     <h2 class="section-title">Thao tác khu vực</h2>
@@ -266,6 +454,26 @@
                     </div>
                     <input id="area-name" type="text" placeholder="Tên khu vực để đổi tên" aria-label="Tên khu vực">
                     <span id="area-count">0 khu vực</span>
+                </div>
+
+                <div class="section">
+                    <h2 class="section-title">Hiển thị trên bản đồ</h2>
+                    <div class="map-layer-options">
+                        <label class="map-layer-toggle" for="show-area-shapes">
+                            <input id="show-area-shapes" type="checkbox" checked>
+                            <span>Hình khu vực</span>
+                        </label>
+                        <label class="map-layer-toggle" for="show-uav-track">
+                            <input id="show-uav-track" type="checkbox" checked>
+                            <span>Đường bay UAV · xanh lá nét đứt</span>
+                        </label>
+                        <label class="map-layer-toggle" for="show-trajectories">
+                            <input id="show-trajectories" type="checkbox" checked>
+                            <span>Đường quỹ đạo đã tạo</span>
+                        </label>
+                    </div>
+                    <div class="map-layer-note">Vệt UAV được ghi từ GPS telemetry. Xóa vệt không xóa quỹ đạo đã lưu.</div>
+                    <button id="clear-uav-track" class="control-button" type="button">⌫ Xóa đường bay UAV</button>
                 </div>
 
                 <div class="section">
@@ -296,6 +504,67 @@
                     <h2 class="section-title">Thông tin</h2>
                     <div id="message" role="status" aria-live="polite">Click trên bản đồ để thêm các điểm khu vực.</div>
                     <pre id="coordinate-list">Chọn một khu vực để xem tọa độ.</pre>
+                </div>
+            </div>
+
+            <div id="mission-panel" class="panel-content" role="tabpanel" hidden>
+                <div class="section">
+                    <h2 class="section-title">Kết nối UAV</h2>
+                    <div class="mission-connection-row">
+                        <input id="mission-connection-uri" type="text" value="udpin://0.0.0.0:14540" aria-label="Connection URI">
+                        <button id="mission-connect" class="control-button" type="button">Connect</button>
+                        <button id="mission-disconnect" class="control-button" type="button" disabled>Disconnect</button>
+                    </div>
+                    <label class="mission-check">
+                        <input id="mission-sitl-confirm" type="checkbox" disabled>
+                        <span>Tôi xác nhận kết nối này là PX4 SITL + Gazebo</span>
+                    </label>
+                </div>
+
+                <div class="mission-telemetry" aria-label="Telemetry UAV">
+                    <div class="telemetry-cell"><span>Vị trí GPS</span><strong id="mission-position">—</strong></div>
+                    <div class="telemetry-cell"><span>Độ cao tương đối</span><strong id="mission-altitude">—</strong></div>
+                    <div class="telemetry-cell"><span>Trạng thái / mode</span><strong id="mission-flight-state">—</strong></div>
+                    <div class="telemetry-cell"><span>Telemetry / nguồn</span><strong id="mission-freshness">Chưa nhận</strong></div>
+                    <div class="telemetry-cell"><span>Local position</span><strong id="mission-local-health">—</strong></div>
+                    <div class="telemetry-cell"><span>Độ cao mục tiêu Takeoff</span><strong id="mission-takeoff-target">3.0 m AGL</strong></div>
+                </div>
+
+                <div class="section">
+                    <h2 class="section-title">Trạng thái / lỗi PX4</h2>
+                    <div id="mission-error" class="severity-warning" role="status" aria-live="polite">
+                    Chưa kết nối UAV.
+                    </div>
+                </div>
+
+                <div class="section">
+                    <h2 class="section-title">Điều khiển thủ công</h2>
+                    <div class="mission-action-grid">
+                        <button id="mission-arm" class="control-button" type="button" disabled>Arm</button>
+                        <button id="mission-disarm" class="control-button" type="button" disabled>Disarm</button>
+                        <button id="mission-takeoff" class="control-button" type="button" disabled>Takeoff</button>
+                        <button id="mission-hold" class="control-button" type="button" disabled>Hold</button>
+                        <button id="mission-rtl" class="control-button" type="button" disabled>RTL</button>
+                        <button id="mission-land" class="control-button" type="button" disabled>Land</button>
+                    </div>
+                </div>
+
+                <div class="section">
+                    <h2 class="section-title">Bám tuyến Polygonal Spiral</h2>
+                    <div id="mission-route-summary" class="message">
+                        Chọn khu vực có quỹ đạo Polygonal Spiral đã lưu.
+                    </div>
+                    <div class="mission-settings">
+                        <label class="field-label">V_ref (m/s)<input id="mission-v-ref" type="number" min="0.1" max="5.0" step="0.1" value="0.5"></label>
+                        <label class="field-label">k_e (m⁻¹)<input id="mission-k-e" type="number" min="0" step="0.1" value="0.3"></label>
+                    </div>
+                    <div class="mission-action-grid">
+                        <button id="mission-start-tracking" class="control-button primary" type="button" disabled>Bắt đầu bám đường</button>
+                        <button id="mission-pause-tracking" class="control-button" type="button" disabled>Pause · Hold</button>
+                        <button id="mission-resume-tracking" class="control-button" type="button" disabled>Resume</button>
+                        <button id="mission-stop-tracking" class="control-button" type="button" disabled>Stop · Hold</button>
+                    </div>
+                    <div id="mission-tracking-progress" class="message">Chưa chạy lượt bám.</div>
                 </div>
             </div>
         </aside>
