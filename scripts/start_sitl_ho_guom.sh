@@ -105,5 +105,5 @@ fi
 
 echo "Gazebo world clock and create service are ready."
 echo "Starting PX4 SITL in standalone mode and spawning x500 in ${WORLD_NAME}."
-echo "Gazebo renders a simple simulation ground plane; it does not render Hanoi."
+echo "Baylands park scenery is visual-only; the physical ground remains flat and GPS stays anchored at Ho Guom."
 make -C "${PX4_DIR_ARG}" px4_sitl gz_x500

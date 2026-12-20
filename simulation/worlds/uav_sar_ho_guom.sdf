@@ -23,13 +23,14 @@
     <scene>
       <grid>false</grid>
       <ambient>0.4 0.4 0.4 1</ambient>
-      <background>0.7 0.7 0.7 1</background>
+      <background>0.68 0.78 0.88 1</background>
       <shadows>true</shadows>
     </scene>
 
     <model name="ground_plane">
       <static>true</static>
       <link name="link">
+        <!-- Keep the simple physical floor; Baylands meshes below are visual-only. -->
         <collision name="collision">
           <geometry>
             <plane>
@@ -38,20 +39,19 @@
             </plane>
           </geometry>
         </collision>
-        <visual name="visual">
-          <geometry>
-            <plane>
-              <normal>0 0 1</normal>
-              <size>1000 1000</size>
-            </plane>
-          </geometry>
-          <material>
-            <ambient>0.8 0.8 0.8 1</ambient>
-            <diffuse>0.8 0.8 0.8 1</diffuse>
-          </material>
-        </visual>
       </link>
     </model>
+
+    <include>
+      <uri>model://baylands_visual</uri>
+      <name>baylands_park_visual</name>
+      <pose>205 155 -1 0 0 0</pose>
+    </include>
+    <include>
+      <uri>https://fuel.gazebosim.org/1.0/OpenRobotics/models/Coast%20Water</uri>
+      <name>baylands_coast_water_visual</name>
+      <pose>205 155 -3 0 0 0</pose>
+    </include>
 
     <light name="sun" type="directional">
       <pose>0 0 500 0 0 0</pose>

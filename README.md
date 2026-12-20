@@ -170,8 +170,10 @@ Gazebo Sim đặt gốc GPS của simulator trong SDF bằng `spherical_coordina
 world `simulation/worlds/uav_sar_ho_guom.sdf` khai báo gốc 21.0285°N,
 105.8542°E và elevation 10 m. PX4 hướng dẫn `PX4_HOME_LAT/LON/ALT` cho
 Gazebo Classic; world SDF là cách dùng ở đây cho Gazebo Sim mới. Tọa độ GPS
-được đặt tại Hà Nội nhưng world chỉ dựng mặt đất phẳng, không có cảnh 3D thành
-phố. [PX4 Gazebo Sim guide](https://docs.px4.io/main/en/sim_gazebo_gz/),
+được đặt tại Hà Nội. Cảnh Baylands (cỏ, đường, cây và mặt nước) chỉ dùng để
+hiển thị; collision vật lý vẫn là mặt đất phẳng, không phải địa hình Hà Nội.
+World tham chiếu mesh và texture từ Gazebo Fuel; máy mới có thể cần tải asset
+khi chạy lần đầu. [PX4 Gazebo Sim guide](https://docs.px4.io/main/en/sim_gazebo_gz/),
 [Gazebo spherical coordinates](https://gazebosim.org/api/sim/8/spherical_coordinates.html).
 
 Khởi chạy custom world từ checkout PX4 có Gazebo Sim. Script mở Gazebo server
