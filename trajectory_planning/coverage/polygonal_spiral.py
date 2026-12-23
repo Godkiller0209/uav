@@ -18,6 +18,7 @@ from .archimedean_spiral import (
 
 _EPSILON_M = 1e-7
 _MAX_OFFSET_LAYERS = 5000
+_MAX_TRACKING_TURN_ANGLE_DEG = 150.0
 _EARTH_RADIUS_M = 6_371_000.0
 
 
@@ -84,6 +85,7 @@ def _build_path(
     segments = []
     key_points = []
     transition_details = []
+    terminal_transition_details = None
     layer_start_points = []
     path_xy = []
     total_length = 0.0
@@ -185,11 +187,42 @@ def _build_path(
                 "inner_start": _point_data(inner_start, origin_lat, origin_lon),
             })
         else:
-            boundary_points = _full_boundary_points(
-                polygon, start_index, step
+            center = _polygon_centroid(polygon)
+            terminal = _find_terminal_transition_point(
+                polygon, center, start_index, step
             )
+            N = terminal["N"]
+            boundary_points = _boundary_arc_to_point(
+                polygon, start_index, step, N
+            )
+            if len(boundary_points) < 2:
+                raise ValueError(
+                    "Điểm vào tâm trùng điểm bắt đầu lớp offset cuối."
+                )
             for start, end in zip(boundary_points, boundary_points[1:]):
                 add_segment(start, end, "boundary_scan", layer_index)
+            add_key_point("N_center", layer_index, N)
+            add_key_point("C", layer_index, center)
+            terminal_segment = add_segment(
+                N, center, "terminal_transition", layer_index, layer_index
+            )
+            if terminal_segment is None:
+                raise ValueError(
+                    "Không tạo được đoạn thẳng từ biên offset cuối vào trọng tâm."
+                )
+            terminal_transition_details = {
+                "layer_index": layer_index,
+                "reference_edge_index": terminal["reference_edge_index"],
+                "reference_next_vertex_index": terminal[
+                    "reference_next_vertex_index"
+                ],
+                "boundary_edge_index": terminal["boundary_edge_index"],
+                "boundary_edge_fraction": terminal["boundary_edge_fraction"],
+                "ray_direction_xy": terminal["ray_direction_xy"],
+                "turn_angle_degrees": terminal["turn_angle_degrees"],
+                "boundary_point": _point_data(N, origin_lat, origin_lon),
+                "center_point": _point_data(center, origin_lat, origin_lon),
+            }
 
     if not segments:
         raise ValueError("Không tạo được đoạn quỹ đạo nào.")
@@ -243,12 +276,16 @@ def _build_path(
         "key_points": key_points,
         "layer_start_points": layer_start_points,
         "transition_details": transition_details,
+        "terminal_center": _point_data(
+            _polygon_centroid(layers[-1]), origin_lat, origin_lon
+        ),
+        "terminal_transition_details": terminal_transition_details,
         "path_points": path_points,
         "path_length_m": total_length,
         "discontinuity_count": 0,
         "geometry_order": 1,
         "smoothed": False,
-        "traversal_model": "homologous_vertices_with_N_links",
+        "traversal_model": "homologous_vertices_with_N_links_and_center_terminal",
     }
 
 
@@ -326,13 +363,21 @@ def _point_lies_on_segment(point, start, end):
     return _distance(point, closest) <= 1e-5
 
 
-def _full_boundary_points(polygon, start_index, step):
-    points = [polygon[start_index]]
-    current_index = start_index
-    for _ in range(len(polygon)):
-        current_index = (current_index + step) % len(polygon)
-        points.append(polygon[current_index])
-    return points
+def _polygon_centroid(polygon):
+    cross_sum = 0.0
+    centroid_x_sum = 0.0
+    centroid_y_sum = 0.0
+    for start, end in _edges(polygon):
+        cross = start[0] * end[1] - end[0] * start[1]
+        cross_sum += cross
+        centroid_x_sum += (start[0] + end[0]) * cross
+        centroid_y_sum += (start[1] + end[1]) * cross
+    if abs(cross_sum) <= _EPSILON_M:
+        raise ValueError("Không tính được trọng tâm của polygon offset cuối.")
+    return (
+        centroid_x_sum / (3.0 * cross_sum),
+        centroid_y_sum / (3.0 * cross_sum),
+    )
 
 
 def _find_transition_point_N(outer, inner, start_index, step):
@@ -351,24 +396,15 @@ def _find_transition_point_N(outer, inner, start_index, step):
         inner_start[1] - next_vertex[1],
     )
 
-    intersections = []
-    for edge_index, (edge_start, edge_end) in enumerate(_edges(outer)):
-        hit = _ray_segment_intersection(
-            inner_start, ray_direction, edge_start, edge_end
-        )
-        if hit is not None:
-            point, ray_parameter, edge_parameter = hit
-            intersections.append((ray_parameter, edge_index, edge_parameter, point))
-
-    if not intersections:
+    hit = _first_ray_polygon_intersection(
+        inner_start, ray_direction, outer
+    )
+    if hit is None:
         raise ValueError(
             "Không tìm thấy điểm N: tia kéo dài cạnh tại đỉnh A lớp trong "
             "không cắt được biên lớp ngoài."
         )
-
-    ray_parameter, edge_index, edge_parameter, point_N = min(
-        intersections, key=lambda item: item[0]
-    )
+    point_N, ray_parameter, edge_index, edge_parameter = hit
     return {
         "N": point_N,
         "outer_edge_index": edge_index,
@@ -377,6 +413,92 @@ def _find_transition_point_N(outer, inner, start_index, step):
         "ray_direction_xy": [ray_direction[0], ray_direction[1]],
         "ray_parameter": ray_parameter,
     }
+
+
+def _find_terminal_transition_point(polygon, center, start_index, step):
+    """Find a final boundary point by extending layer-edge rays from center.
+
+    The first candidate uses the same corresponding edge at the final layer's
+    start vertex as `_find_transition_point_N`. Alternatives follow the same
+    CCW edge order when the first candidate would make a turn too sharp for
+    the route tracker.
+    """
+    vertex_count = len(polygon)
+    rejected_turns = []
+    for offset in range(vertex_count):
+        reference_index = (start_index + offset * step) % vertex_count
+        next_index = (reference_index + step) % vertex_count
+        reference = polygon[reference_index]
+        next_vertex = polygon[next_index]
+        ray_direction = (
+            reference[0] - next_vertex[0],
+            reference[1] - next_vertex[1],
+        )
+        hit = _first_ray_polygon_intersection(center, ray_direction, polygon)
+        if hit is None:
+            continue
+        point, _ray_parameter, boundary_edge_index, edge_fraction = hit
+        if _distance(point, polygon[start_index]) <= _EPSILON_M:
+            continue
+        boundary_points = _boundary_arc_to_point(
+            polygon, start_index, step, point
+        )
+        if len(boundary_points) < 2:
+            continue
+        incoming = (
+            point[0] - boundary_points[-2][0],
+            point[1] - boundary_points[-2][1],
+        )
+        into_center = (center[0] - point[0], center[1] - point[1])
+        incoming_length = math.hypot(*incoming)
+        center_length = math.hypot(*into_center)
+        cosine = (
+            (incoming[0] * into_center[0] + incoming[1] * into_center[1])
+            / max(_EPSILON_M, incoming_length * center_length)
+        )
+        turn_angle = math.degrees(math.acos(max(-1.0, min(1.0, cosine))))
+        candidate = {
+            "N": point,
+            "reference_edge_index": reference_index,
+            "reference_next_vertex_index": next_index,
+            "boundary_edge_index": boundary_edge_index,
+            "boundary_edge_fraction": edge_fraction,
+            "ray_direction_xy": list(ray_direction),
+            "turn_angle_degrees": turn_angle,
+        }
+        if turn_angle <= _MAX_TRACKING_TURN_ANGLE_DEG:
+            return candidate
+        rejected_turns.append(turn_angle)
+
+    if rejected_turns:
+        smallest_turn = min(rejected_turns)
+        raise ValueError(
+            "Không tìm được điểm kết thúc lớp cuối có hướng vào trọng tâm "
+            f"trong giới hạn chuyển hướng {_MAX_TRACKING_TURN_ANGLE_DEG:.0f}° "
+            f"(góc tốt nhất {smallest_turn:.1f}°)."
+        )
+    raise ValueError(
+        "Không tìm được giao điểm tia từ trọng tâm với biên offset cuối."
+    )
+
+
+def _first_ray_polygon_intersection(ray_origin, ray_direction, polygon):
+    intersections = []
+    for edge_index, (edge_start, edge_end) in enumerate(_edges(polygon)):
+        hit = _ray_segment_intersection(
+            ray_origin, ray_direction, edge_start, edge_end
+        )
+        if hit is not None:
+            point, ray_parameter, edge_parameter = hit
+            intersections.append(
+                (ray_parameter, edge_index, edge_parameter, point)
+            )
+    if not intersections:
+        return None
+    ray_parameter, edge_index, edge_parameter, point = min(
+        intersections, key=lambda item: item[0]
+    )
+    return point, ray_parameter, edge_index, edge_parameter
 
 
 def _ray_segment_intersection(ray_origin, ray_direction, segment_start, segment_end):

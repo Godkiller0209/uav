@@ -487,7 +487,8 @@ class MapBridge(QObject):
             f"{len(trajectory['layers'])} lớp offset, "
             f"{len(trajectory['segments'])} đoạn thẳng, "
             f"dài {trajectory['path_length_m']:.1f} m, "
-            f"chiều {trajectory['orientation']}. Chưa làm mượt. "
+            f"chiều {trajectory['orientation']}; đoạn cuối vào trọng tâm lớp offset trong cùng. "
+            "Chưa làm mượt. "
             "Đã lưu vào data/polygonal_spiral_trajectories.json."
         )
 
@@ -519,6 +520,11 @@ class MapBridge(QObject):
             f"Đã nạp và kiểm tra quỹ đạo cho {adapted.area_name}: "
             f"{len(adapted.segments)} đoạn liên tục, "
             f"{trajectory['path_length_m']:.1f} m."
+            + (
+                " Đoạn cuối đã vào trọng tâm lớp offset cuối."
+                if adapted.segments[-1].kind == "terminal_transition"
+                else " Tuyến cũ chưa có đoạn vào trọng tâm; hãy tạo lại để dùng chức năng mới."
+            )
         )
 
     @staticmethod

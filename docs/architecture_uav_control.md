@@ -163,8 +163,16 @@ chính:
   `start_point`.
 - `layers`: mỗi lớp có index, vertices `{x_m, y_m, lat, lon}` và diện tích.
 - `segments`: danh sách có thứ tự. Segment chứa index, `type` là
-  `boundary_scan` hoặc `transition`, layer index, start/end GPS và XY,
-  line parameterization, `uav_relative_geometry`, tangent và `length_m`.
+  `boundary_scan`, `transition` hoặc `terminal_transition`, layer index,
+  start/end GPS và XY, line parameterization, `uav_relative_geometry`, tangent
+  và `length_m`.
+- Lớp offset cuối được quét theo cung mở từ điểm bắt đầu tới điểm `N_center`.
+  Segment cuối `terminal_transition` đi từ N trên biên lớp cuối tới
+  `terminal_center`, là trọng tâm diện tích tính bằng công thức shoelace trên
+  các đỉnh của lớp offset cuối. `terminal_transition_details` lưu cạnh tia
+  tham chiếu, giao điểm biên và góc đổi hướng. Các trường này không làm đổi
+  schema collection bên ngoài; route cũ không có chúng vẫn đọc/xem trước được,
+  nhưng Mission bridge yêu cầu tạo lại route trước khi Start.
 - `uav_relative_geometry.equation` giữ phương trình bậc nhất của từng đoạn
   trong frame UAV-relative: `y = m*x + b` với X=East/Y=North, hoặc `x = c`
   cho đoạn đứng. Đây là dữ liệu nguồn hiện tại và được giữ nguyên khi load.
@@ -174,8 +182,9 @@ chính:
 
 Phase 4 thêm `trajectory_planning.trajectory_adapter`: nó đọc record theo area
 ID từ store hiện tại, kiểm tra các biểu diễn GPS/local XY/UAV-relative và
-phương trình, rồi tạo `PathSegment` chỉ trong bộ nhớ. Đổi planner XY sang NED
-ngang theo `North=y`, `East=x`; `Down=0` biểu thị offset ngang, không phải
+phương trình, trọng tâm cuối, biên bắt đầu của đoạn vào tâm, rồi tạo
+`PathSegment` chỉ trong bộ nhớ. Đổi planner XY sang NED ngang theo
+`North=y`, `East=x`; `Down=0` biểu thị offset ngang, không phải
 cao độ tuyệt đối. Khi tích hợp điều khiển dọc 3D ở phase sau, target altitude
 lấy từ ô `Độ cao Takeoff` trên trang UAV (AGL); NED dọc phải được tính theo
 origin đang dùng. Store vẫn là
@@ -318,7 +327,7 @@ nhiệm rõ.
 | 5 · NCTEF offline | PathSegment Phase 4; input controller độc lập là điểm NED P/A/B | **Hoàn thành theo xác nhận người dùng:** `trajectory_tracking/{models,geometry,controllers,services}` cho hình học/NCTEF/service; `GUI/tracking_test_page.py`, `GUI/tracking_test_bridge.py`, `assets/tracking_test.html`/`tracking_test.js`; bảng hiển thị Q, t/n và vận tốc theo Cartesian; bản đồ hiển thị AB nét đứt, tangent/normal và V_d. Người dùng xác nhận tiêu chí GUI và tự động đều đạt. Chưa dùng PathSegment hay MAVSDK/Offboard. |
 | 6 · Offboard | MAVSDK connection/async loop có; Offboard service đã triển khai | **Tích hợp được người dùng xác nhận trong nghiệm thu Phase 7 trên SITL:** `drone/offboard_service.py`; `DroneClient` prestream/start/stop/watchdog trong loop hiện có. Setpoint kết hợp giữ Local NED Down và điều khiển N/E; giới hạn service hiện là 5.0 m/s để hỗ trợ `V_ref`, còn lệnh Offboard thủ công giới hạn 1.0 m/s; SITL/Fresh/local health/Armed/In-air gates. Không có kết quả kiểm tra standalone riêng. |
 | 7 · Một đoạn thẳng | Phase 5 NCTEF, Phase 6 Offboard, Phase 4 coordinate conversion | **Hoàn thành theo xác nhận người dùng trên PX4 SITL:** `DroneClient` chuyển A/B GPS sang local NED, chạy NCTEF feedback 10 Hz, endpoint capture/Stop và kiểm tra hướng A→B; `TrackingTestBridge` dùng chung DroneClient; `TrackingTestPage`, `UavPage`, `main_window.py` nối giao diện/setup/telemetry; `tracking_test.html`/`.js` có tab Setup/UAV, trạng thái, controls, Q/P–Q/vệt bay. Unit/mock tests không được chạy lại trong lượt triển khai; người dùng xác nhận nghiệm thu SITL, nhưng log chi tiết không được lưu. |
-| 8 · Multi-segment | Phase 7 bám một line; route Polygonal Spiral có ordered segments trong JSON và adapter Phase 4 | **Hoàn thành theo xác nhận người dùng trên SITL:** `GUI/map_mission_bridge.py`, `MapPage`/`main_window.py`, map HTML/JS; `DroneClient.start_route_tracking()` thêm chặng GPS hiện tại→điểm đầu tuyến khi cách hơn 1.5 m, rồi bám các đoạn JSON bằng NCTEF 10 Hz, endpoint 1.5 m trong hai mẫu, turn limit 150°, final Hold. Không còn cross-track cap 25 m. Chặng tiếp cận không ghi vào JSON. MissionPlan vẫn riêng. |
+| 8 · Multi-segment | Phase 7 bám một line; route Polygonal Spiral có ordered segments trong JSON và adapter Phase 4 | **Luồng gốc hoàn thành theo xác nhận người dùng trên SITL.** Bổ sung hiện tại: cung mở ở lớp cuối và một `terminal_transition` vào trọng tâm; adapter và Mission bridge xác thực/chặn route cũ chưa tái tạo. Phần bổ sung đang chờ kiểm thử SITL. `DroneClient.start_route_tracking()` bám ordered segments bằng NCTEF 10 Hz, endpoint 1.5 m trong hai mẫu, turn limit 150°, final Hold. MissionPlan vẫn riêng. |
 | 9 · Flight log/metrics | Route tracking NCTEF, MAVSDK telemetry, `GPSMap` navigation và SQLite-capable Python standard library | **Đã triển khai, chờ SITL:** `flight_logging/flight_database.py` sở hữu một DB `data/flight_logs.db`; `flight_logger.py` ghi queue/batch trên thread riêng; `performance_metrics.py` tính stats tăng dần; `GUI/performance_analysis_page.py` hiển thị tab/metrics/charts/delete. `drone/drone_client.py` ghi NED position, desired/actual NED velocity, speed, CTE, segment/progress/state và xử lý lifecycle RTH/landing. `GUI/main_window.py` gắn logger vào DroneClient hiện có. README ghi workflow; không tạo CSV per flight hoặc thay NCTEF. |
 | 10 · REAL readiness | Chưa có REAL-mode interlock/checklist | **Tạo/cập nhật** checklist trong `docs/` và README; chỉ làm sau khi SITL phases đạt acceptance. Không bật REAL mặc định và không tự takeoff. |
 

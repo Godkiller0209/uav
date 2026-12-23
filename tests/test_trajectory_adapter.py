@@ -36,6 +36,10 @@ class PolygonalSpiralAdapterTests(unittest.TestCase):
         self.assertEqual(adapted.horizontal_frame, "NED")
         self.assertIn("unspecified", adapted.vertical_reference)
         self.assertEqual(len(adapted.segments), len(self.trajectory["segments"]))
+        self.assertEqual(adapted.segments[-1].kind, "terminal_transition")
+        self.assertEqual(
+            self.trajectory["segments"][-1]["type"], "terminal_transition"
+        )
 
         source_segment = self.trajectory["segments"][0]
         adapted_segment = adapted.segments[0]

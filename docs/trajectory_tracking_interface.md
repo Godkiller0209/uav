@@ -104,7 +104,17 @@ NCTEF 10 Hz điều khiển segment hiện tại; endpoint được chấp nhậ
 1.5 m hoặc đã qua endpoint với cross-track không quá 1.5 m, đủ hai chu kỳ liên
 tiếp. Segment index chỉ tăng. Góc hướng giữa hai segment kế tiếp tối đa 150°.
 Không còn ngưỡng cross-track 25 m để chặn Start hoặc dừng phiên; các safety
-gate telemetry/SITL/Offboard vẫn giữ nguyên. Đoạn cuối kết thúc bằng Hold.
+gate telemetry/SITL/Offboard vẫn giữ nguyên.
+
+Phần bổ sung cho lớp offset cuối: thay vì quét khép kín, planner dừng cung tại
+điểm N tìm bằng tia theo cùng quy tắc hình học dùng cho điểm chuyển lớp. Tia
+tham chiếu được lấy từ cạnh lớp cuối và kéo từ trọng tâm ra biên. Sau đó planner
+thêm một `terminal_transition` thẳng từ N tới trọng tâm diện tích của polygon
+offset cuối. Adapter xác thực endpoint trọng tâm và điểm bắt đầu trên biên;
+Mission bridge đưa segment cuối vào cùng danh sách route nên NCTEF bám nó theo
+luật endpoint hiện có. Khi đến trọng tâm, route hoàn tất và PX4 được yêu cầu
+Hold. Tuyến được sinh trước thay đổi này vẫn xem trước được nhưng cần tạo lại ở
+tab Khu vực trước khi Start.
 
 Độ cao mục tiêu vẫn lấy đúng giá trị `UavPage.takeoff_altitude` (AGL), được chốt
 khi Start. `V_ref` tối đa là 5.0 m/s; Offboard thủ công vẫn giới hạn 1.0 m/s.
@@ -113,10 +123,10 @@ không tự Arm/Takeoff, không bay khi Mission API đang chạy, và chỉ mở
 sau khi operator xác nhận PX4 SITL. Giao diện chính dùng lại `UavPage` và một
 `DroneClient`/async loop duy nhất.
 
-**Trạng thái kiểm tra:** static checks Python/JavaScript/HTML và `git diff
---check` đã được ghi nhận khi triển khai. Người dùng hiện xác nhận đã kiểm thử
-Phase 8 trên PX4 SITL và phase đạt; chi tiết từng tiêu chí/kết quả đo không được
-lưu trong repository. Không có kết quả mới về unit/mock tests trong lần xác nhận.
+**Trạng thái kiểm tra:** với phần bổ sung này, `py_compile` và `git diff --check`
+đạt. Chưa chạy unit tests hoặc kiểm tra JavaScript parser; Node.js không có trong
+môi trường. Người dùng đã nghiệm thu luồng Phase 8 gốc trên PX4 SITL, nhưng phần
+bổ sung `terminal_transition` chưa có kết quả SITL và chưa được nghiệm thu.
 
 ## Flight logging và Performance Analysis · Phase 9
 

@@ -150,7 +150,7 @@ function loadMissionRoutePreview() {
                         dashArray: '8, 7'
                     }
                 ).bindTooltip(
-                    `${segment.kind === 'transition' ? 'Chuyển lớp' : 'Quét'} ${segment.index}`
+                    `${missionSegmentLabel(segment.kind)} ${segment.index}`
                     + `<br>${segment.equation}`
                 ).addTo(missionPreviewLayer);
             });
@@ -160,13 +160,25 @@ function loadMissionRoutePreview() {
     });
 }
 
+function missionSegmentLabel(kind) {
+    if (kind === 'terminal_transition') return 'Vào trọng tâm';
+    if (kind === 'transition') return 'Chuyển lớp';
+    return 'Quét';
+}
+
 function renderMissionRouteSummary(route = missionRouteData) {
     const summary = document.getElementById('mission-route-summary');
     if (route && route.is_valid) {
         const transitions = route.segments.filter(item => item.kind === 'transition').length;
+        const centerTerminal = route.segments.filter(
+            item => item.kind === 'terminal_transition'
+        ).length;
+        const centerWarning = route.has_center_terminal
+            ? '' : ' Tuyến cũ chưa có đoạn vào trọng tâm; hãy tạo lại ở tab Khu vực.';
         summary.textContent = `${route.area_name}: ${route.segment_count} đoạn thẳng, `
-            + `${transitions} đoạn chuyển, tổng ${route.path_length_m.toFixed(1)} m. `
-            + 'Độ cao mục tiêu lấy từ ô Takeoff trên trang UAV.';
+            + `${transitions} đoạn chuyển lớp, ${centerTerminal} đoạn vào trọng tâm, `
+            + `tổng ${route.path_length_m.toFixed(1)} m. `
+            + 'Độ cao mục tiêu lấy từ ô Takeoff trên trang UAV.' + centerWarning;
     } else if (route && route.error) {
         summary.textContent = route.error;
     } else {
@@ -365,7 +377,10 @@ function updateMissionControls() {
         );
     const state = String((missionTrackingState && missionTrackingState.state) || 'IDLE').toUpperCase();
     const fault = state === 'FAULT';
-    const routeReady = Boolean(missionRouteData && missionRouteData.is_valid);
+    const routeReady = Boolean(
+        missionRouteData && missionRouteData.is_valid
+        && missionRouteData.has_center_terminal === true
+    );
     const inputs = ['mission-v-ref', 'mission-k-e'];
     inputs.forEach(id => { document.getElementById(id).disabled = ['ACTIVE', 'STARTING', 'STOPPING'].includes(state); });
     document.getElementById('mission-start-tracking').disabled =
@@ -479,8 +494,10 @@ function renderPolygonalSpiral(trajectory) {
         const start = [segment.start.lat, segment.start.lon];
         const end = [segment.end.lat, segment.end.lon];
         const tooltipText = formatUavRelativeEquation(segment);
-        const segmentName = segment.type === 'transition'
-            ? 'Đường chuyển lớp' : 'Đường quét cạnh';
+        const segmentName = segment.type === 'terminal_transition'
+            ? 'Đường vào trọng tâm'
+            : segment.type === 'transition'
+                ? 'Đường chuyển lớp' : 'Đường quét cạnh';
         L.polyline([start, end], {
             color: REFERENCE_TRAJECTORY_COLOR,
             weight: 2.5,
@@ -493,11 +510,15 @@ function renderPolygonalSpiral(trajectory) {
     const transitionCount = trajectory.segments.filter(
         segment => segment.type === 'transition'
     ).length;
+    const centerTerminalCount = trajectory.segments.filter(
+        segment => segment.type === 'terminal_transition'
+    ).length;
     showMessage(
         `Xoắn ốc đa giác · ${trajectory.area_name}: `
         + `${Math.max(0, trajectory.layers.length - 1)} lớp offset, `
         + `${trajectory.segments.length} đoạn thẳng, `
         + `${transitionCount} đoạn chuyển lớp, `
+        + `${centerTerminalCount} đoạn vào trọng tâm, `
         + `dài ${trajectory.path_length_m.toFixed(1)} m, `
         + `chiều ${trajectory.orientation}. Quỹ đạo bậc 1, chưa làm mượt.`
     );

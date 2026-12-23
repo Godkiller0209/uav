@@ -41,6 +41,9 @@ luồng Mission cũ được giữ lại để tiếp tục dùng.
 - Phase 8 **hoàn thành theo xác nhận người dùng trên PX4 SITL**: tab Mission trên
   bản đồ chính bám toàn tuyến Polygonal Spiral nhiều segment, có chặng tiếp cận,
   Pause/Resume/Stop và kết thúc bằng Hold. Không có log kết quả từng lượt trong repo.
+- Bổ sung hiện tại cho tuyến Polygonal Spiral: cung quét lớp offset cuối dừng
+  trước khi khép kín, sau đó có segment bậc nhất vào trọng tâm lớp cuối. Code đã
+  triển khai; phần bổ sung này cần được kiểm tra lại trên PX4 SITL.
 - Phase 9 đã được nối vào luồng bám tuyến trang Bản đồ: ghi samples/events vào
   một SQLite `data/flight_logs.db`, có trang Performance Analysis và metrics
   trực tiếp. Code đã triển khai; chưa được xác nhận bằng lượt SITL Phase 9.
@@ -85,11 +88,14 @@ trong. Điểm A là đỉnh vòng offset ngoài cùng gần vị trí UAV nhấ
 dùng cùng chỉ số đỉnh, lần lượt được gọi là A, A1, A2, ... Với mỗi vòng trong,
 lấy cạnh rời A theo hướng CCW và kéo dài ngược qua A theo hướng CW; giao điểm N
 với biên vòng ngoài xác định điểm kết thúc cung quét. Tuyến đi CCW từ A tới N,
-rồi nối N tới A1 bằng đoạn xanh. Vòng trong cùng bay trọn một vòng và kết thúc
-tại điểm bắt đầu.
+rồi nối N tới A1 bằng segment chuyển lớp. Trên lớp offset cuối, thuật toán dùng
+cùng quy tắc tia/biên để chọn điểm `N_center`, dừng cung quét trước khi khép
+vòng, rồi thêm một segment thẳng từ `N_center` tới trọng tâm diện tích của lớp
+offset cuối. Segment `terminal_transition` được lưu trong tuyến và UAV bám như
+các segment khác; endpoint cuối là trọng tâm polygon offset trong cùng.
 
-Kết quả hiện là quỹ đạo bậc nhất gồm các đoạn thẳng, có nhãn đoạn quét/chuyển
-tiếp, chỉ số lớp, tọa độ XY/GPS, phương trình tham số và tangent. Chưa làm
+Kết quả hiện là quỹ đạo bậc nhất gồm các đoạn quét, chuyển lớp và đoạn vào
+trọng tâm, có chỉ số lớp, tọa độ XY/GPS, phương trình tham số và tangent. Chưa làm
 mượt. `data/polygonal_spiral_trajectories.json` lưu kết quả
 theo ID khu vực; thêm/xóa khu vực sẽ đồng bộ record, còn thay hình học sẽ xóa
 quỹ đạo cũ của khu vực đó.
@@ -322,7 +328,10 @@ theo từng lượt không được lưu trong repository.
 1. Khởi động PX4 SITL/Gazebo theo phần bắt đầu nhanh. Mở GUI, vào **Bản đồ** và
    chọn khu vực có Polygonal Spiral đã lưu. Nếu chưa có tuyến, tạo và lưu tuyến
    ở tab **Khu vực**.
-2. Mở tab **Mission** và kiểm tra đúng khu vực, số segment và tổng chiều dài.
+2. Mở tab **Khu vực**, tạo và lưu lại Polygonal Spiral để JSON có đoạn cuối
+   `terminal_transition` vào trọng tâm. Sau đó mở tab **Mission** và kiểm tra
+   đúng khu vực, số segment, có một đoạn vào trọng tâm và tổng chiều dài. Tuyến
+   cũ vẫn xem trước được nhưng Start sẽ yêu cầu tạo lại.
    Kết nối PX4 SITL, đợi telemetry Fresh/local position OK rồi bật xác nhận SITL.
    Nếu PX4 báo lỗi preflight hoặc failsafe, không Arm/Takeoff.
 3. Arm và Takeoff thủ công từ tab Mission hoặc trang UAV. Độ cao mục tiêu bám
@@ -332,9 +341,11 @@ theo từng lượt không được lưu trong repository.
    sau đó bám lần lượt các segment đã lưu. Chặng tiếp cận chỉ tồn tại trong
    lượt chạy, không sửa JSON.
 5. Theo dõi mode `OFFBOARD`, segment hiện tại, `e_ct`, khoảng cách tới đầu mút
-   và độ cao. Quỹ đạo tham chiếu là nét đứt màu Amber; vệt GPS thực tế là nét
-   liền màu Emerald; marker UAV màu Cyan có vòng pulse. Không có đường highlight
-   riêng cho chặng tiếp cận hoặc segment đang bám.
+   và độ cao. Ở lớp offset cuối, UAV phải quét cung mở rồi bám segment cuối từ
+   điểm N vào trọng tâm polygon offset trong cùng. Quỹ đạo tham chiếu là nét
+   đứt màu Amber; vệt GPS thực tế là nét liền màu Emerald; marker UAV màu Cyan
+   có vòng pulse. Không có đường highlight riêng cho chặng tiếp cận hoặc segment
+   đang bám.
 6. Dùng **Pause · Hold**, **Resume** và **Stop · Hold** để kiểm tra điều khiển
    phiên. Khi tới cuối tuyến, trạng thái bám phải hoàn tất và PX4 chuyển `HOLD`.
 

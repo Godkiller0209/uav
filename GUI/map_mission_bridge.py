@@ -151,6 +151,10 @@ class MapMissionBridge(QObject):
                 "area_name": adapted.area_name,
                 "segment_count": len(segments),
                 "path_length_m": sum(item["length_m"] for item in segments),
+                "has_center_terminal": (
+                    bool(adapted.segments)
+                    and adapted.segments[-1].kind == "terminal_transition"
+                ),
                 "segments": segments,
             }, allow_nan=False)
         except (OSError, TypeError, ValueError, KeyError) as error:
@@ -170,6 +174,12 @@ class MapMissionBridge(QObject):
             if not math.isfinite(gain) or gain < 0.0:
                 raise ValueError("k_e phải là số hữu hạn không âm.")
             trajectory, adapted = self._load_adapted_route(area_id)
+            if (not adapted.segments
+                    or adapted.segments[-1].kind != "terminal_transition"):
+                raise ValueError(
+                    "Tuyến đã lưu chưa có đoạn cuối vào trọng tâm polygon offset. "
+                    "Hãy tạo lại Polygonal Spiral ở tab Khu vực rồi thử lại."
+                )
             route_segments = [{
                 "area_id": adapted.area_id,
                 "kind": item.kind,

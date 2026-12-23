@@ -141,6 +141,39 @@ def adapt_polygonal_spiral(trajectory, expected_area_id=None):
     segments = trajectory.get("segments")
     if not isinstance(segments, list) or not segments:
         raise ValueError("Quỹ đạo không có segment để bám theo.")
+    terminal_indices = [
+        index for index, segment in enumerate(segments)
+        if isinstance(segment, dict)
+        and segment.get("type") == "terminal_transition"
+    ]
+    terminal_center = None
+    if terminal_indices:
+        if len(terminal_indices) != 1 or terminal_indices[0] != len(segments) - 1:
+            raise ValueError(
+                "Đoạn terminal_transition phải xuất hiện đúng một lần ở cuối tuyến."
+            )
+        terminal_center = _trajectory_point(
+            trajectory.get("terminal_center"), len(segments), "terminal_center"
+        )
+        _validate_gps_matches_local(
+            terminal_center, local_origin, len(segments), "terminal_center"
+        )
+        final_layer_vertices = [
+            _trajectory_point(vertex, len(layers), f"vertex {index + 1}")
+            for index, vertex in enumerate(layers[-1]["vertices"])
+        ]
+        expected_center = _polygon_centroid_xy(final_layer_vertices)
+        _require_pair_close(
+            (terminal_center["x_m"], terminal_center["y_m"]),
+            expected_center,
+            _POSITION_TOLERANCE_M,
+            "terminal_center không phải trọng tâm của lớp offset cuối.",
+        )
+    elif (trajectory.get("terminal_center") is not None
+            or trajectory.get("terminal_transition_details") is not None):
+        raise ValueError(
+            "Metadata đoạn vào tâm không khớp danh sách segments."
+        )
 
     trajectory_start_point = _trajectory_point(
         trajectory.get("start_point"), 1, "start_point"
@@ -161,7 +194,9 @@ def adapt_polygonal_spiral(trajectory, expected_area_id=None):
                 f"Thứ tự segment sai: vị trí {expected_index} có index {index}."
             )
         kind = segment.get("type")
-        if kind not in {"boundary_scan", "transition"}:
+        if kind not in {
+            "boundary_scan", "transition", "terminal_transition"
+        }:
             raise ValueError(f"Segment {index} có type không hỗ trợ.")
         layer_index = _integer(
             segment.get("layer_index"), f"segment {index} layer_index", minimum=0
@@ -173,6 +208,34 @@ def adapt_polygonal_spiral(trajectory, expected_area_id=None):
         end_point = _trajectory_point(segment.get("end"), index, "end")
         _validate_gps_matches_local(start_point, local_origin, index, "start")
         _validate_gps_matches_local(end_point, local_origin, index, "end")
+        if kind == "terminal_transition":
+            if layer_index != len(layers) - 1:
+                raise ValueError(
+                    f"Segment {index} terminal_transition không thuộc lớp cuối."
+                )
+            _require_pair_close(
+                (end_point["x_m"], end_point["y_m"]),
+                (terminal_center["x_m"], terminal_center["y_m"]),
+                _POSITION_TOLERANCE_M,
+                f"Segment {index} không kết thúc tại trọng tâm lớp cuối.",
+            )
+            final_vertices = [
+                (vertex["x_m"], vertex["y_m"])
+                for vertex in final_layer_vertices
+            ]
+            if not _point_on_polygon_boundary(
+                    (start_point["x_m"], start_point["y_m"]),
+                    final_vertices):
+                raise ValueError(
+                    f"Segment {index} không bắt đầu trên biên offset cuối."
+                )
+            start_vertex = final_vertices[start_vertex_index]
+            if math.dist(
+                    (start_point["x_m"], start_point["y_m"]), start_vertex
+            ) <= _POSITION_TOLERANCE_M:
+                raise ValueError(
+                    "Lớp offset cuối vẫn khép kín về điểm bắt đầu trước khi vào tâm."
+                )
 
         dx = end_point["x_m"] - start_point["x_m"]
         dy = end_point["y_m"] - start_point["y_m"]
@@ -293,6 +356,46 @@ def adapt_polygonal_spiral(trajectory, expected_area_id=None):
         vertical_reference="unspecified; horizontal path only",
         segments=tuple(path_segments),
     )
+
+
+def _polygon_centroid_xy(vertices):
+    cross_sum = 0.0
+    centroid_x_sum = 0.0
+    centroid_y_sum = 0.0
+    for start, end in zip(vertices, vertices[1:] + vertices[:1]):
+        cross = start["x_m"] * end["y_m"] - end["x_m"] * start["y_m"]
+        cross_sum += cross
+        centroid_x_sum += (start["x_m"] + end["x_m"]) * cross
+        centroid_y_sum += (start["y_m"] + end["y_m"]) * cross
+    if abs(cross_sum) <= _GEOMETRY_TOLERANCE_M:
+        raise ValueError("Không tính được trọng tâm của lớp offset cuối.")
+    return (
+        centroid_x_sum / (3.0 * cross_sum),
+        centroid_y_sum / (3.0 * cross_sum),
+    )
+
+
+def _point_on_polygon_boundary(point, vertices):
+    for start, end in zip(vertices, vertices[1:] + vertices[:1]):
+        dx = end[0] - start[0]
+        dy = end[1] - start[1]
+        length_squared = dx * dx + dy * dy
+        if length_squared <= _GEOMETRY_TOLERANCE_M ** 2:
+            distance = math.dist(point, start)
+        else:
+            fraction = max(0.0, min(
+                1.0,
+                ((point[0] - start[0]) * dx
+                 + (point[1] - start[1]) * dy) / length_squared,
+            ))
+            closest = (
+                start[0] + fraction * dx,
+                start[1] + fraction * dy,
+            )
+            distance = math.dist(point, closest)
+        if distance <= _POSITION_TOLERANCE_M:
+            return True
+    return False
 
 
 def _validate_parameterization(value, origin, direction, index, label):

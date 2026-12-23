@@ -91,7 +91,7 @@ class PolygonalSpiralTests(unittest.TestCase):
         ))
         self.assertEqual(
             result["traversal_model"],
-            "homologous_vertices_with_N_links",
+            "homologous_vertices_with_N_links_and_center_terminal",
         )
 
     def test_layer_starts_match_and_N_is_ray_intersection(self):
@@ -225,19 +225,34 @@ class PolygonalSpiralTests(unittest.TestCase):
 
         inner_layer_index = len(layers) - 1
         inner_scan = scan_segments[inner_layer_index]
-        self.assertEqual(len(inner_scan), len(layers[inner_layer_index]["vertices"]))
+        terminal_segments = [
+            segment for segment in result["segments"]
+            if segment["type"] == "terminal_transition"
+        ]
+        self.assertEqual(len(terminal_segments), 1)
+        terminal = terminal_segments[0]
+        self.assertEqual(result["segments"][-1], terminal)
         self.assertAlmostEqual(
-            inner_scan[-1]["end"]["x_m"],
-            layer_starts[inner_layer_index]["point"]["x_m"],
+            inner_scan[-1]["end"]["x_m"], terminal["start"]["x_m"]
         )
         self.assertAlmostEqual(
-            inner_scan[-1]["end"]["y_m"],
-            layer_starts[inner_layer_index]["point"]["y_m"],
+            inner_scan[-1]["end"]["y_m"], terminal["start"]["y_m"]
         )
-        self.assertFalse(any(
-            segment["type"] == "terminal_transition"
-            for segment in result["segments"]
-        ))
+        self.assertGreater(
+            math.hypot(
+                terminal["start"]["x_m"]
+                - layer_starts[inner_layer_index]["point"]["x_m"],
+                terminal["start"]["y_m"]
+                - layer_starts[inner_layer_index]["point"]["y_m"],
+            ),
+            1e-5,
+        )
+        self.assertAlmostEqual(
+            terminal["end"]["x_m"], result["terminal_center"]["x_m"]
+        )
+        self.assertAlmostEqual(
+            terminal["end"]["y_m"], result["terminal_center"]["y_m"]
+        )
 
         labels = {item["label"] for item in result["key_points"]}
         self.assertIn("A", labels)

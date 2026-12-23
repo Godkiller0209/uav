@@ -11,9 +11,11 @@ Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinea
 - Phase 3: hoàn thành theo xác nhận của người dùng: SITL GPS/NED/Fresh/source, Disconnect/source reset, reconnect và 11 coordinate tests đều đạt. PX4 vẫn báo `Yaw estimate error`; chưa kiểm thử bay và không Arm/Takeoff khi cảnh báo còn.
 - Phase 4: hoàn thành theo xác nhận của người dùng sau khi kiểm tra GUI; adapter/validator nạp tuyến Polygonal Spiral theo area và giữ nguyên phương trình bậc nhất trong JSON hiện tại.
 - Phase 5: HOÀN THÀNH theo xác nhận người dùng. NCTEF 2D offline cho một đường thẳng; Q/P/A/B hiển thị theo Descartes gốc O, t/n và vận tốc hiển thị `(x,y)=(East,North)`. Bản đồ vẽ AB đỏ nét đứt, t xanh dương, n xanh lá và V_d tím; luật NCTEF giữ nguyên. Người dùng xác nhận toàn bộ tiêu chí kiểm thử GUI và tự động đạt. Bộ 80 tests đã đạt trước cập nhật giao diện gần nhất; phiên này không chạy lại tests.
-- Phase 6: đã triển khai MAVSDK Offboard velocity và giao diện kiểm thử trên trang Test NCTEF; kiểm tra cú pháp Python/JS đạt. Chưa chạy unit/mock tests hoặc SITL trong phiên triển khai. Chờ người dùng kiểm tra trên PX4 SITL.
-- Phase 7–10: chưa bắt đầu.
-- Lần kiểm tra gần nhất: người dùng xác nhận Phase 5 đạt. Phase 6 chỉ kiểm thử trên PX4 SITL; không bay UAV thật. PX4 yaw preflight warning tiếp tục được theo dõi riêng.
+- Phase 6: Offboard đã được nghiệm thu trong luồng bám Phase 7 theo xác nhận SITL của người dùng; chưa có kiểm tra standalone riêng.
+- Phase 7: hoàn thành theo xác nhận của người dùng trên PX4 SITL; NCTEF bám một đoạn bằng telemetry và Offboard.
+- Phase 8: luồng bám nhiều segment hoàn thành theo xác nhận SITL. Phần bổ sung hiện tại cho đoạn cuối vào trọng tâm polygon offset đã triển khai nhưng chưa nghiệm thu SITL.
+- Phase 9: flight logging SQLite, metrics và trang Performance đã triển khai; đang chờ người dùng kiểm thử SITL.
+- Phase 10: chưa bắt đầu. PX4 từng báo `Yaw estimate error`; luôn xem trạng thái preflight/failsafe trước mỗi lượt và không Arm/Takeoff nếu cảnh báo còn. Không thử UAV thật.
 
 ## Kiến trúc đang có
 
@@ -22,8 +24,8 @@ Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinea
 - coverage_path_planning giữ Zigzag waypoint; mission/mission_service.py đọc data/waypoints.json và tạo MAVSDK MissionPlan.
 - trajectory_planning giữ Archimedean Spiral và Polygonal Inward Spiral. Giữ hai planner tách biệt.
 - drone/drone_client.py quản lý MAVSDK trong QThread và asyncio loop riêng. drone/vehicle_state.py chuẩn hóa telemetry cho GUI.
-- Planner Spiral dùng local XY: X=East, Y=North. Telemetry MAVSDK local position dùng NED: North, East, Down. `trajectory_planning/coordinate_transform.py` đổi các hệ này; adapter Phase 4 đổi XY sang N/E ngang; Phase 5 có controller NCTEF offline cho một line, chưa bám tuyến đa đoạn hay telemetry.
-- Mission waypoint là chức năng riêng; preview Spiral hiện không phải MissionPlan và chưa chạy bằng Offboard.
+- Planner Spiral dùng local XY: X=East, Y=North. Telemetry MAVSDK local position dùng NED: North, East, Down. `trajectory_planning/coordinate_transform.py` đổi các hệ này; adapter Phase 4 đổi XY sang N/E ngang; NCTEF offline Phase 5 được dùng lại để bám tuyến qua Offboard ở Phase 7/8.
+- `GUI.map_mission_bridge.MapMissionBridge` nạp và kiểm tra Polygonal Spiral theo area rồi dùng lại `UavPage`/`DroneClient` hiện có. Mission waypoint vẫn là chức năng riêng; tuyến Spiral không được đổi thành MissionPlan.
 
 ## Cách làm
 
@@ -118,9 +120,11 @@ Giao diện nằm trong trang **Test NCTEF**: nút **Test Offboard** chuyển pa
 
 ### Phase 8 — Bám nhiều đoạn
 
-**Codex:** tính along-track s=(p-A)·t; chỉ chuyển đoạn khi đã qua ngưỡng cuối và đủ gần endpoint; thêm hysteresis, kiểm tra góc chuyển và xử lý segment cuối. Dừng và báo lỗi nếu lệch quá ngưỡng hoặc đoạn kế tiếp không an toàn.
+**Đã hoàn thành theo xác nhận người dùng trên PX4 SITL:** tab Mission bám lần lượt các đoạn Polygonal Spiral đã lưu, có chặng tiếp cận, NCTEF, Pause/Resume/Stop và kết thúc bằng Hold. Không tự Arm/Takeoff; chỉ chạy khi SITL, telemetry và health đạt.
 
-**Bạn kiểm thử:** chạy tuyến nhiều đoạn trên SITL; xác nhận segment không nhảy/đảo qua lại, kết thúc có Hold/Loiter theo policy, Stop và failsafe hoạt động.
+**Bổ sung hiện tại, chưa nghiệm thu SITL:** lớp offset cuối được quét theo một cung mở, dừng ở điểm N tìm bằng tia trên cùng quy tắc hình học chuyển lớp, rồi thêm segment bậc nhất `terminal_transition` từ N tới trọng tâm diện tích của polygon offset cuối. Segment được lưu trong trajectory JSON và đưa vào tracker như các đoạn khác. Adapter xác thực trọng tâm, điểm đầu nằm trên biên cuối và segment này chỉ xuất hiện đúng một lần ở cuối. Tuyến JSON cũ vẫn xem trước được nhưng không thể Start cho tới khi tạo lại tuyến trong tab Khu vực.
+
+**Bạn kiểm thử phần bổ sung:** tạo lại Polygonal Spiral, xác nhận lớp cuối không khép kín, có đúng một đoạn nét đứt từ N vào trọng tâm lớp offset trong cùng và endpoint cuối ở trọng tâm. Trên PX4 SITL, chạy tuyến tốc độ thấp; xác nhận UAV bám đoạn cuối, hoàn tất rồi chuyển sang `HOLD`. Không Arm/Takeoff nếu PX4 báo preflight/failsafe; không thử UAV thật.
 
 ### Phase 9 — GUI, log và metrics
 
