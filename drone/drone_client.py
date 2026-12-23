@@ -375,7 +375,7 @@ class DroneClient(QThread):
             self._line_tracking_session = None
             self._line_tracking_task = None
             self._publish_line_tracking_state(
-                "IDLE", "Đã kết nối; hãy xác nhận SITL và thiết lập đoạn AB."
+                "IDLE", "Đã kết nối; xác nhận PX4 SITL trước khi bắt đầu lượt bám."
             )
             self._connected = True
             self._disconnect_reported = False

@@ -36,6 +36,10 @@ let missionRouteData = null;
 let missionTrackedRouteData = null;
 let missionTrackingState = { state: 'IDLE', message: 'Chọn khu vực có tuyến Polygonal Spiral đã lưu.' };
 let missionTelemetry = { connected: false, telemetry_stale: true };
+let missionActionFeedback = null;
+
+const REFERENCE_TRAJECTORY_COLOR = '#F59E0B';
+const ACTUAL_UAV_TRACK_COLOR = '#10B981';
 
 const savedAreaLayer = L.layerGroup().addTo(map);
 const draftLayer = L.layerGroup().addTo(map);
@@ -48,7 +52,6 @@ const missionWaypointLayer = L.layerGroup().addTo(map);
 const liveTrackLayer = L.layerGroup().addTo(map);
 const liveUavLayer = L.layerGroup().addTo(map);
 const missionPreviewLayer = L.layerGroup().addTo(map);
-const missionActiveSegmentLayer = L.layerGroup().addTo(map);
 
 const countLabel = document.getElementById('area-count');
 const areaList = document.getElementById('area-list');
@@ -60,8 +63,7 @@ const TRAJECTORY_DISPLAY_LAYERS = [
     polygonalSpiralLayer,
     missionRouteLayer,
     missionWaypointLayer,
-    missionPreviewLayer,
-    missionActiveSegmentLayer
+    missionPreviewLayer
 ];
 
 function setLayerGroupVisibility(layerGroup, visible) {
@@ -122,7 +124,6 @@ function loadMissionRoutePreview() {
         return;
     }
     missionPreviewLayer.clearLayers();
-    missionActiveSegmentLayer.clearLayers();
     missionRouteData = null;
     if (!missionBridge || !selectedAreaId) {
         renderMissionRouteSummary();
@@ -140,10 +141,14 @@ function loadMissionRoutePreview() {
         missionRouteData = route.is_valid ? route : null;
         if (missionRouteData) {
             missionRouteData.segments.forEach(segment => {
-                const color = segment.kind === 'transition' ? '#1565c0' : '#d32f2f';
                 L.polyline(
                     [[segment.start.lat, segment.start.lon], [segment.end.lat, segment.end.lon]],
-                    { color, weight: 3, opacity: 0.7, dashArray: '8, 7' }
+                    {
+                        color: REFERENCE_TRAJECTORY_COLOR,
+                        weight: 3,
+                        opacity: 0.9,
+                        dashArray: '8, 7'
+                    }
                 ).bindTooltip(
                     `${segment.kind === 'transition' ? 'Chuyển lớp' : 'Quét'} ${segment.index}`
                     + `<br>${segment.equation}`
@@ -174,7 +179,6 @@ function renderMissionRouteSummary(route = missionRouteData) {
 
 function renderMissionTrackingState(state) {
     missionTrackingState = state || { state: 'IDLE', message: 'Chưa chạy lượt bám.' };
-    const errorPanel = document.getElementById('mission-error');
     const progress = document.getElementById('mission-tracking-progress');
     const stateName = String(missionTrackingState.state || 'IDLE').toUpperCase();
     if (missionTrackedRouteData
@@ -182,35 +186,7 @@ function renderMissionTrackingState(state) {
         missionTrackedRouteData = null;
         loadMissionRoutePreview();
     }
-    let severity = stateName === 'FAULT' || stateName === 'ERROR'
-        ? 'critical'
-        : ['FAILED', 'DISCONNECTED', 'CRITICAL', 'ALERT', 'EMERGENCY'].includes(stateName)
-            ? 'error'
-            : ['WARNING', 'PAUSED', 'STOPPING'].includes(stateName)
-                ? 'warning'
-                : ['ACTIVE', 'COMPLETED'].includes(stateName) ? 'info' : 'warning';
-    let statusMessage = missionTrackingState.message || stateName;
-    const telemetry = liveUavTelemetry || {};
-    const px4Severity = String(telemetry.px4_status_severity || '').toUpperCase();
-    const px4Text = telemetry.px4_status_text;
-    const px4Levels = {
-        INFO: 0, DEBUG: 0, NOTICE: 1, WARNING: 1, ERROR: 2,
-        CRITICAL: 3, ALERT: 3, EMERGENCY: 3
-    };
-    const trackingLevels = { info: 0, warning: 1, error: 2, critical: 3 };
-    const px4Level = Object.prototype.hasOwnProperty.call(px4Levels, px4Severity)
-        ? px4Levels[px4Severity] : -1;
-    const trackingLevel = Object.prototype.hasOwnProperty.call(trackingLevels, severity)
-        ? trackingLevels[severity] : 0;
-    if (px4Text && px4Level > 0
-            && (px4Level > trackingLevel
-                || (px4Level === trackingLevel
-                    && !['FAILED', 'FAULT'].includes(stateName)))) {
-        severity = px4Level >= 3 ? 'critical' : px4Level >= 2 ? 'error' : 'warning';
-        statusMessage = `PX4 ${px4Severity}: ${px4Text}`;
-    }
-    errorPanel.className = `severity-${severity}`;
-    errorPanel.textContent = statusMessage;
+    renderMissionReadinessStatus();
 
     if (missionTrackingState.segment_count) {
         const index = Number(missionTrackingState.segment_index || 1);
@@ -230,55 +206,102 @@ function renderMissionTrackingState(state) {
                 ? ` · ${missionTrackingState.segment_type}` : '')
             + (Number.isFinite(crossTrack) ? ` · e_ct ${crossTrack.toFixed(2)} m` : '')
             + (Number.isFinite(distance) ? ` · tới đầu mút ${distance.toFixed(1)} m` : '');
-        if (['STARTING', 'ACTIVE', 'PAUSED', 'STOPPING'].includes(stateName)) {
-            renderActiveRouteSegment(missionTrackingState);
-        } else {
-            missionActiveSegmentLayer.clearLayers();
-        }
     } else {
-        progress.textContent = missionTrackingState.message || 'Chưa chạy lượt bám.';
-        if (['IDLE', 'STOPPED', 'COMPLETED', 'FAILED', 'FAULT'].includes(stateName)) {
-            missionActiveSegmentLayer.clearLayers();
+        if (stateName === 'IDLE') {
+            progress.textContent = 'Chưa bắt đầu bám quỹ đạo Polygonal Spiral.';
+        } else if (stateName === 'STOPPED') {
+            progress.textContent = 'Lượt bám quỹ đạo Polygonal Spiral đã dừng theo yêu cầu.';
+        } else if (stateName === 'COMPLETED') {
+            progress.textContent = 'Đã hoàn tất bám quỹ đạo Polygonal Spiral.';
+        } else {
+            progress.textContent = missionTrackingState.message || 'Chưa chạy lượt bám quỹ đạo.';
         }
     }
     updateMissionControls();
 }
 
-function renderActiveRouteSegment(trackingState) {
-    missionActiveSegmentLayer.clearLayers();
-    if (trackingState.segment_type === 'approach') {
-        const start = trackingState.segment_start_gps;
-        const end = trackingState.segment_end_gps;
-        if (!start || !end
-                || !Number.isFinite(Number(start.lat))
-                || !Number.isFinite(Number(start.lon))
-                || !Number.isFinite(Number(end.lat))
-                || !Number.isFinite(Number(end.lon))) return;
-        L.polyline(
-            [[Number(start.lat), Number(start.lon)],
-                [Number(end.lat), Number(end.lon)]],
-            { color: '#ffca28', weight: 7, opacity: 0.95, dashArray: '10, 7' }
-        ).bindTooltip('Đang tiếp cận điểm đầu tuyến').addTo(missionActiveSegmentLayer);
-        return;
+function renderMissionReadinessStatus() {
+    const panel = document.getElementById('mission-error');
+    const telemetry = missionTelemetry || {};
+    const trackingState = String(
+        (missionTrackingState && missionTrackingState.state) || 'IDLE'
+    ).toUpperCase();
+    const connected = telemetry.connected === true;
+    const fresh = connected && telemetry.telemetry_stale === false;
+    const authorized = telemetry.sitl_control_authorized === true;
+    const px4Severity = String(telemetry.px4_status_severity || '').toUpperCase();
+    const px4Text = String(telemetry.px4_status_text || '').trim();
+    const px4Levels = {
+        INFO: 0, DEBUG: 0, NOTICE: 1, WARNING: 1, ERROR: 2,
+        CRITICAL: 3, ALERT: 3, EMERGENCY: 3
+    };
+    const px4Level = Object.prototype.hasOwnProperty.call(px4Levels, px4Severity)
+        ? px4Levels[px4Severity] : -1;
+    const gpsFix = String(telemetry.gps_fix || '').toUpperCase();
+    const gpsUnavailable = !gpsFix
+        || ['NO_GPS', 'NO_FIX', 'UNKNOWN', 'NONE'].includes(gpsFix);
+    let severity = 'info';
+    let message;
+
+    if (!connected) {
+        severity = 'warning';
+        message = 'Chưa kết nối UAV.';
+    } else if (!fresh) {
+        severity = 'error';
+        message = 'Telemetry stale; chưa thể đánh giá độ sẵn sàng bay.';
+    } else if (px4Level >= 3 && px4Text) {
+        severity = 'critical';
+        message = `PX4 ${px4Severity}: ${px4Text}`;
+    } else if (trackingState === 'FAULT') {
+        severity = 'critical';
+        message = missionTrackingState.message || 'Lỗi nghiêm trọng khi bám quỹ đạo.';
+    } else if (px4Level >= 2 && px4Text) {
+        severity = 'error';
+        message = `PX4 ${px4Severity}: ${px4Text}`;
+    } else if (!authorized) {
+        severity = 'warning';
+        message = 'Chưa xác nhận PX4 SITL; các lệnh điều khiển đang khóa.';
+    } else if (trackingState === 'FAILED' || trackingState === 'ERROR') {
+        severity = 'error';
+        message = missionTrackingState.message || 'Lượt bám quỹ đạo gặp lỗi.';
+    } else if (px4Level === 1 && px4Text) {
+        severity = 'warning';
+        message = `PX4 ${px4Severity} gần nhất: ${px4Text}`;
+    } else if (telemetry.health_global_ok === false) {
+        severity = 'warning';
+        message = 'PX4 chưa xác nhận GPS/global position; chưa sẵn sàng bay.';
+    } else if (telemetry.health_home_ok === false) {
+        severity = 'warning';
+        message = 'PX4 chưa xác nhận Home position; chưa sẵn sàng bay.';
+    } else if (telemetry.health_local_ok === false) {
+        severity = 'warning';
+        message = 'Local position health chưa đạt; chưa sẵn sàng bám quỹ đạo.';
+    } else if (gpsUnavailable || telemetry.health_global_ok !== true
+            || telemetry.health_home_ok !== true || telemetry.health_local_ok !== true) {
+        severity = 'warning';
+        message = 'Đang chờ đủ GPS, Home và position health để đánh giá độ sẵn sàng.';
+    } else if (missionActionFeedback) {
+        severity = missionActionFeedback.severity;
+        message = missionActionFeedback.message;
+    } else if (trackingState === 'ACTIVE' && telemetry.flight_mode !== 'OFFBOARD') {
+        severity = 'warning';
+        message = 'Lượt bám đang hoạt động nhưng PX4 chưa báo mode OFFBOARD.';
+    } else if (['STARTING', 'ACTIVE', 'PAUSED', 'STOPPING'].includes(trackingState)) {
+        message = 'Không có lỗi PX4 mới; các điều kiện điều khiển quỹ đạo đạt.';
+    } else if (telemetry.armed === true && telemetry.in_air === true) {
+        message = 'Không phát hiện lỗi PX4; các điều kiện an toàn bay đạt.';
+    } else {
+        message = 'GPS, Home và position health đạt; sẵn sàng thử Arm/Takeoff thủ công.';
     }
 
-    const routeData = missionTrackedRouteData || missionRouteData;
-    const routeSegmentIndex = Number(trackingState.route_segment_index);
-    const segmentIndex = Number.isInteger(routeSegmentIndex) && routeSegmentIndex > 0
-        ? routeSegmentIndex : Number(trackingState.segment_index);
-    const segment = routeData && routeData.segments
-        ? routeData.segments[segmentIndex - 1] : null;
-    if (!segment) return;
-    L.polyline(
-        [[segment.start.lat, segment.start.lon], [segment.end.lat, segment.end.lon]],
-        { color: '#ffca28', weight: 7, opacity: 0.95, dashArray: '10, 7' }
-    ).bindTooltip(`Đang bám đoạn ${segment.index}`).addTo(missionActiveSegmentLayer);
+    const panelClass = `severity-${severity}`;
+    if (panel.className !== panelClass) panel.className = panelClass;
+    if (panel.textContent !== message) panel.textContent = message;
 }
 
 function updateMissionTelemetry(telemetry) {
     telemetry = telemetry || { connected: false };
     missionTelemetry = telemetry;
-    liveUavTelemetry = telemetry;
     const connected = telemetry.connected === true;
     const fresh = connected && telemetry.telemetry_stale === false;
     const authorized = Boolean(telemetry.sitl_control_authorized);
@@ -306,41 +329,37 @@ function updateMissionTelemetry(telemetry) {
     document.getElementById('mission-rtl').disabled = !(connected && fresh && authorized);
     document.getElementById('mission-land').disabled = !(connected && fresh && authorized);
 
-    if (!fresh) {
-        setMissionReadinessMessage(connected ? 'Telemetry stale; lệnh điều khiển bị khóa.' : 'Chưa kết nối UAV.',
-            connected ? 'error' : 'warning');
-    } else if (!authorized) {
-        setMissionReadinessMessage('Telemetry Fresh; xác nhận PX4 SITL để mở điều khiển.', 'warning');
-    } else if (telemetry.px4_status_text) {
-        const severity = String(telemetry.px4_status_severity || '').toUpperCase();
-        const level = ['CRITICAL', 'ALERT', 'EMERGENCY'].includes(severity)
-            ? 'critical' : ['ERROR'].includes(severity) ? 'error'
-                : ['WARNING', 'NOTICE'].includes(severity) ? 'warning' : 'info';
-        setMissionReadinessMessage(`${severity || 'PX4'}: ${telemetry.px4_status_text}`, level);
-    } else {
-        setMissionReadinessMessage('PX4 SITL đã kết nối; chưa có lỗi PX4 gần nhất.', 'info');
-    }
     updateMissionControls();
     renderMissionTrackingState(missionTrackingState);
 }
 
 function setMissionReadinessMessage(message, severity) {
-    const currentState = String((missionTrackingState && missionTrackingState.state) || 'IDLE').toUpperCase();
-    if (!['ACTIVE', 'PAUSED', 'STARTING', 'STOPPING', 'COMPLETED', 'FAILED', 'FAULT'].includes(currentState)) {
-        const panel = document.getElementById('mission-error');
-        panel.className = `severity-${severity}`;
-        panel.textContent = message;
+    const feedbackSeverity = String(severity || '').toLowerCase();
+    if (feedbackSeverity === 'error' || feedbackSeverity === 'critical') {
+        missionActionFeedback = {
+            message: String(message || 'Lệnh điều khiển thất bại.'),
+            severity: feedbackSeverity
+        };
+    } else {
+        missionActionFeedback = null;
     }
+    renderMissionReadinessStatus();
 }
 
 function updateMissionControls() {
     const telemetry = missionTelemetry || {};
+    const gpsFix = String(telemetry.gps_fix || '').toUpperCase();
     const ready = telemetry.connected === true
         && telemetry.telemetry_stale === false
         && telemetry.sitl_control_authorized === true
+        && telemetry.health_global_ok === true
+        && telemetry.health_home_ok === true
         && telemetry.health_local_ok === true
+        && Boolean(gpsFix)
+        && !['NO_GPS', 'NO_FIX', 'UNKNOWN', 'NONE'].includes(gpsFix)
         && telemetry.armed === true
         && telemetry.in_air === true
+        && telemetry.flight_mode !== 'MISSION'
         && !['CRITICAL', 'ALERT', 'EMERGENCY'].includes(
             String(telemetry.px4_status_severity || '').toUpperCase()
         );
@@ -434,7 +453,7 @@ function renderArchimedeanTrajectory(trajectory) {
     trajectory.segments.forEach((segment, index) => {
         const points = segment.map(point => [point.lat, point.lon]);
         L.polyline(points, {
-            color: '#e53935',
+            color: REFERENCE_TRAJECTORY_COLOR,
             weight: 4,
             opacity: 0.95,
             dashArray: '8, 7'
@@ -462,9 +481,8 @@ function renderPolygonalSpiral(trajectory) {
         const tooltipText = formatUavRelativeEquation(segment);
         const segmentName = segment.type === 'transition'
             ? 'Đường chuyển lớp' : 'Đường quét cạnh';
-        const color = segment.type === 'transition' ? '#1565c0' : '#d32f2f';
         L.polyline([start, end], {
-            color,
+            color: REFERENCE_TRAJECTORY_COLOR,
             weight: 2.5,
             opacity: 0.95,
             dashArray: '8, 7'
@@ -522,7 +540,7 @@ function renderMissionRoute(waypoints) {
 
     const points = waypoints.map(point => [point.lat, point.lon]);
     L.polyline(points, {
-        color: '#00acc1',
+        color: REFERENCE_TRAJECTORY_COLOR,
         weight: 4,
         opacity: 0.9,
         dashArray: '8, 7'
@@ -531,9 +549,9 @@ function renderMissionRoute(waypoints) {
     waypoints.forEach((point, index) => {
         L.circleMarker([point.lat, point.lon], {
             radius: 5,
-            color: '#004d5a',
+            color: '#92400E',
             weight: 2,
-            fillColor: '#26c6da',
+            fillColor: REFERENCE_TRAJECTORY_COLOR,
             fillOpacity: 1
         }).bindTooltip(`Mission Waypoint ${index + 1}`).addTo(missionWaypointLayer);
     });
@@ -549,7 +567,7 @@ function renderLiveTrack() {
     liveTrackSegments.forEach(points => {
         if (points.length < 2) return;
         L.polyline(points, {
-            color: '#43a047',
+            color: ACTUAL_UAV_TRACK_COLOR,
             weight: 2.6,
             opacity: 0.95
         }).bindTooltip('Đường bay UAV · GPS telemetry').addTo(liveTrackLayer);
@@ -577,6 +595,17 @@ function hasValidLiveUavPosition(telemetry) {
     );
 }
 
+function createUavLocationIcon() {
+    return L.divIcon({
+        className: 'uav-location-icon',
+        html: '<span class="uav-location-pulse" aria-hidden="true"></span>'
+            + '<span class="uav-location-core" aria-hidden="true"></span>',
+        iconSize: [36, 36],
+        iconAnchor: [18, 18],
+        tooltipAnchor: [0, -18]
+    });
+}
+
 function renderOfflineUavPosition() {
     if (hasValidLiveUavPosition(liveUavTelemetry) || !uavPosition) {
         if (uavMarker) {
@@ -588,13 +617,7 @@ function renderOfflineUavPosition() {
 
     const position = [uavPosition.lat, uavPosition.lon];
     if (!uavMarker) {
-        uavMarker = L.circleMarker(position, {
-            radius: 9,
-            color: '#1b5e20',
-            weight: 3,
-            fillColor: '#43a047',
-            fillOpacity: 1
-        }).addTo(map);
+        uavMarker = L.marker(position, { icon: createUavLocationIcon() }).addTo(map);
     } else {
         uavMarker.setLatLng(position);
     }
@@ -612,7 +635,7 @@ function updateStartPositionButton() {
         button.disabled = true;
         button.classList.remove('mode-active');
         button.textContent = '✓ Đang dùng GPS UAV thật';
-        button.title = 'Chấm xanh dương là GPS Telemetry Fresh; điểm offline đã chọn được giữ riêng.';
+        button.title = 'Biểu tượng cyan nhấp nháy là vị trí GPS telemetry hiện tại; điểm offline đã chọn được giữ riêng.';
         renderOfflineUavPosition();
         return;
     }
@@ -622,7 +645,7 @@ function updateStartPositionButton() {
         ? '📍 Điểm gốc giả lập (offline) đã chọn'
         : '📍 Điểm gốc giả lập (offline)';
     button.title = liveUavTelemetry.connected
-        ? 'Telemetry chưa Fresh. Chấm xanh lá là điểm offline đã chọn; chờ GPS hoặc chọn điểm mới.'
+        ? 'Telemetry chưa Fresh. Biểu tượng cyan nhấp nháy là điểm offline đã chọn; chờ GPS hoặc chọn điểm mới.'
         : 'Chọn điểm offline để dùng làm gốc khi UAV chưa có GPS Telemetry Fresh.';
     renderOfflineUavPosition();
 }
@@ -659,12 +682,9 @@ function updateLiveUav(telemetry) {
     }
 
     if (!liveUavMarker) {
-        liveUavMarker = L.circleMarker(position, {
-            radius: 10,
-            color: '#0d47a1',
-            weight: 3,
-            fillColor: '#42a5f5',
-            fillOpacity: 1
+        liveUavMarker = L.marker(position, {
+            icon: createUavLocationIcon(),
+            keyboard: false
         }).addTo(liveUavLayer);
     } else {
         liveUavMarker.setLatLng(position);
@@ -1138,6 +1158,8 @@ document.getElementById('mission-start-tracking').addEventListener('click', () =
         if (!message.startsWith('Đã gửi yêu cầu bám')) {
             missionTrackedRouteData = null;
             setMissionReadinessMessage(message, 'error');
+        } else {
+            setMissionReadinessMessage('', 'info');
         }
     });
 });
@@ -1204,7 +1226,7 @@ new QWebChannel(qt.webChannelTransport, channel => {
             .filter(Boolean)
             .map(point => [point.lat, point.lon]);
         L.polyline(routePoints, {
-            color: '#d32f2f',
+            color: REFERENCE_TRAJECTORY_COLOR,
             weight: 3,
             opacity: 0.9,
             dashArray: '8, 7'

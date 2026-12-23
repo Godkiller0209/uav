@@ -17,8 +17,9 @@ luồng Mission cũ được giữ lại để tiếp tục dùng.
   người dùng, lấy mẫu đường xoắn, clip theo polygon và ước lượng các chỉ số.
 - Bản đồ có lựa chọn Zigzag, Archimedean Spiral và Xoắn ốc đa giác offset.
   Archimedean được lưu ở `data/trajectories.json`; Xoắn ốc đa giác được lưu
-  riêng theo khu vực ở `data/polygonal_spiral_trajectories.json`. Hai dạng
-  Spiral chỉ được hiển thị, chưa gửi đến PX4.
+  riêng theo khu vực ở `data/polygonal_spiral_trajectories.json`. Archimedean
+  hiện là tuyến xem trước; Polygonal Spiral có thể được tab Mission bám bằng
+  Offboard theo các segment đã lưu, không chuyển thành MissionPlan waypoint.
 - Kết quả Spiral gồm GPS và XY theo local frame (có ghi gốc frame), spacing,
   bán kính ban đầu, hệ số tăng bán kính, chiều dài, Coverage Ratio ước lượng,
   vi phạm biên theo phép clip, số discontinuity và chỉ số đổi hướng/độ cong.
@@ -32,15 +33,18 @@ luồng Mission cũ được giữ lại để tiếp tục dùng.
   tests đạt.
 - Phase 5 hoàn thành theo xác nhận của người dùng: NCTEF offline cho một
   đường thẳng, có trang **Bản đồ + Test thuật toán**. Trang không dùng telemetry
-  và không gửi lệnh tới PX4; chưa triển khai bám tuyến nhiều đoạn.
+  và không gửi lệnh tới PX4. Bám nhiều đoạn được bổ sung và nghiệm thu ở Phase 8.
 - Phase 6 Offboard được nghiệm thu trong luồng bám tích hợp Phase 7 theo xác nhận
   người dùng; không có xác nhận riêng cho lượt thử Offboard độc lập.
 - Phase 7 **hoàn thành theo xác nhận người dùng trên PX4 SITL**: NCTEF dùng
   telemetry thật để bám một đoạn AB. Chi tiết từng phép đo SITL không được ghi lại.
+- Phase 8 **hoàn thành theo xác nhận người dùng trên PX4 SITL**: tab Mission trên
+  bản đồ chính bám toàn tuyến Polygonal Spiral nhiều segment, có chặng tiếp cận,
+  Pause/Resume/Stop và kết thúc bằng Hold. Không có log kết quả từng lượt trong repo.
 - PX4 từng báo `Yaw estimate error`; kiểm tra trạng thái preflight hiện tại và
   không Arm/Takeoff nếu cảnh báo còn.
-- Chưa triển khai bám tuyến đa đoạn, profile độ cao theo tuyến, Cascaded PID,
-  Backstepping hay điều phối nhiều UAV.
+- Chưa triển khai profile độ cao theo tuyến, Cascaded PID, Backstepping hay
+  điều phối nhiều UAV. CSV và metrics tracking thuộc Phase 9, chưa triển khai.
 
 ## Phương pháp Archimedean Spiral
 
@@ -212,11 +216,12 @@ thể tạo nhiều segment; không có đường nối ngoài vùng. Xóa/tạo
 đổi tham số và nhấn Generate Trajectory. Zigzag cũ vẫn chọn được riêng.
 
 Trong tab **Khu vực**, phần **Hiển thị trên bản đồ** bật/tắt hình khu vực,
-đường quỹ đạo đã tạo và vệt GPS của UAV. Vệt bay hiển thị màu xanh lá nét liền,
-mỏng còn khoảng 65% so với trước; các đường quỹ đạo hiển thị nét đứt và vẫn giữ
-màu phân biệt giữa đoạn quét, đoạn chuyển và chặng đang bám. Nút **Xóa đường bay
-UAV** xóa toàn bộ vệt đang hiển thị, không xóa quỹ đạo
-trong file. Vệt được giữ đầy đủ cho tới khi bạn chủ động xóa, không tự cắt bỏ
+đường quỹ đạo đã tạo và vệt GPS của UAV. Quỹ đạo tham chiếu màu Amber `#F59E0B`
+nét đứt; vệt GPS màu Emerald `#10B981` nét liền, mỏng còn khoảng 65% so với
+trước. Không có
+đường highlight riêng cho chặng tiếp cận hoặc đoạn đang bám. Nút **Xóa đường
+bay UAV** xóa toàn bộ vệt đang hiển thị, không xóa quỹ đạo trong file. Vệt được
+giữ đầy đủ cho tới khi bạn chủ động xóa, không tự cắt bỏ
 các điểm cũ khi UAV tiếp tục di chuyển.
 Vệt cũ được giữ khi telemetry ngắt; khi kết nối lại, đường mới bắt đầu thành
 một đoạn riêng để không nối liền qua khoảng mất tín hiệu.
@@ -302,6 +307,37 @@ Chỉ thử với PX4 SITL, không dùng UAV thật. Nếu có preflight/failsaf
 không xác nhận Hold, không Start lại cho tới khi đã kiểm tra trạng thái PX4.
 Phase 7 đã được người dùng xác nhận hoàn thành; Phase 6 được kiểm tra trong tích
 hợp đó, nhưng lượt Offboard độc lập không được ghi nhận riêng.
+
+### Bám toàn tuyến Polygonal Spiral · Phase 8 hoàn thành trên SITL
+
+Trang **Bản đồ** có tab **Khu vực** để tạo/lưu quỹ đạo và tab **Mission** để
+nạp, xem trước và bám các segment Polygonal Spiral của khu vực đang chọn. Đây
+là luồng Offboard riêng; nó không biến tuyến thành `MissionPlan` waypoint.
+Người dùng xác nhận đã kiểm thử Phase 8 trên PX4 SITL và phase đạt; log riêng
+theo từng lượt không được lưu trong repository.
+
+1. Khởi động PX4 SITL/Gazebo theo phần bắt đầu nhanh. Mở GUI, vào **Bản đồ** và
+   chọn khu vực có Polygonal Spiral đã lưu. Nếu chưa có tuyến, tạo và lưu tuyến
+   ở tab **Khu vực**.
+2. Mở tab **Mission** và kiểm tra đúng khu vực, số segment và tổng chiều dài.
+   Kết nối PX4 SITL, đợi telemetry Fresh/local position OK rồi bật xác nhận SITL.
+   Nếu PX4 báo lỗi preflight hoặc failsafe, không Arm/Takeoff.
+3. Arm và Takeoff thủ công từ tab Mission hoặc trang UAV. Độ cao mục tiêu bám
+   được lấy từ ô **Takeoff** trên trang UAV và chốt khi bắt đầu lượt.
+4. Đặt `V_ref` thấp, khoảng 0.3–0.5 m/s cho lần chạy đầu, rồi nhấn
+   **Bắt đầu bám quỹ đạo**. UAV đi từ vị trí hiện tại tới đầu tuyến nếu cần,
+   sau đó bám lần lượt các segment đã lưu. Chặng tiếp cận chỉ tồn tại trong
+   lượt chạy, không sửa JSON.
+5. Theo dõi mode `OFFBOARD`, segment hiện tại, `e_ct`, khoảng cách tới đầu mút
+   và độ cao. Quỹ đạo tham chiếu là nét đứt màu Amber; vệt GPS thực tế là nét
+   liền màu Emerald; marker UAV màu Cyan có vòng pulse. Không có đường highlight
+   riêng cho chặng tiếp cận hoặc segment đang bám.
+6. Dùng **Pause · Hold**, **Resume** và **Stop · Hold** để kiểm tra điều khiển
+   phiên. Khi tới cuối tuyến, trạng thái bám phải hoàn tất và PX4 chuyển `HOLD`.
+
+Ứng dụng không tự Arm/Takeoff; chỉ dùng PX4 SITL. `V_ref` tối đa 5.0 m/s,
+nhưng nên bắt đầu thấp. Kiểm tra cảnh báo PX4 và trạng thái failsafe trước mỗi
+lượt bay.
 
 ## Kiểm tra
 

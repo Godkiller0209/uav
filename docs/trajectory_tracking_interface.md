@@ -4,8 +4,9 @@ Tài liệu này phân biệt hình học tuyến của planner với controller
 5 triển khai controller cho **một đường thẳng tham chiếu trong mặt phẳng NED**
 và trang kiểm thử offline. Phase 7 nối cùng controller vào telemetry PX4 và
 Offboard để bám một đoạn AB trên SITL; người dùng đã xác nhận Phase 7 hoàn thành
-trên SITL. Phase 8 đã thêm giao diện Mission trên trang bản đồ chính và bám
-ordered Polygonal Spiral segments trong code, nhưng chưa được xác nhận trên SITL.
+trên SITL. Phase 8 thêm giao diện Mission trên trang bản đồ chính để bám ordered
+Polygonal Spiral segments; người dùng cũng xác nhận Phase 8 hoàn thành trên
+SITL. Repository không lưu log chi tiết hay số đo từng lượt.
 
 ## NCTEF Phase 5
 
@@ -85,15 +86,18 @@ Nó không tự Arm/Takeoff và không dùng Mission API.
 Trang bản đồ chính có tab **Khu vực** giữ planner hiện tại và tab **Mission**.
 `GUI/map_mission_bridge.py` nạp `data/polygonal_spiral_trajectories.json` theo
 area ID, gọi adapter Phase 4 để xác thực trước khi hiển thị hoặc gửi route.
-Đường quét/đường chuyển được tô màu riêng khi xem trước; segment đang bám được
-tô vàng. MissionPlan waypoint vẫn là luồng riêng.
+Trên map chính, toàn bộ quỹ đạo tham chiếu dùng Amber `#F59E0B` nét đứt; vệt
+GPS thực tế dùng Emerald `#10B981` nét liền; marker UAV dùng Cyan `#06B6D4`
+với vòng pulse 1.8 giây. Không có overlay riêng cho segment đang bám.
+MissionPlan waypoint vẫn là luồng riêng.
 
 `DroneClient.start_route_tracking()` nhận GPS endpoints theo thứ tự đã kiểm tra,
 chiếu mỗi endpoint sang Local NED bằng GPS UAV và local position mới nhất lúc
 Start. Nó không dùng NED offset cũ từ thời điểm sinh tuyến. Nếu vị trí hiện tại
 cách điểm đầu tuyến hơn 1.5 m, phiên bám thêm một chặng tiếp cận thẳng từ GPS
-hiện tại tới endpoint đầu tiên; chặng này được hiển thị trên map và không ghi
-vào JSON. Khi tới điểm đầu, controller chuyển sang các đoạn lưu.
+hiện tại tới endpoint đầu tiên; chặng này chỉ tồn tại trong lượt bám, không
+được ghi vào JSON và không có đường highlight riêng trên map. Khi tới điểm đầu,
+controller chuyển sang các đoạn lưu.
 
 NCTEF 10 Hz điều khiển segment hiện tại; endpoint được chấp nhận khi UAV trong
 1.5 m hoặc đã qua endpoint với cross-track không quá 1.5 m, đủ hai chu kỳ liên
@@ -108,9 +112,10 @@ không tự Arm/Takeoff, không bay khi Mission API đang chạy, và chỉ mở
 sau khi operator xác nhận PX4 SITL. Giao diện chính dùng lại `UavPage` và một
 `DroneClient`/async loop duy nhất.
 
-**Trạng thái:** kiểm tra cú pháp Python, parse JavaScript, HTML ID references và
-`git diff --check` đạt. Không chạy unit/mock tests, GUI tương tác hay PX4 SITL;
-Phase 8 chưa được nghiệm thu.
+**Trạng thái kiểm tra:** static checks Python/JavaScript/HTML và `git diff
+--check` đã được ghi nhận khi triển khai. Người dùng hiện xác nhận đã kiểm thử
+Phase 8 trên PX4 SITL và phase đạt; chi tiết từng tiêu chí/kết quả đo không được
+lưu trong repository. Không có kết quả mới về unit/mock tests trong lần xác nhận.
 
 ## Tích hợp quỹ đạo trong các phase sau
 

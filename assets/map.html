@@ -63,6 +63,64 @@
             background: #d6e0e8;
         }
 
+        .uav-location-icon {
+            overflow: visible;
+            border: 0;
+            background: transparent;
+        }
+
+        .uav-location-pulse,
+        .uav-location-core {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            box-sizing: border-box;
+            border-radius: 50%;
+            pointer-events: none;
+        }
+
+        .uav-location-pulse {
+            width: 28px;
+            height: 28px;
+            border: 2px solid #06B6D4;
+            background: rgba(6, 182, 212, 0.1);
+            opacity: 0.75;
+            transform: translate(-50%, -50%) scale(0.55);
+            animation: uav-location-pulse 1.8s ease-out infinite;
+        }
+
+        .uav-location-core {
+            width: 17px;
+            height: 17px;
+            border: 3px solid #ecfeff;
+            background: #06B6D4;
+            box-shadow: 0 0 0 1px #0891b2, 0 1px 6px #0008;
+            transform: translate(-50%, -50%);
+        }
+
+        @keyframes uav-location-pulse {
+            0% {
+                opacity: 0.75;
+                transform: translate(-50%, -50%) scale(0.55);
+            }
+            72% {
+                opacity: 0.16;
+                transform: translate(-50%, -50%) scale(1.45);
+            }
+            100% {
+                opacity: 0;
+                transform: translate(-50%, -50%) scale(1.7);
+            }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .uav-location-pulse {
+                opacity: 0.42;
+                transform: translate(-50%, -50%) scale(1.25);
+                animation: none;
+            }
+        }
+
         #right-panel {
             min-height: 0;
             display: flex;
@@ -167,7 +225,7 @@
 
         .map-layer-toggle input {
             margin: 0;
-            accent-color: #43a047;
+            accent-color: #10B981;
         }
 
         .map-layer-note {
@@ -465,14 +523,14 @@
                         </label>
                         <label class="map-layer-toggle" for="show-uav-track">
                             <input id="show-uav-track" type="checkbox" checked>
-                            <span>Đường bay UAV · xanh lá nét đứt</span>
+                            <span>Đường bay thực tế · xanh ngọc nét liền</span>
                         </label>
                         <label class="map-layer-toggle" for="show-trajectories">
                             <input id="show-trajectories" type="checkbox" checked>
-                            <span>Đường quỹ đạo đã tạo</span>
+                            <span>Quỹ đạo tham chiếu · vàng cam nét đứt</span>
                         </label>
                     </div>
-                    <div class="map-layer-note">Vệt UAV được ghi từ GPS telemetry. Xóa vệt không xóa quỹ đạo đã lưu.</div>
+                    <div class="map-layer-note">Biểu tượng cyan nhấp nháy là vị trí UAV hiện tại. Vệt GPS là đường UAV đã bay; xóa vệt không xóa quỹ đạo tham chiếu.</div>
                     <button id="clear-uav-track" class="control-button" type="button">⌫ Xóa đường bay UAV</button>
                 </div>
 
@@ -531,7 +589,7 @@
                 </div>
 
                 <div class="section">
-                    <h2 class="section-title">Trạng thái / lỗi PX4</h2>
+                    <h2 class="section-title">Cảnh báo &amp; mức sẵn sàng</h2>
                     <div id="mission-error" class="severity-warning" role="status" aria-live="polite">
                     Chưa kết nối UAV.
                     </div>
@@ -559,7 +617,7 @@
                         <label class="field-label">k_e (m⁻¹)<input id="mission-k-e" type="number" min="0" step="0.1" value="0.3"></label>
                     </div>
                     <div class="mission-action-grid">
-                        <button id="mission-start-tracking" class="control-button primary" type="button" disabled>Bắt đầu bám đường</button>
+                        <button id="mission-start-tracking" class="control-button primary" type="button" disabled>Bắt đầu bám quỹ đạo</button>
                         <button id="mission-pause-tracking" class="control-button" type="button" disabled>Pause · Hold</button>
                         <button id="mission-resume-tracking" class="control-button" type="button" disabled>Resume</button>
                         <button id="mission-stop-tracking" class="control-button" type="button" disabled>Stop · Hold</button>

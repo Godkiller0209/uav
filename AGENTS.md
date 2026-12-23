@@ -13,9 +13,9 @@ Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinea
 - Phase 5: HOÀN THÀNH theo xác nhận người dùng. NCTEF 2D offline cho một đường thẳng; Q/P/A/B hiển thị theo Descartes gốc O, t/n và vận tốc hiển thị `(x,y)=(East,North)`. Bản đồ vẽ AB đỏ nét đứt, t xanh dương, n xanh lá và V_d tím; luật NCTEF giữ nguyên. Người dùng xác nhận toàn bộ tiêu chí kiểm thử GUI và tự động đạt. Bộ 80 tests đã đạt trước cập nhật giao diện gần nhất; phiên này không chạy lại tests.
 - Phase 6: Offboard setpoint kết hợp được nghiệm thu trong tích hợp bám Phase 7 theo xác nhận người dùng; kiểm thử standalone riêng không được ghi nhận.
 - Phase 7: HOÀN THÀNH THEO XÁC NHẬN NGƯỜI DÙNG TRÊN PX4 SITL. NCTEF bám một đoạn AB bằng telemetry thật và Offboard; tab trong trang test là **Setup** và **UAV**. Kiểm tra cú pháp/bridge tĩnh đạt; người dùng xác nhận phase hoàn tất. Không ghi riêng log hoặc kết quả từng tiêu chí SITL.
-- Phase 8: ĐÃ TRIỂN KHAI CODE TRÊN TRANG BẢN ĐỒ CHÍNH; chờ người dùng kiểm thử PX4 SITL. Tab **Khu vực** giữ thao tác planner; tab **Mission** kết nối UAV, telemetry, lệnh thủ công và bám các đoạn Polygonal Spiral đã lưu theo area. Khi Start, `DroneClient` tạo chặng NCTEF từ vị trí hiện tại tới điểm đầu tuyến rồi bám các đoạn JSON ở 10 Hz; chuyển sau hai mẫu endpoint liên tiếp trong 1.5 m, giữ turn limit 150° và không còn ngưỡng cross-track 25 m. Chặng tiếp cận chỉ tồn tại trong phiên, không sửa JSON. Chưa nghiệm thu bay nhiều đoạn.
+- Phase 8: HOÀN THÀNH THEO XÁC NHẬN NGƯỜI DÙNG TRÊN PX4 SITL. Tab **Mission** bám các đoạn Polygonal Spiral đã lưu theo area. Khi Start, `DroneClient` tạo chặng NCTEF từ vị trí hiện tại tới điểm đầu tuyến rồi bám các đoạn JSON ở 10 Hz; chuyển sau hai mẫu endpoint liên tiếp trong 1.5 m, giữ turn limit 150° và không còn ngưỡng cross-track 25 m. Chặng tiếp cận chỉ tồn tại trong phiên, không sửa JSON. Người dùng xác nhận Phase 8 đã kiểm thử đạt; không có log hay số đo từng bước trong repository.
 - Phase 9–10: chưa bắt đầu.
-- PX4 từng báo `Yaw estimate error`; trạng thái cảnh báo hiện tại không được xác nhận riêng trong lần nghiệm thu Phase 7. Kiểm tra PX4 preflight trước mỗi lượt; không Arm/Takeoff nếu cảnh báo còn. Không thử UAV thật.
+- PX4 từng báo `Yaw estimate error`. Kiểm tra trạng thái PX4 preflight hiện tại trước mỗi lượt; không Arm/Takeoff nếu cảnh báo còn. Phase 7/8 được người dùng xác nhận đã kiểm thử trên SITL; không thử UAV thật.
 
 ## Kiến trúc đang có
 
@@ -130,29 +130,28 @@ Giao diện Phase 7 dùng trang **Test NCTEF** với tab **Setup** và **UAV**. 
 
 Người dùng xác nhận Phase 7 hoàn thành. Các bước trên ghi lại tiêu chí của phase; không có log chi tiết riêng cho từng thao tác để đối chiếu. Không thử UAV thật.
 
-### Phase 8 — Bám nhiều đoạn · ĐÃ TRIỂN KHAI CODE, CHỜ SITL
+### Phase 8 — Bám nhiều đoạn · HOÀN THÀNH THEO XÁC NHẬN NGƯỜI DÙNG TRÊN PX4 SITL
 
 **Đã triển khai:** trang Bản đồ chính có tab **Khu vực** (giữ planner hiện tại) và tab **Mission**. Mission đọc `data/polygonal_spiral_trajectories.json` theo area ID, gọi adapter Phase 4 để xác thực schema/equations/continuity rồi xem trước từng đoạn quét và chuyển. Tab có Connect/Disconnect, xác nhận SITL, telemetry, trạng thái lỗi theo mức độ, Arm/Disarm/Takeoff/Hold/RTL/Land qua đúng handlers hiện tại của `UavPage`, cùng Start/Pause/Resume/Stop bám tuyến. MissionPlan `data/waypoints.json` vẫn tách riêng.
 
-Tab **Khu vực** có các công tắc hiển thị hình khu vực, đường quỹ đạo và đường bay UAV. Vệt GPS UAV màu xanh lá nét liền, `weight=2.6`; các lớp quỹ đạo planner/preview/active dùng nét đứt và giữ nguyên màu phân biệt. Giữ toàn bộ điểm đến khi người dùng chủ động xóa vệt. Nút xóa vệt không xóa dữ liệu tuyến đã lưu. Vệt được giữ khi telemetry ngắt; sau reconnect, điểm mới bắt đầu đoạn riêng để không vẽ đường nối qua khoảng mất tín hiệu.
+Tab **Khu vực** có các công tắc hiển thị hình khu vực, quỹ đạo tham chiếu và đường bay thực tế. Quỹ đạo tham chiếu dùng Amber `#F59E0B`, nét đứt; vệt GPS thực tế dùng Emerald `#10B981`, nét liền; marker UAV dùng Cyan `#06B6D4` với vòng pulse 1.8 giây. Không vẽ lớp highlight riêng cho chặng tiếp cận hoặc segment đang bám; progress vẫn báo segment hiện tại, `e_ct` và khoảng cách tới endpoint. Giữ toàn bộ điểm đến khi người dùng chủ động xóa vệt. Nút xóa vệt không xóa dữ liệu tuyến đã lưu. Vệt được giữ khi telemetry ngắt; sau reconnect, điểm mới bắt đầu đoạn riêng để không vẽ đường nối qua khoảng mất tín hiệu.
 
-`DroneClient.start_route_tracking()` đổi GPS endpoint sang Local NED theo GPS và local position của telemetry tại Start; không dùng trực tiếp NED cũ ghi trong JSON. Nếu UAV cách điểm đầu tuyến hơn 1.5 m, tạo chặng tiếp cận thẳng từ vị trí GPS hiện tại tới điểm đầu rồi mới vào các đoạn lưu. Chặng này chỉ nằm trong phiên bám và hiện nét vàng đứt trên map. NCTEF tính ở 10 Hz trên đoạn hiện tại; chỉ tăng segment index (không lùi) khi endpoint được chạm hoặc vượt với cross-track trong 1.5 m ở hai chu kỳ liên tiếp. Góc giữa tangent hai đoạn kế tiếp không được vượt 150°. Không còn ngưỡng cross-track 25 m; các safety gate telemetry/SITL/Offboard vẫn giữ nguyên. Dừng và yêu cầu PX4 Hold khi tới cuối. `V_ref` tối đa 5.0 m/s; target AGL chốt theo ô Takeoff lúc Start. Không tự Arm/Takeoff và chỉ dùng SITL đã xác nhận.
+`DroneClient.start_route_tracking()` đổi GPS endpoint sang Local NED theo GPS và local position của telemetry tại Start; không dùng trực tiếp NED cũ ghi trong JSON. Nếu UAV cách điểm đầu tuyến hơn 1.5 m, tạo chặng tiếp cận thẳng từ vị trí GPS hiện tại tới điểm đầu rồi mới vào các đoạn lưu. Chặng này chỉ nằm trong phiên bám, không sửa JSON và không có overlay riêng trên map. NCTEF tính ở 10 Hz trên đoạn hiện tại; chỉ tăng segment index (không lùi) khi endpoint được chạm hoặc vượt với cross-track trong 1.5 m ở hai chu kỳ liên tiếp. Góc giữa tangent hai đoạn kế tiếp không được vượt 150°. Không còn ngưỡng cross-track 25 m; các safety gate telemetry/SITL/Offboard vẫn giữ nguyên. Dừng và yêu cầu PX4 Hold khi tới cuối. `V_ref` tối đa 5.0 m/s; target AGL chốt theo ô Takeoff lúc Start. Không tự Arm/Takeoff và chỉ dùng SITL đã xác nhận.
 
-**Kiểm tra tĩnh đã chạy:** `py_compile` các module Python mới/sửa, Qt QJSEngine parse `assets/map.js`, đối chiếu ID HTML với các tham chiếu `getElementById`, và `git diff --check`. Không chạy unit/mock tests, không mở GUI tương tác, chưa chạy SITL.
+**Kiểm tra tĩnh đã chạy khi triển khai:** `py_compile` các module Python mới/sửa, Qt QJSEngine parse `assets/map.js`, đối chiếu ID HTML với các tham chiếu `getElementById`, và `git diff --check`. **Kết quả SITL:** người dùng hiện xác nhận đã kiểm thử Phase 8 và đạt. Không có log hoặc số đo riêng cho từng tiêu chí để lưu lại.
 
-**Bạn kiểm thử trên PX4 SITL:**
+**Tiêu chí nghiệm thu Phase 8 đã được người dùng xác nhận:**
 
-1. Tạo/lưu một Polygonal Inward Spiral cho polygon lồi. Trên tab **Khu vực**, xác nhận các đoạn đỏ (quét) và xanh (chuyển); mở **Mission**, kiểm tra area, số đoạn và tổng chiều dài khớp tuyến vừa tạo.
-2. Kết nối PX4 SITL, đợi Fresh/local position OK, xác nhận SITL. Kiểm tra preflight; nếu PX4 hiện yaw estimate error hoặc cảnh báo preflight/failsafe, không Arm/Takeoff.
-3. Arm và Takeoff thủ công bằng panel Mission hoặc trang UAV; độ cao lấy từ ô Takeoff hiện có. Đợi độ cao ổn định.
-4. Bắt đầu với `V_ref ≤ 0.5 m/s`, tuyến ngắn và vị trí UAV cách điểm đầu tuyến rõ ràng hơn 1.5 m. Nhấn **Bắt đầu bám đường**; xác nhận mode `OFFBOARD`, chặng **Tiếp cận** nét vàng đứt đi tới điểm đầu, sau đó progress chuyển tuần tự qua các đoạn lưu, cross-track giảm khi vào tuyến và độ cao giữ quanh target AGL. Xác nhận các đoạn transition cũng được đi qua.
-5. Thử **Pause · Hold**, **Resume**, rồi **Stop · Hold** trên tuyến an toàn. Có thể kiểm tra **Disarm** khi UAV đã hạ cánh; hệ thống phải chặn Disarm khi đang bay. Nếu tuyến hoàn tất, phải thấy `COMPLETED` và PX4 `HOLD`. Chỉ thử mất telemetry/disconnect nếu SITL có failsafe đã cấu hình và quan sát được; nếu Stop/Hold không được xác nhận thì không Start lại.
+1. Nạp đúng tuyến Polygonal Spiral theo area và thấy số đoạn/tổng chiều dài.
+2. Kết nối SITL, chờ telemetry Fresh và local position OK, xác nhận SITL; thao tác Arm/Takeoff thủ công.
+3. Bắt đầu bám, thấy UAV vào tuyến rồi chuyển tuần tự qua các đoạn, giữ độ cao mục tiêu; hoàn tất tuyến thì controller dừng và PX4 vào `HOLD`.
+4. Pause/Resume/Stop hoạt động đúng; vệt GPS và progress segment theo telemetry. Quỹ đạo tham chiếu amber nét đứt và vệt thực tế emerald nét liền; không có đường highlight riêng trên chặng tiếp cận/segment đang bám.
 
-**Chưa đạt phase:** cần người dùng kiểm thử SITL; static checks không thay thế xác nhận bám nhiều đoạn thật. Không thử UAV thật.
+Không thử UAV thật. PX4 preflight/failsafe vẫn cần kiểm tra trước mỗi lượt.
 
 ### Phase 9 — GUI, log và metrics
 
-**Codex:** bổ sung log CSV có timestamp, source, vị trí/vận tốc, e_ct, segment và setpoint; tính RMS/max/mean error, completion và số lần chuyển đoạn; hiển thị desired/actual velocity và cập nhật README theo workflow Phase 8 đã kiểm thử.
+**Codex:** bổ sung log CSV có timestamp, source, vị trí/vận tốc, e_ct, segment và setpoint; tính RMS/max/mean error, completion và số lần chuyển đoạn; hiển thị desired/actual velocity; cập nhật README với schema CSV, cách đọc metrics và workflow Phase 9. Workflow Phase 8 đã được ghi trong README.
 
 **Bạn kiểm thử:** chạy workflow trên SITL, đối chiếu GUI/map với CSV; xác nhận metrics và trạng thái tracking/failsafe khớp dữ liệu.
 
@@ -235,7 +234,7 @@ Người dùng kiểm tra và ban đầu chỉ thấy `/world/uav_sar_ho_guom/cl
 
 **Tiêu chí nghiệm thu:** ví dụ mặc định tính được; P ở hai phía đường cho dấu e_ct trái dấu và correction hướng về đường; `|V_d|=V_ref`; vector thành phần cộng lại thành vector mong muốn; tọa độ/phương trình dùng cùng trục x=East/y=North; đổi O chỉ dịch hệ tọa độ; input không để lại kết quả cũ; invalid segment báo lỗi. Người dùng xác nhận toàn bộ tiêu chí và unit tests đều đạt; Phase 5 hoàn thành.
 
-**Giới hạn của Phase 5:** controller offline xử lý một đường tại một thời điểm. Phase 7 sau đó đã thêm telemetry feedback và Offboard cho một đoạn thẳng; vẫn chưa bám Polygonal Spiral nhiều đoạn. Progress/đổi segment và log/metrics nằm ở Phase 8–9.
+**Phạm vi tại Phase 5:** controller offline xử lý một đường tại một thời điểm, chưa dùng telemetry hay PX4. Phase 7 sau đó thêm telemetry feedback và Offboard cho một đoạn thẳng; Phase 8 bổ sung progress/đổi segment và bám Polygonal Spiral nhiều đoạn. Log/metrics thuộc Phase 9, hiện chưa bắt đầu.
 
 **Cập nhật giao diện tọa độ:** GUI cho click chọn O; controller inputs giữ NED nội bộ, còn P/A/B/Q hiển thị theo `x=East−East_O`, `y=North−North_O`. Người dùng xác nhận đổi O, phương trình và tọa độ hiển thị đúng.
 
