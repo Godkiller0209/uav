@@ -63,6 +63,82 @@
             background: #d6e0e8;
         }
 
+        .map-legend {
+            position: absolute;
+            z-index: 1000;
+            left: 12px;
+            bottom: 12px;
+            display: grid;
+            gap: 5px;
+            min-width: 190px;
+            padding: 8px 10px;
+            border: 1px solid #6b7280;
+            border-radius: 6px;
+            color: #101828;
+            background: rgba(255, 255, 255, 0.94);
+            box-shadow: 0 1px 6px rgba(0, 0, 0, 0.28);
+            font-size: 12px;
+            line-height: 1.25;
+            pointer-events: none;
+        }
+
+        .map-legend-item {
+            display: flex;
+            align-items: center;
+            gap: 9px;
+            min-height: 17px;
+            white-space: nowrap;
+        }
+
+        .map-legend-symbol {
+            position: relative;
+            display: inline-flex;
+            flex: 0 0 22px;
+            width: 22px;
+            height: 16px;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .map-legend-area::before {
+            width: 18px;
+            height: 11px;
+            border: 2px solid #1769aa;
+            background: rgba(23, 105, 170, 0.2);
+            content: "";
+        }
+
+        .map-legend-reference::before,
+        .map-legend-actual::before {
+            width: 21px;
+            border-top: 2px solid #10B981;
+            content: "";
+        }
+
+        .map-legend-reference::before {
+            border-top: 2px dashed #F59E0B;
+        }
+
+        .map-legend-uav::before {
+            width: 16px;
+            height: 16px;
+            border: 1px solid #0891b2;
+            border-radius: 50%;
+            background: rgba(6, 182, 212, 0.18);
+            content: "";
+        }
+
+        .map-legend-uav::after {
+            position: absolute;
+            width: 10px;
+            height: 10px;
+            border: 2px solid white;
+            border-radius: 50%;
+            background: #06B6D4;
+            box-shadow: 0 0 0 1px #0891b2;
+            content: "";
+        }
+
         .uav-location-icon {
             overflow: visible;
             border: 0;
@@ -486,7 +562,26 @@
 
 <body>
     <main id="map-workspace">
-        <div id="map" aria-label="Bản đồ khu vực tìm kiếm"></div>
+        <div id="map" aria-label="Bản đồ khu vực tìm kiếm">
+            <div class="map-legend" role="group" aria-label="Chú giải bản đồ">
+                <div class="map-legend-item">
+                    <span class="map-legend-symbol map-legend-area" aria-hidden="true"></span>
+                    <span>Vùng tìm kiếm</span>
+                </div>
+                <div class="map-legend-item">
+                    <span class="map-legend-symbol map-legend-reference" aria-hidden="true"></span>
+                    <span>Quỹ đạo tham chiếu</span>
+                </div>
+                <div class="map-legend-item">
+                    <span class="map-legend-symbol map-legend-actual" aria-hidden="true"></span>
+                    <span>Quỹ đạo thực tế</span>
+                </div>
+                <div class="map-legend-item">
+                    <span class="map-legend-symbol map-legend-uav" aria-hidden="true"></span>
+                    <span>Vị trí UAV</span>
+                </div>
+            </div>
+        </div>
 
         <aside id="right-panel" aria-label="Chức năng bản đồ">
             <div class="panel-tabs" role="tablist" aria-label="Chế độ bản đồ">
