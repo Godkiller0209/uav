@@ -49,4 +49,6 @@ dist/
 /data/waypoints.json
 /data/trajectories.json
 /data/polygonal_spiral_trajectories.json
+/data/flight_logs.db
+/data/flight_logs.db-journal
 /data/logs/

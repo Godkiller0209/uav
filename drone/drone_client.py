@@ -37,6 +37,7 @@ MAX_MANUAL_OFFBOARD_SPEED_M_S = 1.0
 LINE_TRACKING_RATE_HZ = 10.0
 LINE_END_CAPTURE_RADIUS_M = 1.5
 ROUTE_MAX_TURN_ANGLE_DEG = 150.0
+FLIGHT_LOG_TOLERANCE_M = LINE_END_CAPTURE_RADIUS_M
 
 
 class DroneClient(QThread):
@@ -85,6 +86,25 @@ class DroneClient(QThread):
         self._control_state_lock = Lock()
         self._sitl_control_authorized = False
         self._position_source = PositionSource.UNKNOWN
+        self._flight_logger = None
+        self._active_flight_id = None
+        self._flight_started_monotonic = None
+        self._flight_status = None
+        self._flight_last_sample_monotonic = None
+        self._flight_last_progress = None
+        self._flight_last_segment_index = None
+
+    def set_flight_logger(self, flight_logger):
+        """Attach the queued flight logger before route tracking is started."""
+        if self._active_flight_id is not None:
+            raise RuntimeError("Không thể thay logger khi chuyến bay đang chạy.")
+        self._flight_logger = flight_logger
+        if flight_logger is not None:
+            flight_logger.set_error_handler(
+                lambda error: self.log_message.emit(
+                    f"UAV 1: FLIGHT LOG ERROR — {error}"
+                )
+            )
 
     def start(self, *args, **kwargs):
         self._stop_requested = False
@@ -441,6 +461,8 @@ class DroneClient(QThread):
                 async for value in subscribe():
                     self._record_navigation_sample()
                     self._apply_position_velocity_ned(value)
+                    if self._flight_status in {"PAUSED", "RETURNING"}:
+                        self._record_nontracking_flight_sample()
                 return
 
             # Fallback cho MAVSDK không có combined stream. MAVSDK 4.0.6
@@ -451,6 +473,8 @@ class DroneClient(QThread):
             async for value in telemetry.subscribe_velocity_ned():
                 self._record_navigation_sample()
                 self._apply_velocity_ned(value)
+                if self._flight_status in {"PAUSED", "RETURNING"}:
+                    self._record_nontracking_flight_sample()
 
         async def stream_battery():
             async for value in telemetry.subscribe_battery():
@@ -475,6 +499,17 @@ class DroneClient(QThread):
                     self.log_message.emit("UAV 1: TAKEOFF — telemetry xác nhận đang bay.")
                 elif not bool(value) and was_in_air:
                     self.log_message.emit("UAV 1: LANDED — telemetry xác nhận đã hạ cánh.")
+                    if self._flight_status == "RETURNING":
+                        self._record_nontracking_flight_sample(force=True)
+                        self._finish_active_flight(
+                            "RTH_COMPLETED",
+                            "PX4 telemetry xác nhận UAV đã hạ cánh sau RTH.",
+                        )
+                    elif self._active_flight_id is not None:
+                        self._finish_active_flight(
+                            "FAILED",
+                            "UAV đã hạ cánh trước khi tuyến hoàn tất hoặc RTH được xác nhận.",
+                        )
                 self._publish_latest()
 
         async def stream_flight_mode():
@@ -484,6 +519,16 @@ class DroneClient(QThread):
                 self._latest["flight_mode"] = mode
                 if mode != previous:
                     self.log_message.emit(f"UAV 1: FLIGHT MODE {mode}.")
+                    if _is_return_flight_mode(mode):
+                        self._mark_flight_returning(
+                            "PX4 tự chuyển sang chế độ Return/RTH.",
+                            event_type="RTL_DETECTED",
+                        )
+                        service = self._offboard_service
+                        if service is not None and service.active:
+                            await service.relinquish_to_px4(
+                                f"PX4 chuyển sang chế độ {mode}; tiếp tục Return."
+                            )
                     if mode == "MISSION":
                         self.mission_state_changed.emit("Mission đang chạy.")
                         self.log_message.emit(
@@ -883,6 +928,10 @@ class DroneClient(QThread):
         await self._require_live_telemetry()
         if not await self._telemetry.in_air():
             raise RuntimeError("Hold thủ công chỉ khả dụng khi UAV đang bay.")
+        if self._flight_status == "RETURNING":
+            self._finish_active_flight(
+                "STOPPED", "Người dùng thay lệnh RTH bằng Hold thủ công."
+            )
         if self._line_tracking_session is not None:
             await self._end_line_tracking(
                 "Lệnh Hold từ trang UAV dừng bám đường.",
@@ -905,8 +954,22 @@ class DroneClient(QThread):
         await self._read_safety_state()
         if not await self._telemetry.in_air():
             raise RuntimeError("RTL chỉ được gửi khi UAV đang bay.")
-        await self._stop_offboard_before_navigation("RTL")
-        await self._action.return_to_launch()
+        self._mark_flight_returning(
+            "Người dùng yêu cầu RTH; tiếp tục ghi telemetry đến khi hạ cánh.",
+            event_type="RTL_REQUESTED",
+        )
+        try:
+            await self._stop_offboard_before_navigation("RTL")
+            await self._action.return_to_launch()
+        except Exception as error:
+            if (self._active_flight_id is not None
+                    and not _is_return_flight_mode(
+                        self._latest.get("flight_mode")
+                    )):
+                self._finish_active_flight(
+                    "FAILED", f"Không thể yêu cầu RTH: {error}"
+                )
+            raise
         return "PX4 đã chấp nhận lệnh Return to Launch."
 
     async def _land(self):
@@ -916,6 +979,10 @@ class DroneClient(QThread):
         await self._require_live_telemetry()
         if not await self._telemetry.in_air():
             raise RuntimeError("Land chỉ được gửi khi UAV đang bay.")
+        if self._flight_status == "RETURNING":
+            self._finish_active_flight(
+                "STOPPED", "Người dùng thay lệnh RTH bằng Land thủ công."
+            )
         await self._stop_offboard_before_navigation("Land")
         await self._action.land()
         return "PX4 đã chấp nhận lệnh Land tại vị trí hiện tại."
@@ -1216,6 +1283,7 @@ class DroneClient(QThread):
                     )
 
             total_tracking_length = total_length + approach_length
+            await self._start_flight_log(total_length, len(segments))
             self._line_tracking_session = {
                 **tracking_segments[0],
                 "reference_speed_m_s": speed,
@@ -1229,6 +1297,7 @@ class DroneClient(QThread):
                 "route_ever_started": False,
                 "endpoint_capture_count": 0,
                 "route_area_id": str(raw_segments[0].get("area_id") or ""),
+                "route_length_m": total_length,
             }
             approach_description = (
                 f"chặng tiếp cận {approach_length:.1f} m rồi "
@@ -1263,7 +1332,16 @@ class DroneClient(QThread):
                     else "FAILED"
                 )
                 self._publish_line_tracking_state(state, str(error))
+                self._finish_active_flight(
+                    "FAILED", f"Không khởi động được bám tuyến: {error}"
+                )
                 raise
+            if (self._active_flight_id is not None
+                    and self._line_tracking_session is None
+                    and self._line_tracking_status == "COMPLETED"):
+                self._finish_active_flight(
+                    "COMPLETED", "Tuyến đã hoàn tất tại thời điểm bắt đầu."
+                )
             return (
                 f"Bắt đầu bám {len(segments)} đoạn tuyến"
                 + (f" sau chặng tiếp cận {approach_length:.1f} m"
@@ -1365,6 +1443,10 @@ class DroneClient(QThread):
         )
         if session.get("route_tracking"):
             session["route_ever_started"] = True
+        if self._flight_status == "PAUSED":
+            self._set_active_flight_status(
+                "RUNNING", "RESUMED", "Tiếp tục bám quỹ đạo sau Pause."
+            )
         self._line_tracking_status = "ACTIVE"
         current = self._require_tracking_position()
         output = self._compute_line_tracking_output(current, session)
@@ -1481,6 +1563,9 @@ class DroneClient(QThread):
                         output,
                         distance_to_endpoint,
                     )
+                    self._finish_active_flight(
+                        "COMPLETED", "Đã hoàn tất toàn bộ tuyến Polygonal Spiral."
+                    )
                     self._line_tracking_session = None
                     return
 
@@ -1514,6 +1599,26 @@ class DroneClient(QThread):
                 state = "FAULT"
             self._line_tracking_status = state
             self._publish_line_tracking_state(state, str(error))
+            if self._active_flight_id is not None:
+                if (self._flight_status == "RETURNING"
+                        or _is_return_flight_mode(
+                            self._latest.get("flight_mode")
+                        )):
+                    self._mark_flight_returning(
+                        "PX4 đang thực hiện Return/RTH.",
+                        event_type="RTL_DETECTED",
+                    )
+                else:
+                    interrupted = (
+                        not self._connected
+                        or self._latest.get("telemetry_stale") is True
+                        or "mất kết nối" in str(error).lower()
+                        or "telemetry" in str(error).lower()
+                    )
+                    self._finish_active_flight(
+                        "INTERRUPTED" if interrupted else "FAILED",
+                        str(error),
+                    )
             self._line_tracking_session = None
         finally:
             if self._line_tracking_task is asyncio.current_task():
@@ -1584,6 +1689,12 @@ class DroneClient(QThread):
                 await self._offboard_service.stop(reason)
             except Exception as error:
                 self._line_tracking_status = "FAULT"
+                self._finish_active_flight(
+                    "INTERRUPTED"
+                    if final_state in {"DISCONNECTED", "INTERRUPTED"}
+                    else "FAILED",
+                    f"{reason} PX4 chưa xác nhận Hold: {error}",
+                )
                 self._publish_line_tracking_state(
                     "FAULT",
                     f"{reason} PX4 chưa xác nhận Hold: {error}",
@@ -1592,6 +1703,16 @@ class DroneClient(QThread):
         if clear_session:
             self._line_tracking_session = None
         self._publish_line_tracking_state(final_state, reason)
+        if final_state == "PAUSED":
+            self._set_active_flight_status("PAUSED", "PAUSED", reason)
+        elif final_state == "RETURNING":
+            self._set_active_flight_status("RETURNING", "RTL_REQUESTED", reason)
+        elif final_state == "STOPPED":
+            self._finish_active_flight("STOPPED", reason)
+        elif final_state in {"DISCONNECTED", "INTERRUPTED"}:
+            self._finish_active_flight("INTERRUPTED", reason)
+        elif final_state in {"FAILED", "FAULT"}:
+            self._finish_active_flight("FAILED", reason)
 
     def _require_tracking_position(self):
         required = (
@@ -1625,6 +1746,131 @@ class DroneClient(QThread):
             north_m=current_ned.north_m + offset.north_m,
             east_m=current_ned.east_m + offset.east_m,
         )
+
+    async def _start_flight_log(self, total_path_length_m, segment_count):
+        if self._flight_logger is None:
+            raise RuntimeError("Flight logger chưa được gắn vào DroneClient.")
+        if self._active_flight_id is not None:
+            raise RuntimeError("Đã có chuyến bay đang được ghi log.")
+        future = self._flight_logger.start_flight(
+            total_path_length_m,
+            segment_count,
+            FLIGHT_LOG_TOLERANCE_M,
+        )
+        flight_id = await asyncio.wrap_future(future)
+        self._active_flight_id = int(flight_id)
+        self._flight_started_monotonic = time.monotonic()
+        self._flight_status = "RUNNING"
+        self._flight_last_sample_monotonic = None
+        self._flight_last_progress = 0.0
+        self._flight_last_segment_index = None
+        self.log_message.emit(
+            f"UAV 1: FLIGHT LOG STARTED — Flight {flight_id}."
+        )
+
+    def _set_active_flight_status(self, status, event_type, details):
+        if self._active_flight_id is None:
+            return
+        if self._flight_logger is not None:
+            self._flight_logger.record_event(
+                self._active_flight_id, event_type, details
+            )
+            self._flight_logger.set_status(
+                self._active_flight_id, status, details
+            )
+        self._flight_status = status
+
+    def _mark_flight_returning(self, details, event_type):
+        if self._active_flight_id is None:
+            return
+        if self._flight_status != "RETURNING":
+            self._set_active_flight_status("RETURNING", event_type, details)
+            self.log_message.emit(
+                f"UAV 1: FLIGHT {self._active_flight_id} RETURNING — {details}"
+            )
+
+        session = self._line_tracking_session
+        task = self._line_tracking_task
+        self._line_tracking_session = None
+        self._line_tracking_task = None
+        self._line_tracking_status = "RETURNING"
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+        if session is not None:
+            self._publish_line_tracking_state("RETURNING", details)
+
+    def _finish_active_flight(self, status, reason):
+        flight_id = self._active_flight_id
+        if flight_id is None:
+            return
+        elapsed = (
+            0.0 if self._flight_started_monotonic is None
+            else max(0.0, time.monotonic() - self._flight_started_monotonic)
+        )
+        if self._flight_logger is not None:
+            self._flight_logger.finish_flight(
+                flight_id, status, elapsed, reason
+            )
+        self.log_message.emit(
+            f"UAV 1: FLIGHT LOG FINISHED — Flight {flight_id} {status}."
+        )
+        self._active_flight_id = None
+        self._flight_started_monotonic = None
+        self._flight_status = None
+        self._flight_last_sample_monotonic = None
+        self._flight_last_progress = None
+        self._flight_last_segment_index = None
+
+    def _record_nontracking_flight_sample(self, force=False):
+        if self._active_flight_id is None:
+            return
+        now = time.monotonic()
+        if (not force and self._flight_last_sample_monotonic is not None
+                and now - self._flight_last_sample_monotonic < 0.08):
+            return
+        actual_n = _optional_finite(self._latest.get("velocity_north_m_s"))
+        actual_e = _optional_finite(self._latest.get("velocity_east_m_s"))
+        actual_d = _optional_finite(self._latest.get("velocity_down_m_s"))
+        actual_speed = (
+            None if any(value is None for value in (actual_n, actual_e, actual_d))
+            else math.sqrt(actual_n * actual_n + actual_e * actual_e + actual_d * actual_d)
+        )
+        self._queue_flight_sample({
+            "position_n_m": _optional_finite(self._latest.get("position_north_m")),
+            "position_e_m": _optional_finite(self._latest.get("position_east_m")),
+            "position_d_m": _optional_finite(self._latest.get("position_down_m")),
+            "desired_vn_m_s": None,
+            "desired_ve_m_s": None,
+            "desired_vd_m_s": None,
+            "actual_vn_m_s": actual_n,
+            "actual_ve_m_s": actual_e,
+            "actual_vd_m_s": actual_d,
+            "desired_speed_m_s": None,
+            "actual_speed_m_s": actual_speed,
+            "cross_track_error_m": None,
+            "segment_index": self._flight_last_segment_index,
+            "trajectory_progress": self._flight_last_progress,
+            "controller_state": self._flight_status,
+            "mission_state": self._flight_status,
+        }, now, force=force)
+
+    def _queue_flight_sample(self, sample, now=None, force=False):
+        if self._active_flight_id is None or self._flight_logger is None:
+            return
+        now = time.monotonic() if now is None else now
+        if (not force and self._flight_last_sample_monotonic is not None
+                and now - self._flight_last_sample_monotonic < 0.08):
+            return
+        started = self._flight_started_monotonic or now
+        payload = dict(sample)
+        payload.update({
+            "timestamp_utc": (datetime.now(timezone.utc)
+                              .isoformat(timespec="milliseconds")
+                              .replace("+00:00", "Z")),
+            "elapsed_time_s": max(0.0, now - started),
+        })
+        self._flight_last_sample_monotonic = now
+        self._flight_logger.record_sample(self._active_flight_id, payload)
 
     def _compute_line_tracking_output(self, current, session):
         result = self._tracking_service.execute(TrackingInput(
@@ -1685,6 +1931,70 @@ class DroneClient(QThread):
             segment_start_gps=session.get("segment_start_gps"),
             segment_end_gps=session.get("segment_end_gps"),
         )
+        if self._active_flight_id is not None:
+            along_track = output.projection_parameter_s * line.length_m
+            segment_index = (
+                int(session.get("segment_number", 0))
+                if session.get("segment_kind") != "approach" else None
+            )
+            progress = self._route_progress(session, along_track)
+            if state == "COMPLETED":
+                progress = 1.0
+            self._flight_last_segment_index = segment_index
+            if progress is not None:
+                self._flight_last_progress = progress
+            desired_n = _optional_finite(output.velocity_north_m_s)
+            desired_e = _optional_finite(output.velocity_east_m_s)
+            desired_d = _optional_finite(output.velocity_down_m_s)
+            actual_n = _optional_finite(self._latest.get("velocity_north_m_s"))
+            actual_e = _optional_finite(self._latest.get("velocity_east_m_s"))
+            actual_d = _optional_finite(self._latest.get("velocity_down_m_s"))
+            desired_speed = _speed_3d(desired_n, desired_e, desired_d)
+            actual_speed = _speed_3d(actual_n, actual_e, actual_d)
+            self._queue_flight_sample({
+                "position_n_m": _optional_finite(
+                    self._latest.get("position_north_m")
+                ),
+                "position_e_m": _optional_finite(
+                    self._latest.get("position_east_m")
+                ),
+                "position_d_m": _optional_finite(
+                    self._latest.get("position_down_m")
+                ),
+                "desired_vn_m_s": desired_n,
+                "desired_ve_m_s": desired_e,
+                "desired_vd_m_s": desired_d,
+                "actual_vn_m_s": actual_n,
+                "actual_ve_m_s": actual_e,
+                "actual_vd_m_s": actual_d,
+                "desired_speed_m_s": desired_speed,
+                "actual_speed_m_s": actual_speed,
+                "cross_track_error_m": _optional_finite(
+                    output.cross_track_error_m
+                ),
+                "segment_index": segment_index,
+                "trajectory_progress": progress,
+                "controller_state": state,
+                "mission_state": self._flight_status or state,
+            })
+
+    @staticmethod
+    def _route_progress(session, along_track_m):
+        total_length = _optional_finite(session.get("route_length_m"))
+        if total_length is None or total_length <= 0.0:
+            return None
+        if session.get("segment_kind") == "approach":
+            return 0.0
+        current_number = int(session.get("segment_number", 0))
+        completed = sum(
+            float(segment.get("segment_length_m", 0.0))
+            for segment in session.get("segments", ())
+            if segment.get("segment_kind") != "approach"
+            and int(segment.get("segment_number", 0)) < current_number
+        )
+        current_length = _optional_finite(session.get("segment_length_m")) or 0.0
+        current_completed = max(0.0, min(current_length, float(along_track_m)))
+        return max(0.0, min(1.0, (completed + current_completed) / total_length))
 
     def _publish_line_tracking_state(self, state, message, **values):
         self._line_tracking_status = state
@@ -1695,6 +2005,14 @@ class DroneClient(QThread):
 
     async def _check_offboard_safety(self):
         await self._require_live_telemetry()
+        mode = self._latest.get("flight_mode")
+        if _is_return_flight_mode(mode):
+            if (self._offboard_service is not None
+                    and self._offboard_service.active):
+                return mode
+            raise RuntimeError(
+                f"PX4 đang ở chế độ Return ({mode}); không thể bắt đầu Offboard."
+            )
         if self._latest.get("armed") is not True:
             raise RuntimeError("UAV chưa Armed; Offboard không tự Arm UAV.")
         if self._latest.get("in_air") is not True:
@@ -1715,7 +2033,7 @@ class DroneClient(QThread):
                 f"PX4 còn cảnh báo {severity}: "
                 f"{self._latest.get('px4_status_text') or 'không rõ nguyên nhân'}"
             )
-        return self._latest.get("flight_mode")
+        return mode
 
     async def _require_offboard_multicopter(self):
         vehicle_type_method = getattr(self._drone, "vehicle_type", None)
@@ -1753,7 +2071,7 @@ class DroneClient(QThread):
             try:
                 await self._end_line_tracking(
                     "Ứng dụng đang đóng; dừng bám đường và yêu cầu PX4 Hold.",
-                    final_state="STOPPED",
+                    final_state="INTERRUPTED",
                     clear_session=True,
                 )
             except Exception as error:
@@ -1769,6 +2087,11 @@ class DroneClient(QThread):
                 self.log_message.emit(
                     f"UAV 1: OFFBOARD STOP khi đóng ứng dụng thất bại — {error}"
                 )
+        if self._active_flight_id is not None:
+            self._finish_active_flight(
+                "INTERRUPTED",
+                "Ứng dụng đóng trước khi có xác nhận kết thúc chuyến bay.",
+            )
 
     def _schedule_offboard_safety_stop(self, reason):
         service = self._offboard_service
@@ -2014,6 +2337,11 @@ class DroneClient(QThread):
                 self.log_message.emit(
                     f"UAV 1: Không dừng được line tracking khi mất kết nối: {error}"
                 )
+        if self._active_flight_id is not None:
+            self._finish_active_flight(
+                "INTERRUPTED",
+                f"Mất kết nối trước khi xác nhận kết thúc: {reason}",
+            )
         if self._offboard_service is not None and self._offboard_service.active:
             try:
                 await self._offboard_service.stop(
@@ -2083,6 +2411,36 @@ def _finite_command(label, value):
     if not math.isfinite(numeric):
         raise ValueError(f"{label} phải là số hữu hạn.")
     return numeric
+
+
+def _optional_finite(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def _speed_3d(north_m_s, east_m_s, down_m_s):
+    if any(value is None for value in (north_m_s, east_m_s, down_m_s)):
+        return None
+    return math.sqrt(
+        north_m_s * north_m_s
+        + east_m_s * east_m_s
+        + down_m_s * down_m_s
+    )
+
+
+def _is_return_flight_mode(mode):
+    if mode is None:
+        return False
+    normalized = str(mode).strip().upper().replace("-", "_").replace(" ", "_")
+    return normalized in {
+        "RTL", "AUTO_RTL", "RETURN_TO_LAUNCH", "AUTO_RETURN_TO_LAUNCH",
+        "RETURN", "AUTO_RETURN",
+    }
 
 
 def _point_distance(first, second):

@@ -11,7 +11,9 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from flight_logging.flight_logger import FlightLogger
 from .map_page import MapPage
+from .performance_analysis_page import PerformanceAnalysisPage
 from .tracking_test_page import TrackingTestPage
 from .uav_page import UavPage
 
@@ -30,6 +32,7 @@ class GPSMap(QWidget):
             "font-family: 'Segoe UI', Arial; }"
         )
 
+        self.flight_logger = FlightLogger()
         self._create_pages()
         self._create_layout()
         self._connect_navigation()
@@ -41,6 +44,8 @@ class GPSMap(QWidget):
         self.bridge = self.map_page.bridge
         self.tracking_test_page = TrackingTestPage(self)
         self.uav_page = UavPage(self)
+        self.uav_page.drone_client.set_flight_logger(self.flight_logger)
+        self.performance_page = PerformanceAnalysisPage(self.flight_logger, self)
         self.tracking_test_page.set_uav_page(self.uav_page)
         self.map_page.set_uav_page(self.uav_page)
         self.uav_page.telemetry_updated.connect(
@@ -58,6 +63,7 @@ class GPSMap(QWidget):
         self.pages.addWidget(self.map_page)
         self.pages.addWidget(self.uav_page)
         self.pages.addWidget(self.tracking_test_page)
+        self.pages.addWidget(self.performance_page)
 
     def _create_layout(self):
         root_layout = QVBoxLayout(self)
@@ -118,9 +124,13 @@ class GPSMap(QWidget):
         self.tracking_test_nav_button = self._make_nav_button(
             "🧪\nTest NCTEF", sidebar
         )
+        self.performance_nav_button = self._make_nav_button(
+            "📊\nPhân tích", sidebar
+        )
         layout.addWidget(self.map_nav_button)
         layout.addWidget(self.uav_nav_button)
         layout.addWidget(self.tracking_test_nav_button)
+        layout.addWidget(self.performance_nav_button)
 
         for label in (
             "▤\nKế hoạch",
@@ -162,12 +172,14 @@ class GPSMap(QWidget):
         self.tracking_test_nav_button.clicked.connect(
             self.show_tracking_test_page
         )
+        self.performance_nav_button.clicked.connect(self.show_performance_page)
 
     def show_map_page(self):
         self.pages.setCurrentWidget(self.map_page)
         self.map_nav_button.setChecked(True)
         self.uav_nav_button.setChecked(False)
         self.tracking_test_nav_button.setChecked(False)
+        self.performance_nav_button.setChecked(False)
         QTimer.singleShot(
             100,
             lambda: self.map_view.page().runJavaScript(
@@ -180,18 +192,28 @@ class GPSMap(QWidget):
         self.map_nav_button.setChecked(False)
         self.uav_nav_button.setChecked(True)
         self.tracking_test_nav_button.setChecked(False)
+        self.performance_nav_button.setChecked(False)
 
     def show_tracking_test_page(self):
         self.pages.setCurrentWidget(self.tracking_test_page)
         self.map_nav_button.setChecked(False)
         self.uav_nav_button.setChecked(False)
         self.tracking_test_nav_button.setChecked(True)
+        self.performance_nav_button.setChecked(False)
         QTimer.singleShot(
             100,
             lambda: self.tracking_test_page.map_view.page().runJavaScript(
                 "if (window.invalidateMapSize) window.invalidateMapSize();"
             ),
         )
+
+    def show_performance_page(self):
+        self.pages.setCurrentWidget(self.performance_page)
+        self.map_nav_button.setChecked(False)
+        self.uav_nav_button.setChecked(False)
+        self.tracking_test_nav_button.setChecked(False)
+        self.performance_nav_button.setChecked(True)
+        self.performance_page.refresh()
 
     def _update_connection_header(self, connected, message):
         self.connection_status.setText(
@@ -223,4 +245,5 @@ class GPSMap(QWidget):
                     event.ignore()
                     return
             self.uav_page.drone_client.stop_worker()
+        self.flight_logger.close()
         event.accept()

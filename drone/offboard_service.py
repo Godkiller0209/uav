@@ -218,6 +218,21 @@ class OffboardService:
             self._state_changed(state, detail)
             return "Offboard đã dừng; PX4 chuyển sang Hold."
 
+    async def relinquish_to_px4(self, reason):
+        """Stop local setpoint supervision after PX4 takes over a return mode."""
+        async with self._lock:
+            task = self._watchdog_task
+            self._watchdog_task = None
+            if task is not None and task is not asyncio.current_task():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            self._active = False
+            self._faulted = False
+            self._started_at = None
+            self._position_setpoint = None
+            self._yaw_deg = None
+            self._state_changed("EXTERNAL_CONTROL", str(reason))
+
     async def _stop_sdk_with_retry(self):
         last_error = None
         for attempt in range(SDK_STOP_ATTEMPTS):
@@ -236,10 +251,14 @@ class OffboardService:
         try:
             while self._active:
                 await asyncio.sleep(WATCHDOG_INTERVAL_S)
-                await self._safety_check()
+                mode = await self._safety_check()
+                if _is_return_flight_mode(mode):
+                    await self.relinquish_to_px4(
+                        f"PX4 is controlling navigation in {mode}; Offboard yielded."
+                    )
+                    return
                 if (time.monotonic() - self._started_at
                         >= OFFBOARD_MODE_TIMEOUT_S):
-                    mode = await self._safety_check()
                     if mode != "OFFBOARD":
                         raise RuntimeError(
                             f"PX4 chuyển khỏi Offboard (Flight Mode={mode or 'UNKNOWN'})."
@@ -297,3 +316,13 @@ class OffboardService:
             hold_down_m,
             hold_relative_altitude_m,
         )
+
+
+def _is_return_flight_mode(mode):
+    if mode is None:
+        return False
+    normalized = str(mode).strip().upper().replace("-", "_").replace(" ", "_")
+    return normalized in {
+        "RTL", "AUTO_RTL", "RETURN_TO_LAUNCH", "AUTO_RETURN_TO_LAUNCH",
+        "RETURN", "AUTO_RETURN",
+    }

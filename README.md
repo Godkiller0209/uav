@@ -41,10 +41,13 @@ luồng Mission cũ được giữ lại để tiếp tục dùng.
 - Phase 8 **hoàn thành theo xác nhận người dùng trên PX4 SITL**: tab Mission trên
   bản đồ chính bám toàn tuyến Polygonal Spiral nhiều segment, có chặng tiếp cận,
   Pause/Resume/Stop và kết thúc bằng Hold. Không có log kết quả từng lượt trong repo.
+- Phase 9 đã được nối vào luồng bám tuyến trang Bản đồ: ghi samples/events vào
+  một SQLite `data/flight_logs.db`, có trang Performance Analysis và metrics
+  trực tiếp. Code đã triển khai; chưa được xác nhận bằng lượt SITL Phase 9.
 - PX4 từng báo `Yaw estimate error`; kiểm tra trạng thái preflight hiện tại và
   không Arm/Takeoff nếu cảnh báo còn.
 - Chưa triển khai profile độ cao theo tuyến, Cascaded PID, Backstepping hay
-  điều phối nhiều UAV. CSV và metrics tracking thuộc Phase 9, chưa triển khai.
+  điều phối nhiều UAV. Xuất CSV chưa thuộc phạm vi Phase 9 hiện tại.
 
 ## Phương pháp Archimedean Spiral
 
@@ -338,6 +341,45 @@ theo từng lượt không được lưu trong repository.
 Ứng dụng không tự Arm/Takeoff; chỉ dùng PX4 SITL. `V_ref` tối đa 5.0 m/s,
 nhưng nên bắt đầu thấp. Kiểm tra cảnh báo PX4 và trạng thái failsafe trước mỗi
 lượt bay.
+
+### Ghi log và phân tích hiệu suất · Phase 9 đang chờ kiểm thử SITL
+
+Mỗi lần **Bắt đầu bám quỹ đạo** hợp lệ trên trang Bản đồ tạo Flight ID mới.
+Tất cả flight, mẫu telemetry và sự kiện được lưu trong một SQLite:
+`data/flight_logs.db`. Writer chạy ở thread riêng, gom mẫu theo batch; khi mở
+lại ứng dụng, flight còn trạng thái hoạt động được đổi thành `INTERRUPTED` vì
+không thể khẳng định UAV đã hạ cánh. Không tạo CSV riêng cho mỗi flight.
+
+1. Tạo hoặc chọn Polygonal Spiral, kết nối PX4 SITL, chờ telemetry Fresh/local
+   position OK, xác nhận SITL và kiểm tra preflight.
+2. Arm/Takeoff thủ công theo workflow Phase 8 rồi nhấn **Bắt đầu bám quỹ đạo**.
+   Mở trang **Phân tích**: Flight mới phải xuất hiện với trạng thái `RUNNING`;
+   các metric và biểu đồ được cập nhật khoảng 2 lần/giây trong khi log nhận mẫu
+   khoảng 10 Hz khi NCTEF đang bám.
+3. Chọn tab Flight khác để xem riêng lịch sử của flight đó. Biểu đồ vận tốc so
+   sánh độ lớn desired/actual NED; biểu đồ cross-track có đường 0 và ngưỡng
+   ±1.5 m. Rê chuột để xem giá trị và dùng bánh xe chuột để phóng/thu thời gian.
+4. Dùng một tuyến đủ dài để có thể nhấn **RTL** khi Flight vẫn `RUNNING` (hoặc
+   đang `PAUSED`); nếu tuyến đã hoàn tất trước đó, log đã đóng và RTL tiếp theo
+   không thuộc Flight ấy. Flight phải thành
+   `RETURNING`, tiếp tục ghi actual telemetry và chỉ thành `RTH_COMPLETED` khi
+   telemetry PX4 xác nhận đã hạ cánh. Nếu mất kết nối trước xác nhận hạ cánh,
+   trạng thái là `INTERRUPTED`.
+5. Sau khi flight kết thúc, chọn tab của nó và **Xóa chuyến bay**. Xác nhận hộp
+   thoại; chỉ Flight đã chọn cùng samples/events bị xóa. Flight đang chạy hoặc
+   `RETURNING` không thể xóa. Khởi động lại GUI để xác nhận flight đã xóa không
+   xuất hiện và các flight khác vẫn còn.
+
+Metrics là RMS, max absolute và mean absolute cross-track trên các mẫu có
+`cross_track_error_m`; Completion là tiến độ quỹ đạo lớn nhất đã ghi; Duration
+là thời gian từ Start đến kết thúc (bao gồm RTH); Segment transitions chỉ đếm
+các đoạn tuyến đã lưu, không tính chặng tiếp cận. Time within tolerance là tỷ
+lệ thời gian dựa trên các khoảng mẫu có CTE hợp lệ trong ±1.5 m. Trước khi có
+mẫu hợp lệ, GUI hiển thị `N/A`.
+
+Phase 9 đã được triển khai trong source nhưng **chưa nghiệm thu**. Cần xác nhận
+trên SITL rằng ghi log, cập nhật khi đang bay, RTH đến khi hạ cánh, xóa riêng
+flight và khôi phục lịch sử sau khởi động lại đều hoạt động như mô tả.
 
 ## Kiểm tra
 

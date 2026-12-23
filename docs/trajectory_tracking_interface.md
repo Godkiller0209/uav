@@ -6,7 +6,8 @@ và trang kiểm thử offline. Phase 7 nối cùng controller vào telemetry PX
 Offboard để bám một đoạn AB trên SITL; người dùng đã xác nhận Phase 7 hoàn thành
 trên SITL. Phase 8 thêm giao diện Mission trên trang bản đồ chính để bám ordered
 Polygonal Spiral segments; người dùng cũng xác nhận Phase 8 hoàn thành trên
-SITL. Repository không lưu log chi tiết hay số đo từng lượt.
+SITL. Repository không commit log runtime hoặc số đo từng lượt; dữ liệu runtime
+được lưu cục bộ trong `data/flight_logs.db`.
 
 ## NCTEF Phase 5
 
@@ -116,6 +117,47 @@ sau khi operator xác nhận PX4 SITL. Giao diện chính dùng lại `UavPage` 
 --check` đã được ghi nhận khi triển khai. Người dùng hiện xác nhận đã kiểm thử
 Phase 8 trên PX4 SITL và phase đạt; chi tiết từng tiêu chí/kết quả đo không được
 lưu trong repository. Không có kết quả mới về unit/mock tests trong lần xác nhận.
+
+## Flight logging và Performance Analysis · Phase 9
+
+Mỗi lần bắt đầu bám Polygonal Spiral hợp lệ trên trang Bản đồ tạo một Flight ID
+mới trong `data/flight_logs.db`. SQLite chứa bảng `flights` (summary/status),
+`flight_samples` (mẫu theo timestamp UTC và elapsed time) và `flight_events`
+(Start, Pause/Resume, RTL và kết thúc). Samples giữ vị trí Local NED, desired
+và actual velocity NED, độ lớn speed, signed cross-track, segment, progress,
+controller state và mission state. Desired lấy từ output NCTEF; actual lấy từ
+PX4 telemetry. Chặng tiếp cận có `segment_index=NULL`, vì không thuộc các
+segment đã lưu trong route.
+
+`FlightLogger` nhận lệnh qua queue và ghi SQLite trên thread riêng, gom mẫu
+theo batch; MAVSDK tracking loop chỉ đưa mẫu vào queue. Khi NCTEF hoạt động,
+mẫu được phát khoảng 10 Hz. Performance Analysis poll khoảng 2 Hz, tải samples
+tăng dần cho tab đang chọn, để lịch sử dài của các tab khác không bị nạp liên
+tục. Database được khởi tạo từ đường dẫn dựa trên `__file__`, không dựa vào
+thư mục terminal; SQLite connections được đóng sau mỗi operation.
+
+`PerformanceAccumulator` tính RMS CTE, max absolute CTE và mean absolute CTE
+trên các sample CTE hợp lệ; completion là tiến độ lớn nhất đã quan sát; segment
+transitions chỉ đếm thay đổi giữa các segment route; duration lấy elapsed time
+đến khi flight kết thúc. Time within tolerance dùng tỷ lệ khoảng thời gian có
+CTE hợp lệ nằm trong ±1.5 m. Nếu chưa có đủ mẫu, card hiển thị `N/A`.
+
+Trang `GUI/performance_analysis_page.py` có tab riêng từng Flight, metric cards,
+biểu đồ desired/actual speed và CTE với e=0/±1.5 m, tooltip, zoom và xóa Flight
+đã kết thúc. Xóa dùng SQLite foreign-key cascade cho đúng Flight, samples và
+events; Flight RUNNING/PAUSED/RETURNING bị chặn xóa. Khi app khởi động lại, các
+record còn active được chuyển `INTERRUPTED` vì không thể khẳng định trạng thái
+landing sau khi process đã dừng.
+
+Khi operator yêu cầu RTL hoặc PX4 telemetry báo mode Return, flight chuyển
+`RETURNING` và log tiếp tục nhận actual NED telemetry đến khi `in_air=False`;
+chỉ khi đó mới kết thúc `RTH_COMPLETED`. Mất kết nối trước xác nhận landing
+kết thúc `INTERRUPTED`, không được xem như RTH thành công. Pause giữ flight ở
+`PAUSED`; Stop/Hold kết thúc `STOPPED`; hoàn tất toàn tuyến là `COMPLETED`.
+
+**Tình trạng Phase 9:** source đã triển khai nhưng chưa có GUI/SITL acceptance
+run. Dùng workflow ở README để xác nhận cập nhật live, RTH đến landing, tách
+hai Flight, xóa riêng và giữ lịch sử sau khi mở lại ứng dụng.
 
 ## Tích hợp quỹ đạo trong các phase sau
 
