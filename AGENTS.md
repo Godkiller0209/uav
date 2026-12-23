@@ -13,7 +13,7 @@ Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinea
 - Phase 5: HOÀN THÀNH theo xác nhận người dùng. NCTEF 2D offline cho một đường thẳng; Q/P/A/B hiển thị theo Descartes gốc O, t/n và vận tốc hiển thị `(x,y)=(East,North)`. Bản đồ vẽ AB đỏ nét đứt, t xanh dương, n xanh lá và V_d tím; luật NCTEF giữ nguyên. Người dùng xác nhận toàn bộ tiêu chí kiểm thử GUI và tự động đạt. Bộ 80 tests đã đạt trước cập nhật giao diện gần nhất; phiên này không chạy lại tests.
 - Phase 6: Offboard đã được nghiệm thu trong luồng bám Phase 7 theo xác nhận SITL của người dùng; chưa có kiểm tra standalone riêng.
 - Phase 7: hoàn thành theo xác nhận của người dùng trên PX4 SITL; NCTEF bám một đoạn bằng telemetry và Offboard.
-- Phase 8: luồng bám nhiều segment hoàn thành theo xác nhận SITL. Phần bổ sung hiện tại cho đoạn cuối vào trọng tâm polygon offset đã triển khai nhưng chưa nghiệm thu SITL.
+- Phase 8: luồng bám nhiều line segment hoàn thành theo xác nhận SITL. Bổ sung `terminal_transition` vào tâm và bo góc `circular_arc` analytic đã triển khai nhưng chưa nghiệm thu SITL.
 - Phase 9: flight logging SQLite, metrics và trang Performance đã triển khai; đang chờ người dùng kiểm thử SITL.
 - Phase 10: chưa bắt đầu. PX4 từng báo `Yaw estimate error`; luôn xem trạng thái preflight/failsafe trước mỗi lượt và không Arm/Takeoff nếu cảnh báo còn. Không thử UAV thật.
 
@@ -24,7 +24,7 @@ Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinea
 - coverage_path_planning giữ Zigzag waypoint; mission/mission_service.py đọc data/waypoints.json và tạo MAVSDK MissionPlan.
 - trajectory_planning giữ Archimedean Spiral và Polygonal Inward Spiral. Giữ hai planner tách biệt.
 - drone/drone_client.py quản lý MAVSDK trong QThread và asyncio loop riêng. drone/vehicle_state.py chuẩn hóa telemetry cho GUI.
-- Planner Spiral dùng local XY: X=East, Y=North. Telemetry MAVSDK local position dùng NED: North, East, Down. `trajectory_planning/coordinate_transform.py` đổi các hệ này; adapter Phase 4 đổi XY sang N/E ngang; NCTEF offline Phase 5 được dùng lại để bám tuyến qua Offboard ở Phase 7/8.
+- Planner Spiral dùng local XY: X=East, Y=North. Telemetry MAVSDK local position dùng NED: North, East, Down. `trajectory_planning/coordinate_transform.py` đổi các hệ này; adapter Phase 4 đổi XY sang N/E ngang và xác thực line/circular arc; NCTEF offline Phase 5 được dùng lại để bám tuyến qua Offboard ở Phase 7/8.
 - `GUI.map_mission_bridge.MapMissionBridge` nạp và kiểm tra Polygonal Spiral theo area rồi dùng lại `UavPage`/`DroneClient` hiện có. Mission waypoint vẫn là chức năng riêng; tuyến Spiral không được đổi thành MissionPlan.
 
 ## Cách làm
@@ -122,9 +122,9 @@ Giao diện nằm trong trang **Test NCTEF**: nút **Test Offboard** chuyển pa
 
 **Đã hoàn thành theo xác nhận người dùng trên PX4 SITL:** tab Mission bám lần lượt các đoạn Polygonal Spiral đã lưu, có chặng tiếp cận, NCTEF, Pause/Resume/Stop và kết thúc bằng Hold. Không tự Arm/Takeoff; chỉ chạy khi SITL, telemetry và health đạt.
 
-**Bổ sung hiện tại, chưa nghiệm thu SITL:** lớp offset cuối được quét theo một cung mở, dừng ở điểm N tìm bằng tia trên cùng quy tắc hình học chuyển lớp, rồi thêm segment bậc nhất `terminal_transition` từ N tới trọng tâm diện tích của polygon offset cuối. Segment được lưu trong trajectory JSON và đưa vào tracker như các đoạn khác. Adapter xác thực trọng tâm, điểm đầu nằm trên biên cuối và segment này chỉ xuất hiện đúng một lần ở cuối. Tuyến JSON cũ vẫn xem trước được nhưng không thể Start cho tới khi tạo lại tuyến trong tab Khu vực.
+**Bổ sung hiện tại, chưa nghiệm thu SITL:** lớp offset cuối được quét mở, dừng ở N rồi có `terminal_transition` từ N tới trọng tâm. Tham số R thêm các segment `circular_arc` tiếp tuyến với line ở góc phù hợp. R là bán kính yêu cầu tối đa; planner giảm R nếu đoạn ngắn để giữ tối thiểu nửa chiều dài line. Góc dưới 3° không cần bo; góc từ 170° bị bỏ qua. JSON lưu phương trình tham số analytic, không lưu mẫu cung. Adapter xác thực phương trình/continuity; map chỉ lấy mẫu cung để vẽ. Tracker tìm Q trên cung và áp dụng NCTEF theo tangent; độ lớn vận tốc đặt giữ bằng V_ref trên line và cung. Tuyến JSON cũ vẫn đọc/bám như trước nhưng cần Generate lại để có cung.
 
-**Bạn kiểm thử phần bổ sung:** tạo lại Polygonal Spiral, xác nhận lớp cuối không khép kín, có đúng một đoạn nét đứt từ N vào trọng tâm lớp offset trong cùng và endpoint cuối ở trọng tâm. Trên PX4 SITL, chạy tuyến tốc độ thấp; xác nhận UAV bám đoạn cuối, hoàn tất rồi chuyển sang `HOLD`. Không Arm/Takeoff nếu PX4 báo preflight/failsafe; không thử UAV thật.
+**Bạn kiểm thử phần bổ sung:** tạo lại Polygonal Spiral, xác nhận có cung bo giữa line phù hợp, tooltip hiện phương trình tham số, số cung/bán kính hợp lý; đồng thời xác nhận lớp cuối có một đoạn tới trọng tâm. Trên PX4 SITL, chạy với V_ref thấp; xác nhận UAV bám qua cung và đoạn cuối, hoàn tất rồi chuyển `HOLD`. Không Arm/Takeoff nếu PX4 báo preflight/failsafe; không thử UAV thật.
 
 ### Phase 9 — GUI, log và metrics
 
@@ -158,7 +158,7 @@ Giao diện nằm trong trang **Test NCTEF**: nút **Test Offboard** chuyển pa
 - Độ cao mục tiêu khi bám Polygonal Spiral lấy từ ô `Độ cao Takeoff` trên trang UAV, đơn vị mét trên mặt đất; dùng cùng giá trị đã cấu hình để Takeoff. Đây không phải elevation của world hay altitude AMSL. Dùng `relative_altitude_m` làm phản hồi độ cao; khi đổi sang NED phải tính theo vertical origin và nhớ Down dương hướng xuống.
 - Không coi X của Spiral là North: planner hiện dùng X=East, Y=North. Đổi sang NED phải hoán đổi đúng thành phần ngang; không suy ra Down khi chưa có altitude reference/target.
 - Code hiện lưu Polygonal Spiral trong data/polygonal_spiral_trajectories.json; Archimedean trong data/trajectories.json; Zigzag/Mission trong data/waypoints.json. Chi tiết schema nằm trong docs/architecture_uav_control.md.
-- Polygonal Spiral hiện nhận polygon lồi và lưu các đoạn thẳng; chưa có fillet/Entry/Return hay Offboard. Không thay thuật toán khi chỉ làm adapter/controller.
+- Polygonal Spiral nhận polygon lồi, lưu line cùng tùy chọn circular fillet và terminal transition; Entry từ vị trí UAV là segment runtime, Return không thuộc planner tuyến tìm kiếm. Không thay thuật toán nền khi chỉ làm adapter/controller.
 
 ## Môi trường và kiểm tra
 

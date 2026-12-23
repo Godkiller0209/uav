@@ -1,8 +1,8 @@
 """Validate saved polygonal spiral geometry and adapt it for path tracking.
 
-The planner's stored line equations and JSON schema remain the source of truth.
-This module creates an in-memory horizontal NED view for later tracking; it
-does not invent altitude or write normalized data back to the trajectory file.
+The planner's stored line and circular arc equations and JSON schema remain the
+source of truth. This module creates an in-memory horizontal NED view for later
+tracking; it does not invent altitude or write normalized data back to JSON.
 """
 
 from dataclasses import dataclass
@@ -27,8 +27,20 @@ class LineEquation:
 
 
 @dataclass(frozen=True)
+class CircularArcEquation:
+    """Analytic circular arc in the planner's East/North frame."""
+
+    form: str
+    center_east_m: float
+    center_north_m: float
+    radius_m: float
+    theta_start_rad: float
+    theta_sweep_rad: float
+
+
+@dataclass(frozen=True)
 class PathSegment:
-    """A geometric line segment represented as a horizontal NED displacement.
+    """A line or circular arc in horizontal NED coordinates.
 
     ``start_ned_m`` and ``end_ned_m`` are offsets from the UAV GPS origin
     recorded when the route was generated. Their Down component is zero only
@@ -44,7 +56,11 @@ class PathSegment:
     length_m: float
     tangent_north: float
     tangent_east: float
-    equation: LineEquation
+    equation: LineEquation | CircularArcEquation
+    center_ned_m: LocalNED | None = None
+    radius_m: float | None = None
+    theta_start_rad: float | None = None
+    theta_sweep_rad: float | None = None
 
 
 @dataclass(frozen=True)
@@ -62,7 +78,7 @@ class AdaptedPolygonalSpiral:
 
 
 def adapt_polygonal_spiral(trajectory, expected_area_id=None):
-    """Validate a saved/generated Polygonal Spiral and return NED line data.
+    """Validate a saved/generated Polygonal Spiral and return NED path data.
 
     The planner stores absolute GPS and local EN coordinates, plus each
     segment's equation relative to the generation-time UAV origin. The
@@ -116,8 +132,9 @@ def adapt_polygonal_spiral(trajectory, expected_area_id=None):
     if _integer(trajectory.get("geometry_order"),
                 "geometry_order", minimum=1) != 1:
         raise ValueError("Quỹ đạo phải chứa hình học bậc nhất.")
-    if trajectory.get("smoothed") is not False:
-        raise ValueError("Quỹ đạo phải giữ các đoạn thẳng chưa làm mượt.")
+    smoothing_radius_m = _nonnegative_number(
+        trajectory.get("smoothing_radius_m", 0.0), "smoothing_radius_m"
+    )
     if _integer(trajectory.get("discontinuity_count"),
                 "discontinuity_count", minimum=0) != 0:
         raise ValueError("Quỹ đạo khai báo có điểm đứt.")
@@ -195,7 +212,7 @@ def adapt_polygonal_spiral(trajectory, expected_area_id=None):
             )
         kind = segment.get("type")
         if kind not in {
-            "boundary_scan", "transition", "terminal_transition"
+            "boundary_scan", "transition", "terminal_transition", "circular_arc"
         }:
             raise ValueError(f"Segment {index} có type không hỗ trợ.")
         layer_index = _integer(
@@ -223,11 +240,19 @@ def adapt_polygonal_spiral(trajectory, expected_area_id=None):
                 (vertex["x_m"], vertex["y_m"])
                 for vertex in final_layer_vertices
             ]
-            if not _point_on_polygon_boundary(
-                    (start_point["x_m"], start_point["y_m"]),
-                    final_vertices):
+            terminal_start = (start_point["x_m"], start_point["y_m"])
+            starts_on_boundary = _point_on_polygon_boundary(
+                terminal_start, final_vertices
+            )
+            starts_after_fillet = (
+                index > 1
+                and segments[index - 2].get("type") == "circular_arc"
+                and segments[index - 2].get("smooths_segment_types")
+                == ["boundary_scan", "terminal_transition"]
+            )
+            if not starts_on_boundary and not starts_after_fillet:
                 raise ValueError(
-                    f"Segment {index} không bắt đầu trên biên offset cuối."
+                    f"Segment {index} không bắt đầu trên biên cuối hoặc sau cung bo N."
                 )
             start_vertex = final_vertices[start_vertex_index]
             if math.dist(
@@ -237,8 +262,6 @@ def adapt_polygonal_spiral(trajectory, expected_area_id=None):
                     "Lớp offset cuối vẫn khép kín về điểm bắt đầu trước khi vào tâm."
                 )
 
-        dx = end_point["x_m"] - start_point["x_m"]
-        dy = end_point["y_m"] - start_point["y_m"]
         if index == 1:
             _require_pair_close(
                 (start_point["x_m"], start_point["y_m"]),
@@ -246,24 +269,12 @@ def adapt_polygonal_spiral(trajectory, expected_area_id=None):
                 _GEOMETRY_TOLERANCE_M,
                 "Điểm bắt đầu quỹ đạo không khớp segment đầu tiên.",
             )
-        length = _positive_number(segment.get("length_m"), f"segment {index} length_m")
-        local_length = math.hypot(dx, dy)
-        _require_close(length, local_length, _POSITION_TOLERANCE_M,
-                       f"Độ dài segment {index} không khớp hai đầu mút.")
-
+        length = _positive_number(
+            segment.get("length_m"), f"segment {index} length_m"
+        )
         geometry = _require_mapping(
             segment.get("geometry"), f"segment {index} geometry"
         )
-        if geometry.get("kind") != "line":
-            raise ValueError(f"Segment {index} không phải hình học line.")
-        _validate_parameterization(
-            geometry.get("parameterization"),
-            (start_point["x_m"], start_point["y_m"]),
-            (dx, dy),
-            index,
-            "geometry",
-        )
-
         relative = _require_mapping(
             segment.get("uav_relative_geometry"),
             f"segment {index} uav_relative_geometry",
@@ -294,6 +305,61 @@ def adapt_polygonal_spiral(trajectory, expected_area_id=None):
             f"Tọa độ UAV-relative cuối segment {index} không khớp GPS/frame.",
         )
 
+        if kind == "circular_arc":
+            if geometry.get("kind") != "circular_arc":
+                raise ValueError(f"Segment {index} thiếu hình học circular_arc.")
+            arc = _validate_arc_segment(
+                segment,
+                geometry,
+                relative,
+                start_point,
+                end_point,
+                relative_start,
+                relative_end,
+                local_origin,
+                local_uav_origin,
+                length,
+                index,
+            )
+            equation = arc["equation"]
+            center_ned = planner_xy_to_ned(
+                arc["center_relative_xy_m"][0],
+                arc["center_relative_xy_m"][1],
+            )
+            tangent = arc["tangent_start_xy"]
+            path_segments.append(PathSegment(
+                index=index,
+                kind=kind,
+                layer_index=layer_index,
+                start_ned_m=planner_xy_to_ned(*relative_start),
+                end_ned_m=planner_xy_to_ned(*relative_end),
+                length_m=length,
+                tangent_north=tangent[1],
+                tangent_east=tangent[0],
+                equation=equation,
+                center_ned_m=center_ned,
+                radius_m=arc["radius_m"],
+                theta_start_rad=arc["theta_start_rad"],
+                theta_sweep_rad=arc["theta_sweep_rad"],
+            ))
+            previous_end = relative_end
+            total_length += length
+            continue
+
+        if geometry.get("kind") != "line":
+            raise ValueError(f"Segment {index} không phải hình học line.")
+        dx = end_point["x_m"] - start_point["x_m"]
+        dy = end_point["y_m"] - start_point["y_m"]
+        local_length = math.hypot(dx, dy)
+        _require_close(length, local_length, _POSITION_TOLERANCE_M,
+                       f"Độ dài segment {index} không khớp hai đầu mút.")
+        _validate_parameterization(
+            geometry.get("parameterization"),
+            (start_point["x_m"], start_point["y_m"]),
+            (dx, dy),
+            index,
+            "geometry",
+        )
         relative_dx = relative_end[0] - relative_start[0]
         relative_dy = relative_end[1] - relative_start[1]
         relative_length = math.hypot(relative_dx, relative_dy)
@@ -332,6 +398,17 @@ def adapt_polygonal_spiral(trajectory, expected_area_id=None):
             equation=equation,
         ))
         total_length += length
+
+    curve_count = sum(segment.kind == "circular_arc" for segment in path_segments)
+    declared_curve_count = trajectory.get("smoothing_curve_count")
+    if declared_curve_count is not None and _integer(
+            declared_curve_count, "smoothing_curve_count", minimum=0
+    ) != curve_count:
+        raise ValueError("smoothing_curve_count không khớp danh sách cung.")
+    if trajectory.get("smoothed", False) != bool(curve_count):
+        raise ValueError("Metadata smoothed không khớp danh sách cung tròn.")
+    if curve_count and smoothing_radius_m <= 0.0:
+        raise ValueError("Quỹ đạo có cung nhưng smoothing_radius_m không hợp lệ.")
 
     path_length = _positive_number(
         trajectory.get("path_length_m"), "path_length_m"
@@ -396,6 +473,195 @@ def _point_on_polygon_boundary(point, vertices):
         if distance <= _POSITION_TOLERANCE_M:
             return True
     return False
+
+
+def _validate_arc_segment(
+        segment, geometry, relative, start_point, end_point, relative_start,
+        relative_end, local_origin, local_uav_origin, length, index):
+    center = _trajectory_point(
+        geometry.get("center"), index, "circular arc center"
+    )
+    _validate_gps_matches_local(center, local_origin, index, "arc center")
+    radius = _positive_number(
+        geometry.get("radius_m"), f"segment {index} radius_m"
+    )
+    theta_start = _finite_number(
+        geometry.get("theta_start_rad"), f"segment {index} theta_start_rad"
+    )
+    theta_sweep = _finite_number(
+        geometry.get("theta_sweep_rad"), f"segment {index} theta_sweep_rad"
+    )
+    if (abs(theta_sweep) <= _GEOMETRY_TOLERANCE_M
+            or abs(theta_sweep) > math.radians(170.0) + 1e-7):
+        raise ValueError(f"Góc quét của cung segment {index} không hợp lệ.")
+    expected_length = radius * abs(theta_sweep)
+    _require_close(
+        length, expected_length, _POSITION_TOLERANCE_M,
+        f"Độ dài cung segment {index} không khớp R·|Δθ|.",
+    )
+
+    parameterization = _require_mapping(
+        geometry.get("parameterization"),
+        f"segment {index} arc parameterization",
+    )
+    _validate_unit_parameter(parameterization, index, "geometry")
+    _require_pair_close(
+        _pair(parameterization.get("center_xy_m"), "arc center_xy_m"),
+        (center["x_m"], center["y_m"]),
+        _GEOMETRY_TOLERANCE_M,
+        f"Tâm parameterization của cung segment {index} không khớp.",
+    )
+    _require_close(
+        _positive_number(parameterization.get("radius_m"), "arc radius_m"),
+        radius, _GEOMETRY_TOLERANCE_M,
+        f"Bán kính parameterization của cung segment {index} không khớp.",
+    )
+    _require_close(
+        _finite_number(parameterization.get("theta_start_rad"), "theta_start_rad"),
+        theta_start, _GEOMETRY_TOLERANCE_M,
+        f"Góc bắt đầu parameterization của cung segment {index} không khớp.",
+    )
+    _require_close(
+        _finite_number(parameterization.get("theta_sweep_rad"), "theta_sweep_rad"),
+        theta_sweep, _GEOMETRY_TOLERANCE_M,
+        f"Góc quét parameterization của cung segment {index} không khớp.",
+    )
+
+    absolute_center = (center["x_m"], center["y_m"])
+    expected_start = (
+        absolute_center[0] + radius * math.cos(theta_start),
+        absolute_center[1] + radius * math.sin(theta_start),
+    )
+    theta_end = theta_start + theta_sweep
+    expected_end = (
+        absolute_center[0] + radius * math.cos(theta_end),
+        absolute_center[1] + radius * math.sin(theta_end),
+    )
+    _require_pair_close(
+        (start_point["x_m"], start_point["y_m"]), expected_start,
+        _POSITION_TOLERANCE_M,
+        f"Đầu cung segment {index} không khớp phương trình tham số.",
+    )
+    _require_pair_close(
+        (end_point["x_m"], end_point["y_m"]), expected_end,
+        _POSITION_TOLERANCE_M,
+        f"Cuối cung segment {index} không khớp phương trình tham số.",
+    )
+
+    relative_equation = _require_mapping(
+        relative.get("equation"), f"segment {index} arc equation"
+    )
+    relative_parameterization = _require_mapping(
+        relative.get("parameterization"),
+        f"segment {index} relative arc parameterization",
+    )
+    _validate_unit_parameter(relative_parameterization, index, "uav_relative_geometry")
+    if relative_equation.get("form") != "circular_arc":
+        raise ValueError(f"Phương trình segment {index} không phải circular_arc.")
+    center_relative_expected = (
+        absolute_center[0] - local_uav_origin[0],
+        absolute_center[1] - local_uav_origin[1],
+    )
+    center_relative = _pair(
+        relative_equation.get("center_xy_m"),
+        f"segment {index} center_xy_m",
+    )
+    _require_pair_close(
+        center_relative, center_relative_expected, _POSITION_TOLERANCE_M,
+        f"Tâm cung segment {index} không khớp UAV-relative frame.",
+    )
+    _require_pair_close(
+        _pair(relative_parameterization.get("center_xy_m"),
+              f"segment {index} parameterization center_xy_m"),
+        center_relative, _GEOMETRY_TOLERANCE_M,
+        f"Parameterization cung segment {index} không khớp tâm.",
+    )
+    for source, target, label in (
+        (geometry, relative_equation, "equation"),
+        (geometry, relative_parameterization, "parameterization"),
+    ):
+        _require_close(
+            _positive_number(source.get("radius_m"), f"segment {index} radius_m"),
+            _positive_number(target.get("radius_m"), f"segment {index} {label} radius_m"),
+            _GEOMETRY_TOLERANCE_M,
+            f"Bán kính cung segment {index} không khớp {label}.",
+        )
+        _require_close(
+            _finite_number(target.get("theta_start_rad"), "theta_start_rad"),
+            theta_start, _GEOMETRY_TOLERANCE_M,
+            f"Góc bắt đầu cung segment {index} không khớp {label}.",
+        )
+        _require_close(
+            _finite_number(target.get("theta_sweep_rad"), "theta_sweep_rad"),
+            theta_sweep, _GEOMETRY_TOLERANCE_M,
+            f"Góc quét cung segment {index} không khớp {label}.",
+        )
+    _require_pair_close(
+        relative_start,
+        (start_point["x_m"] - local_uav_origin[0],
+         start_point["y_m"] - local_uav_origin[1]),
+        _POSITION_TOLERANCE_M,
+        f"Đầu cung segment {index} không khớp UAV-relative frame.",
+    )
+    _require_pair_close(
+        relative_end,
+        (end_point["x_m"] - local_uav_origin[0],
+         end_point["y_m"] - local_uav_origin[1]),
+        _POSITION_TOLERANCE_M,
+        f"Cuối cung segment {index} không khớp UAV-relative frame.",
+    )
+
+    turn_sign = 1.0 if theta_sweep > 0.0 else -1.0
+    tangent_start = (
+        -turn_sign * math.sin(theta_start),
+        turn_sign * math.cos(theta_start),
+    )
+    tangent_end = (
+        -turn_sign * math.sin(theta_end),
+        turn_sign * math.cos(theta_end),
+    )
+    for key, expected in (
+        ("tangent_xy", tangent_start),
+        ("tangent_xy_start", tangent_start),
+        ("tangent_xy_end", tangent_end),
+    ):
+        _require_pair_close(
+            _pair(segment.get(key), f"segment {index} {key}"),
+            expected,
+            1e-5,
+            f"Hướng tiếp tuyến {key} của cung segment {index} không khớp.",
+        )
+    equation = CircularArcEquation(
+        form="circular_arc",
+        center_east_m=center_relative[0],
+        center_north_m=center_relative[1],
+        radius_m=radius,
+        theta_start_rad=theta_start,
+        theta_sweep_rad=theta_sweep,
+    )
+    return {
+        "equation": equation,
+        "center_relative_xy_m": center_relative,
+        "radius_m": radius,
+        "theta_start_rad": theta_start,
+        "theta_sweep_rad": theta_sweep,
+        "tangent_start_xy": tangent_start,
+        "tangent_end_xy": tangent_end,
+        "expected_length_m": expected_length,
+    }
+
+
+def _validate_unit_parameter(value, index, label):
+    _require_close(
+        _finite_number(value.get("t_start"), f"segment {index} {label} t_start"),
+        0.0, 1e-12,
+        f"t_start của cung segment {index} phải bằng 0.",
+    )
+    _require_close(
+        _finite_number(value.get("t_end"), f"segment {index} {label} t_end"),
+        1.0, 1e-12,
+        f"t_end của cung segment {index} phải bằng 1.",
+    )
 
 
 def _validate_parameterization(value, origin, direction, index, label):
@@ -553,6 +819,13 @@ def _positive_number(value, label):
     result = _finite_number(value, label)
     if result <= 0.0:
         raise ValueError(f"{label} phải lớn hơn 0.")
+    return result
+
+
+def _nonnegative_number(value, label):
+    result = _finite_number(value, label)
+    if result < 0.0:
+        raise ValueError(f"{label} phải lớn hơn hoặc bằng 0.")
     return result
 
 

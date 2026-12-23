@@ -1,6 +1,7 @@
 """Sinh quỹ đạo xoắn ốc đa giác bằng các lớp offset hướng vào trong.
 
-Quỹ đạo gồm các đoạn thẳng bậc nhất. Các lớp dùng cùng chỉ số đỉnh bắt đầu.
+Quỹ đạo gồm các đoạn thẳng bậc nhất và tùy chọn cung tròn bo góc. Các lớp
+dùng cùng chỉ số đỉnh bắt đầu.
 Điểm N là giao giữa tia kéo ngược cạnh rời đỉnh bắt đầu lớp trong theo CCW
 với đường bao lớp ngoài. Connector xanh nối N tới A của lớp trong. Module dùng
 chung phép chiếu GPS/XY với bộ tạo Archimedean Spiral.
@@ -23,14 +24,16 @@ _EARTH_RADIUS_M = 6_371_000.0
 
 
 def create_inward_polygonal_spiral(
-        coordinates, spacing_m, start_position, orientation="counterclockwise"):
-    """Tạo quỹ đạo bậc nhất với các lớp bắt đầu tại đỉnh tương ứng.
+        coordinates, spacing_m, start_position, orientation="counterclockwise",
+        smoothing_radius_m=0.0):
+    """Tạo Polygonal Spiral và tùy chọn bo các góc bằng cung tròn.
 
     ``spacing_m`` là khoảng cách vuông góc giữa các cạnh song song tương ứng
     của hai lớp offset. ``start_position`` chọn đỉnh A gần UAV nhất trên vòng
     offset đầu tiên nằm bên trong ranh giới khu vực. Thuật toán bay CCW.
     """
     _validate_spacing(spacing_m)
+    _validate_smoothing_radius(smoothing_radius_m)
     _validate_gps_point(start_position, "Vị trí UAV")
     if orientation not in {"auto", "counterclockwise"}:
         raise ValueError("Thuật toán này chỉ bay ngược chiều kim đồng hồ.")
@@ -76,12 +79,14 @@ def create_inward_polygonal_spiral(
         spacing_m,
         start_xy,
         start_position,
+        float(smoothing_radius_m),
     )
 
 
 def _build_path(
         layers, start_layer_index, start_index, step, direction,
-        origin_lat, origin_lon, spacing_m, uav_origin_xy, uav_origin_gps):
+        origin_lat, origin_lon, spacing_m, uav_origin_xy, uav_origin_gps,
+        smoothing_radius_m):
     segments = []
     key_points = []
     transition_details = []
@@ -227,6 +232,34 @@ def _build_path(
     if not segments:
         raise ValueError("Không tạo được đoạn quỹ đạo nào.")
 
+    raw_segment_count = len(segments)
+    segments, smoothing_details, skipped_smoothing_count = (
+        _apply_circular_fillet_smoothing(
+            segments,
+            smoothing_radius_m,
+            origin_lat,
+            origin_lon,
+            uav_origin_xy,
+        )
+    )
+    segments = [
+        {**segment, "index": index}
+        for index, segment in enumerate(segments, start=1)
+    ]
+    path_xy = []
+    total_length = 0.0
+    for segment in segments:
+        start = segment["start"]
+        end = segment["end"]
+        segment_start = (start["x_m"], start["y_m"])
+        segment_end = (end["x_m"], end["y_m"])
+        if path_xy and _distance(path_xy[-1], segment_start) > 1e-5:
+            raise ValueError("Làm mượt làm quỹ đạo bị đứt tại điểm nối.")
+        if not path_xy:
+            path_xy.append(segment_start)
+        path_xy.append(segment_end)
+        total_length += segment["length_m"]
+
     layer_data = []
     for index, layer in enumerate(layers):
         layer_data.append({
@@ -255,6 +288,9 @@ def _build_path(
         "projection": "local_equirectangular",
         "local_frame_origin": {"lat": origin_lat, "lon": origin_lon},
         "spacing_m": float(spacing_m),
+        "smoothing_radius_m": float(smoothing_radius_m),
+        "smoothing_curve_count": len(smoothing_details),
+        "smoothing_skipped_count": skipped_smoothing_count,
         "orientation": direction,
         "uav_relative_frame": {
             "schema_version": 1,
@@ -273,6 +309,7 @@ def _build_path(
         "start_point": start_point_data,
         "layers": layer_data,
         "segments": segments,
+        "raw_segment_count": raw_segment_count,
         "key_points": key_points,
         "layer_start_points": layer_start_points,
         "transition_details": transition_details,
@@ -280,12 +317,16 @@ def _build_path(
             _polygon_centroid(layers[-1]), origin_lat, origin_lon
         ),
         "terminal_transition_details": terminal_transition_details,
+        "smoothing_details": smoothing_details,
         "path_points": path_points,
         "path_length_m": total_length,
         "discontinuity_count": 0,
         "geometry_order": 1,
-        "smoothed": False,
-        "traversal_model": "homologous_vertices_with_N_links_and_center_terminal",
+        "smoothed": bool(smoothing_details),
+        "traversal_model": (
+            "homologous_vertices_with_N_links_and_center_terminal"
+            + ("_circular_fillet" if smoothing_details else "")
+        ),
     }
 
 
@@ -501,6 +542,275 @@ def _first_ray_polygon_intersection(ray_origin, ray_direction, polygon):
     return point, ray_parameter, edge_index, edge_parameter
 
 
+def _apply_circular_fillet_smoothing(
+        raw_segments, requested_radius_m, origin_lat, origin_lon,
+        uav_origin_xy):
+    if requested_radius_m <= _EPSILON_M or len(raw_segments) < 2:
+        return list(raw_segments), [], 0
+
+    start_trim = [0.0] * len(raw_segments)
+    end_trim = [0.0] * len(raw_segments)
+    corner_arcs = {}
+    smoothing_details = []
+    skipped_count = 0
+
+    for previous_index, (previous, following) in enumerate(
+            zip(raw_segments, raw_segments[1:])):
+        previous_start = _xy(previous["start"])
+        corner = _xy(previous["end"])
+        following_start = _xy(following["start"])
+        following_end = _xy(following["end"])
+        if _distance(corner, following_start) > 1e-5:
+            raise ValueError("Không thể làm mượt quỹ đạo đang bị đứt đoạn.")
+
+        previous_delta = (
+            corner[0] - previous_start[0], corner[1] - previous_start[1]
+        )
+        following_delta = (
+            following_end[0] - following_start[0],
+            following_end[1] - following_start[1],
+        )
+        previous_length = math.hypot(*previous_delta)
+        following_length = math.hypot(*following_delta)
+        if previous_length <= _EPSILON_M or following_length <= _EPSILON_M:
+            skipped_count += 1
+            continue
+
+        incoming = (
+            previous_delta[0] / previous_length,
+            previous_delta[1] / previous_length,
+        )
+        outgoing = (
+            following_delta[0] / following_length,
+            following_delta[1] / following_length,
+        )
+        cross = incoming[0] * outgoing[1] - incoming[1] * outgoing[0]
+        dot = max(-1.0, min(
+            1.0,
+            incoming[0] * outgoing[0] + incoming[1] * outgoing[1],
+        ))
+        signed_turn = math.atan2(cross, dot)
+        turn = abs(signed_turn)
+        if turn < math.radians(3.0):
+            continue
+        if turn >= math.radians(170.0):
+            skipped_count += 1
+            continue
+
+        tangent_factor = math.tan(turn / 2.0)
+        max_trim = 0.25 * min(previous_length, following_length)
+        trim_distance = min(requested_radius_m * tangent_factor, max_trim)
+        if trim_distance <= _EPSILON_M or tangent_factor <= _EPSILON_M:
+            skipped_count += 1
+            continue
+        radius = trim_distance / tangent_factor
+        if radius <= 0.05:
+            skipped_count += 1
+            continue
+
+        before = (
+            corner[0] - trim_distance * incoming[0],
+            corner[1] - trim_distance * incoming[1],
+        )
+        after = (
+            corner[0] + trim_distance * outgoing[0],
+            corner[1] + trim_distance * outgoing[1],
+        )
+        turn_sign = 1.0 if signed_turn > 0.0 else -1.0
+        left_normal_in = (-incoming[1], incoming[0])
+        center = (
+            before[0] + turn_sign * radius * left_normal_in[0],
+            before[1] + turn_sign * radius * left_normal_in[1],
+        )
+        theta_start = math.atan2(before[1] - center[1], before[0] - center[0])
+        theta_end = theta_start + signed_turn
+        computed_after = (
+            center[0] + radius * math.cos(theta_end),
+            center[1] + radius * math.sin(theta_end),
+        )
+        if _distance(computed_after, after) > 1e-5:
+            skipped_count += 1
+            continue
+
+        end_trim[previous_index] = trim_distance
+        start_trim[previous_index + 1] = trim_distance
+        corner_arcs[previous_index] = {
+            "start": before,
+            "end": after,
+            "center": center,
+            "radius_m": radius,
+            "theta_start_rad": theta_start,
+            "theta_sweep_rad": signed_turn,
+            "turn_angle_rad": signed_turn,
+            "trim_distance_m": trim_distance,
+            "corner_xy_m": corner,
+        }
+
+    smoothed_segments = []
+    for index, raw in enumerate(raw_segments):
+        raw_start = _xy(raw["start"])
+        raw_end = _xy(raw["end"])
+        raw_length = _distance(raw_start, raw_end)
+        direction = (
+            (raw_end[0] - raw_start[0]) / raw_length,
+            (raw_end[1] - raw_start[1]) / raw_length,
+        )
+        line_start = (
+            raw_start[0] + start_trim[index] * direction[0],
+            raw_start[1] + start_trim[index] * direction[1],
+        )
+        line_end = (
+            raw_end[0] - end_trim[index] * direction[0],
+            raw_end[1] - end_trim[index] * direction[1],
+        )
+        line_segment = _rebuild_line_segment(
+            raw, line_start, line_end, origin_lat, origin_lon, uav_origin_xy
+        )
+        if line_segment is not None:
+            smoothed_segments.append(line_segment)
+
+        arc_data = corner_arcs.get(index)
+        if arc_data is not None:
+            following = raw_segments[index + 1]
+            arc_segment = _build_arc_segment(
+                arc_data,
+                following["layer_index"],
+                raw["type"],
+                following["type"],
+                origin_lat,
+                origin_lon,
+                uav_origin_xy,
+            )
+            smoothed_segments.append(arc_segment)
+            smoothing_details.append({
+                "after_segment_index": raw["index"],
+                "before_segment_index": following["index"],
+                "corner_point": _point_data(
+                    arc_data["corner_xy_m"], origin_lat, origin_lon
+                ),
+                "radius_m": arc_data["radius_m"],
+                "turn_angle_degrees": math.degrees(
+                    arc_data["turn_angle_rad"]
+                ),
+                "trim_distance_m": arc_data["trim_distance_m"],
+            })
+
+    if not smoothed_segments:
+        raise ValueError("Không tạo được tuyến sau khi làm mượt các góc.")
+    return smoothed_segments, smoothing_details, skipped_count
+
+
+def _rebuild_line_segment(
+        raw, start, end, origin_lat, origin_lon, uav_origin_xy):
+    length = _distance(start, end)
+    if length <= _EPSILON_M:
+        return None
+    result = dict(raw)
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    result.update({
+        "start": _point_data(start, origin_lat, origin_lon),
+        "end": _point_data(end, origin_lat, origin_lon),
+        "geometry": {
+            "kind": "line",
+            "parameterization": {
+                "origin_xy_m": [start[0], start[1]],
+                "direction_xy_m": [dx, dy],
+                "t_start": 0.0,
+                "t_end": 1.0,
+            },
+        },
+        "uav_relative_geometry": _uav_relative_line_geometry(
+            start, end, uav_origin_xy
+        ),
+        "tangent_xy": [dx / length, dy / length],
+        "length_m": length,
+    })
+    result.pop("from_layer_index", None)
+    if raw.get("from_layer_index") is not None:
+        result["from_layer_index"] = raw["from_layer_index"]
+    return result
+
+
+def _build_arc_segment(
+        arc, layer_index, previous_kind, next_kind,
+        origin_lat, origin_lon, uav_origin_xy):
+    start = arc["start"]
+    end = arc["end"]
+    center = arc["center"]
+    radius = arc["radius_m"]
+    theta_start = arc["theta_start_rad"]
+    theta_sweep = arc["theta_sweep_rad"]
+    theta_end = theta_start + theta_sweep
+    turn_sign = 1.0 if theta_sweep > 0.0 else -1.0
+    tangent_start = (
+        -turn_sign * math.sin(theta_start),
+        turn_sign * math.cos(theta_start),
+    )
+    tangent_end = (
+        -turn_sign * math.sin(theta_end),
+        turn_sign * math.cos(theta_end),
+    )
+    center_relative = (
+        center[0] - uav_origin_xy[0], center[1] - uav_origin_xy[1]
+    )
+    start_relative = (
+        start[0] - uav_origin_xy[0], start[1] - uav_origin_xy[1]
+    )
+    end_relative = (
+        end[0] - uav_origin_xy[0], end[1] - uav_origin_xy[1]
+    )
+    equation = {
+        "form": "circular_arc",
+        "expression": (
+            "x(t)=c_x+R*cos(theta_0+delta*t); "
+            "y(t)=c_y+R*sin(theta_0+delta*t)"
+        ),
+        "center_xy_m": [round(center_relative[0], 8), round(center_relative[1], 8)],
+        "radius_m": round(radius, 8),
+        "theta_start_rad": round(theta_start, 12),
+        "theta_sweep_rad": round(theta_sweep, 12),
+        "t_start": 0.0,
+        "t_end": 1.0,
+    }
+    return {
+        "index": 0,
+        "type": "circular_arc",
+        "layer_index": layer_index,
+        "start": _point_data(start, origin_lat, origin_lon),
+        "end": _point_data(end, origin_lat, origin_lon),
+        "geometry": {
+            "kind": "circular_arc",
+            "center": _point_data(center, origin_lat, origin_lon),
+            "radius_m": radius,
+            "theta_start_rad": theta_start,
+            "theta_sweep_rad": theta_sweep,
+            "parameterization": {
+                "center_xy_m": [center[0], center[1]],
+                "radius_m": radius,
+                "theta_start_rad": theta_start,
+                "theta_sweep_rad": theta_sweep,
+                "t_start": 0.0,
+                "t_end": 1.0,
+            },
+        },
+        "uav_relative_geometry": {
+            "start_xy_m": [round(start_relative[0], 8), round(start_relative[1], 8)],
+            "end_xy_m": [round(end_relative[0], 8), round(end_relative[1], 8)],
+            "equation": equation,
+            "parameterization": dict(equation),
+        },
+        "tangent_xy": list(tangent_start),
+        "tangent_xy_start": list(tangent_start),
+        "tangent_xy_end": list(tangent_end),
+        "length_m": radius * abs(theta_sweep),
+        "smooths_segment_types": [previous_kind, next_kind],
+    }
+
+
+def _xy(point):
+    return point["x_m"], point["y_m"]
+
+
 def _ray_segment_intersection(ray_origin, ray_direction, segment_start, segment_end):
     segment_direction = (
         segment_end[0] - segment_start[0],
@@ -683,6 +993,14 @@ def _validate_spacing(spacing_m):
             or not math.isfinite(spacing_m)
             or spacing_m <= 0):
         raise ValueError("Khoảng cách offset phải là số lớn hơn 0.")
+
+
+def _validate_smoothing_radius(radius_m):
+    if (isinstance(radius_m, bool)
+            or not isinstance(radius_m, (int, float))
+            or not math.isfinite(radius_m)
+            or radius_m < 0.0):
+        raise ValueError("Bán kính làm mượt phải là số hữu hạn không âm.")
 
 
 def _validate_gps_point(point, label):

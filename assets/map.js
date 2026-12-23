@@ -40,6 +40,7 @@ let missionActionFeedback = null;
 
 const REFERENCE_TRAJECTORY_COLOR = '#F59E0B';
 const ACTUAL_UAV_TRACK_COLOR = '#10B981';
+const EARTH_RADIUS_M = 6371000;
 
 const savedAreaLayer = L.layerGroup().addTo(map);
 const draftLayer = L.layerGroup().addTo(map);
@@ -142,7 +143,7 @@ function loadMissionRoutePreview() {
         if (missionRouteData) {
             missionRouteData.segments.forEach(segment => {
                 L.polyline(
-                    [[segment.start.lat, segment.start.lon], [segment.end.lat, segment.end.lon]],
+                    pathSegmentLatLngs(segment, missionRouteData.local_frame_origin),
                     {
                         color: REFERENCE_TRAJECTORY_COLOR,
                         weight: 3,
@@ -161,6 +162,7 @@ function loadMissionRoutePreview() {
 }
 
 function missionSegmentLabel(kind) {
+    if (kind === 'circular_arc') return 'Bo góc';
     if (kind === 'terminal_transition') return 'Vào trọng tâm';
     if (kind === 'transition') return 'Chuyển lớp';
     return 'Quét';
@@ -169,14 +171,16 @@ function missionSegmentLabel(kind) {
 function renderMissionRouteSummary(route = missionRouteData) {
     const summary = document.getElementById('mission-route-summary');
     if (route && route.is_valid) {
+        const curves = route.segments.filter(item => item.kind === 'circular_arc').length;
         const transitions = route.segments.filter(item => item.kind === 'transition').length;
         const centerTerminal = route.segments.filter(
             item => item.kind === 'terminal_transition'
         ).length;
         const centerWarning = route.has_center_terminal
             ? '' : ' Tuyến cũ chưa có đoạn vào trọng tâm; hãy tạo lại ở tab Khu vực.';
-        summary.textContent = `${route.area_name}: ${route.segment_count} đoạn thẳng, `
-            + `${transitions} đoạn chuyển lớp, ${centerTerminal} đoạn vào trọng tâm, `
+        summary.textContent = `${route.area_name}: ${route.segment_count} đoạn, `
+            + `${curves} cung bo góc, ${transitions} đoạn chuyển lớp, `
+            + `${centerTerminal} đoạn vào trọng tâm, `
             + `tổng ${route.path_length_m.toFixed(1)} m. `
             + 'Độ cao mục tiêu lấy từ ô Takeoff trên trang UAV.' + centerWarning;
     } else if (route && route.error) {
@@ -491,14 +495,14 @@ function renderPolygonalSpiral(trajectory) {
     polygonalSpiralLayer.clearLayers();
 
     trajectory.segments.forEach(segment => {
-        const start = [segment.start.lat, segment.start.lon];
-        const end = [segment.end.lat, segment.end.lon];
         const tooltipText = formatUavRelativeEquation(segment);
         const segmentName = segment.type === 'terminal_transition'
             ? 'Đường vào trọng tâm'
+            : segment.type === 'circular_arc'
+                ? 'Cung bo góc'
             : segment.type === 'transition'
                 ? 'Đường chuyển lớp' : 'Đường quét cạnh';
-        L.polyline([start, end], {
+        L.polyline(pathSegmentLatLngs(segment, trajectory.local_frame_origin), {
             color: REFERENCE_TRAJECTORY_COLOR,
             weight: 2.5,
             opacity: 0.95,
@@ -513,15 +517,53 @@ function renderPolygonalSpiral(trajectory) {
     const centerTerminalCount = trajectory.segments.filter(
         segment => segment.type === 'terminal_transition'
     ).length;
+    const curveCount = trajectory.segments.filter(
+        segment => segment.type === 'circular_arc'
+    ).length;
+    const skippedSmoothing = Number(trajectory.smoothing_skipped_count || 0);
     showMessage(
         `Xoắn ốc đa giác · ${trajectory.area_name}: `
         + `${Math.max(0, trajectory.layers.length - 1)} lớp offset, `
-        + `${trajectory.segments.length} đoạn thẳng, `
+        + `${trajectory.segments.length - curveCount} đoạn thẳng, `
+        + `${curveCount} cung bo góc, `
         + `${transitionCount} đoạn chuyển lớp, `
         + `${centerTerminalCount} đoạn vào trọng tâm, `
         + `dài ${trajectory.path_length_m.toFixed(1)} m, `
-        + `chiều ${trajectory.orientation}. Quỹ đạo bậc 1, chưa làm mượt.`
+        + `chiều ${trajectory.orientation}; `
+        + `R yêu cầu ${Number(trajectory.smoothing_radius_m || 0).toFixed(1)} m; `
+        + `${skippedSmoothing} góc không bo do giới hạn hình học.`
     );
+}
+
+function pathSegmentLatLngs(segment, localFrameOrigin) {
+    const kind = segment.type || segment.kind;
+    if (kind !== 'circular_arc' || !segment.geometry
+            || !segment.geometry.center || !localFrameOrigin) {
+        return [[segment.start.lat, segment.start.lon], [segment.end.lat, segment.end.lon]];
+    }
+
+    const geometry = segment.geometry;
+    const center = geometry.center;
+    const radius = Number(geometry.radius_m);
+    const thetaStart = Number(geometry.theta_start_rad);
+    const thetaSweep = Number(geometry.theta_sweep_rad);
+    const originLatRad = Number(localFrameOrigin.lat) * Math.PI / 180;
+    const longitudeScale = Math.cos(originLatRad);
+    const count = Math.max(8, Math.min(1600, Math.ceil(
+        radius * Math.abs(thetaSweep) / 0.5
+    )));
+    const points = [];
+    for (let index = 0; index <= count; index += 1) {
+        const theta = thetaStart + thetaSweep * index / count;
+        const east = Number(center.x_m) + radius * Math.cos(theta);
+        const north = Number(center.y_m) + radius * Math.sin(theta);
+        const lat = Number(localFrameOrigin.lat)
+            + north / EARTH_RADIUS_M * 180 / Math.PI;
+        const lon = Number(localFrameOrigin.lon)
+            + east / (EARTH_RADIUS_M * longitudeScale) * 180 / Math.PI;
+        points.push([lat, lon]);
+    }
+    return points;
 }
 
 function formatUavRelativeEquation(segment) {
@@ -533,6 +575,15 @@ function formatUavRelativeEquation(segment) {
 
     if (equation.form === 'vertical') {
         return `x = ${Number(equation.c_m).toFixed(2)} m`;
+    }
+
+    if (equation.form === 'circular_arc') {
+        const center = equation.center_xy_m || [0, 0];
+        const radius = Number(equation.radius_m).toFixed(2);
+        const thetaStart = Number(equation.theta_start_rad).toFixed(3);
+        const thetaSweep = Number(equation.theta_sweep_rad).toFixed(3);
+        return `x(t)=${Number(center[0]).toFixed(2)}+${radius}cos(${thetaStart}+${thetaSweep}t); `
+            + `y(t)=${Number(center[1]).toFixed(2)}+${radius}sin(${thetaStart}+${thetaSweep}t), 0≤t≤1`;
     }
 
     if (equation.form === 'slope_intercept') {
@@ -944,6 +995,7 @@ function updateTrajectoryControls() {
     const isArchimedean = algorithm === 'archimedean_spiral';
     const isPolygonalSpiral = algorithm === 'polygonal_spiral';
     document.getElementById('spiral-options').hidden = !isArchimedean;
+    document.getElementById('polygonal-options').hidden = !isPolygonalSpiral;
     document.getElementById('choose-uav-position').hidden = isArchimedean;
     document.querySelector('label[for="spacing"]').textContent = isArchimedean
         ? 'Khoảng cách giữa các vòng xoắn (m)'
@@ -1074,8 +1126,16 @@ document.getElementById('generate-path').addEventListener('click', () => {
             showMessage('Hãy chọn polygon cần tạo xoắn ốc đa giác.');
             return;
         }
+        const smoothingRadius = Number(
+            document.getElementById('smoothing-radius').value
+        );
         if (!Number.isFinite(spacing) || spacing <= 0) {
             showMessage('Khoảng cách giữa các lớp offset phải lớn hơn 0.');
+            return;
+        }
+        if (!Number.isFinite(smoothingRadius)
+                || smoothingRadius < 0.1 || smoothingRadius > 50) {
+            showMessage('Bán kính làm mượt phải nằm trong khoảng 0.1–50 m.');
             return;
         }
 
@@ -1101,6 +1161,7 @@ document.getElementById('generate-path').addEventListener('click', () => {
             mapBridge.generate_polygonal_spiral(
                 JSON.stringify(selectedArea),
                 spacing,
+                smoothingRadius,
                 JSON.stringify(uavPosition)
             );
         });

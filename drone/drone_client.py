@@ -1,6 +1,7 @@
 """Kết nối MAVSDK 4.x trong event loop riêng, không chặn vòng lặp Qt."""
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 import json
@@ -24,7 +25,11 @@ from trajectory_planning.coordinate_transform import (
     local_ned_to_geodetic,
 )
 from trajectory_tracking.geometry.line_geometry import build_line_geometry
-from trajectory_tracking.models.tracking_data import NEDPoint, TrackingInput
+from trajectory_tracking.models.tracking_data import (
+    NEDPoint,
+    TrackingInput,
+    TrackingOutput,
+)
 from trajectory_tracking.services.tracking_service import TrackingService
 
 
@@ -1174,8 +1179,8 @@ class DroneClient(QThread):
             except (TypeError, json.JSONDecodeError) as error:
                 raise ValueError("Danh sách đoạn bay không phải JSON hợp lệ.") from error
             if not isinstance(raw_segments, list) or len(raw_segments) < 2:
-                raise ValueError("Tuyến phải có ít nhất hai đoạn thẳng liên tục.")
-            if len(raw_segments) > 2000:
+                raise ValueError("Tuyến phải có ít nhất hai segment liên tục.")
+            if len(raw_segments) > 4000:
                 raise ValueError("Tuyến có quá nhiều đoạn để bám an toàn.")
 
             speed = _finite_command("V_ref", reference_speed_m_s)
@@ -1215,18 +1220,85 @@ class DroneClient(QThread):
                 )
                 start_ned = self._gps_point_to_local_ned(start_gps, current)
                 end_ned = self._gps_point_to_local_ned(end_gps, current)
-                line = build_line_geometry(start_ned, end_ned)
                 if previous_end is not None and _point_distance(
                         previous_end, start_ned) > 0.5:
                     raise ValueError(
                         f"Tuyến bị đứt giữa đoạn {index - 1} và {index}."
                     )
-                segments.append({
+                segment_kind = str(
+                    raw_segment.get("kind") or "boundary_scan"
+                )
+                if segment_kind == "circular_arc":
+                    arc_data = raw_segment.get("arc")
+                    if not isinstance(arc_data, dict):
+                        raise ValueError(f"Đoạn cung {index} thiếu thông số hình học.")
+                    center_data = arc_data.get("center")
+                    if not isinstance(center_data, dict):
+                        raise ValueError(f"Đoạn cung {index} thiếu tâm GPS.")
+                    center_gps = GeodeticPoint(
+                        center_data.get("lat"), center_data.get("lon"), 0.0
+                    )
+                    center_ned = self._gps_point_to_local_ned(center_gps, current)
+                    radius = _finite_command(
+                        f"Bán kính cung {index}", arc_data.get("radius_m")
+                    )
+                    theta_start = _finite_command(
+                        f"Góc bắt đầu cung {index}",
+                        arc_data.get("theta_start_rad"),
+                    )
+                    theta_sweep = _finite_command(
+                        f"Góc quét cung {index}",
+                        arc_data.get("theta_sweep_rad"),
+                    )
+                    if radius <= 0.0 or not 0.0 < abs(theta_sweep) < math.pi:
+                        raise ValueError(f"Thông số cung tròn {index} không hợp lệ.")
+                    expected_start = _arc_point_ned(
+                        center_ned, radius, theta_start
+                    )
+                    expected_end = _arc_point_ned(
+                        center_ned, radius, theta_start + theta_sweep
+                    )
+                    if (_point_distance(expected_start, start_ned) > 0.25
+                            or _point_distance(expected_end, end_ned) > 0.25):
+                        raise ValueError(
+                            f"Đầu mút cung {index} không khớp phương trình đã lưu."
+                        )
+                    turn_sign = 1.0 if theta_sweep > 0.0 else -1.0
+                    start_tangent = NEDPoint(
+                        north_m=turn_sign * math.cos(theta_start),
+                        east_m=-turn_sign * math.sin(theta_start),
+                    )
+                    end_tangent = NEDPoint(
+                        north_m=turn_sign * math.cos(theta_start + theta_sweep),
+                        east_m=-turn_sign * math.sin(theta_start + theta_sweep),
+                    )
+                    segment_length = radius * abs(theta_sweep)
+                    route_segment = {
+                        "segment_kind": segment_kind,
+                        "arc_center": center_ned,
+                        "arc_radius_m": radius,
+                        "arc_theta_start_rad": theta_start,
+                        "arc_theta_sweep_rad": theta_sweep,
+                    }
+                else:
+                    if segment_kind not in {
+                        "boundary_scan", "transition", "terminal_transition"
+                    }:
+                        raise ValueError(
+                            f"Đoạn {index} có loại hình học không hỗ trợ."
+                        )
+                    line = build_line_geometry(start_ned, end_ned)
+                    segment_length = line.length_m
+                    start_tangent = line.tangent
+                    end_tangent = line.tangent
+                    route_segment = {"segment_kind": segment_kind}
+                route_segment.update({
                     "segment_start": start_ned,
                     "segment_end": end_ned,
-                    "segment_length_m": line.length_m,
-                    "segment_kind": str(raw_segment.get("kind") or "boundary_scan"),
+                    "segment_length_m": segment_length,
                     "segment_number": index,
+                    "segment_start_tangent": start_tangent,
+                    "segment_end_tangent": end_tangent,
                     "segment_start_gps": {
                         "lat": start_gps.latitude_deg,
                         "lon": start_gps.longitude_deg,
@@ -1236,8 +1308,9 @@ class DroneClient(QThread):
                         "lon": end_gps.longitude_deg,
                     },
                 })
+                segments.append(route_segment)
                 previous_end = end_ned
-                total_length += line.length_m
+                total_length += segment_length
 
             current_gps = {
                 "lat": float(self._latest["lat"]),
@@ -1257,6 +1330,8 @@ class DroneClient(QThread):
                     "segment_length_m": approach_line.length_m,
                     "segment_kind": "approach",
                     "segment_number": 0,
+                    "segment_start_tangent": approach_line.tangent,
+                    "segment_end_tangent": approach_line.tangent,
                     "segment_start_gps": current_gps,
                     "segment_end_gps": segments[0]["segment_start_gps"],
                 })
@@ -1265,12 +1340,7 @@ class DroneClient(QThread):
 
             for previous, following in zip(
                     tracking_segments, tracking_segments[1:]):
-                turn_angle = _turn_angle_degrees(
-                    previous["segment_start"],
-                    previous["segment_end"],
-                    following["segment_start"],
-                    following["segment_end"],
-                )
+                turn_angle = _route_turn_angle_degrees(previous, following)
                 if turn_angle > ROUTE_MAX_TURN_ANGLE_DEG:
                     previous_label = (
                         "chặng tiếp cận" if previous["segment_kind"] == "approach"
@@ -1360,9 +1430,7 @@ class DroneClient(QThread):
         await self._check_offboard_safety()
         current = self._require_tracking_position()
         output = self._compute_line_tracking_output(current, session)
-        line = build_line_geometry(
-            session["segment_start"], session["segment_end"]
-        )
+        segment_length = output.segment_length_m
         distance_to_endpoint = _point_distance(
             current, session["segment_end"]
         )
@@ -1377,12 +1445,7 @@ class DroneClient(QThread):
                 if next_segment["segment_kind"] != "approach"
                 else "chặng tiếp cận"
             )
-            turn_angle = _turn_angle_degrees(
-                session["segment_start"],
-                session["segment_end"],
-                next_segment["segment_start"],
-                next_segment["segment_end"],
-            )
+            turn_angle = _route_turn_angle_degrees(session, next_segment)
             if turn_angle > ROUTE_MAX_TURN_ANGLE_DEG:
                 raise RuntimeError(
                     f"Góc chuyển sang {next_label} "
@@ -1406,7 +1469,7 @@ class DroneClient(QThread):
             self._line_tracking_session = None
             return
         if (not session.get("route_tracking")
-                and output.projection_parameter_s * line.length_m >= line.length_m):
+                and output.projection_parameter_s * segment_length >= segment_length):
             raise RuntimeError(
                 "UAV đã vượt qua điểm B theo hướng A→B. Đảo chiều A/B hoặc "
                 "chọn điểm B nằm phía trước UAV rồi thử lại."
@@ -1414,7 +1477,7 @@ class DroneClient(QThread):
         if (session.get("route_tracking")
                 and not session.get("route_ever_started")
                 and session.get("segment_kind") != "approach"
-                and output.projection_parameter_s * line.length_m >= line.length_m
+                and output.projection_parameter_s * segment_length >= segment_length
                 and distance_to_endpoint > LINE_END_CAPTURE_RADIUS_M):
             raise RuntimeError(
                 "UAV đã ở quá điểm cuối của đoạn đầu tuyến. Hãy tạo tuyến từ "
@@ -1477,12 +1540,10 @@ class DroneClient(QThread):
                 distance_to_endpoint = _point_distance(
                     current, session["segment_end"]
                 )
-                line = build_line_geometry(
-                    session["segment_start"], session["segment_end"]
-                )
-                along_track = output.projection_parameter_s * line.length_m
+                segment_length = output.segment_length_m
+                along_track = output.projection_parameter_s * segment_length
                 endpoint_passed = (
-                    along_track >= line.length_m
+                    along_track >= segment_length
                     and abs(output.cross_track_error_m)
                     <= LINE_END_CAPTURE_RADIUS_M
                 )
@@ -1513,11 +1574,8 @@ class DroneClient(QThread):
                                 f"{next_segment['segment_number']}/"
                                 f"{session['route_segment_count']}."
                             )
-                        turn_angle = _turn_angle_degrees(
-                            session["segment_start"],
-                            session["segment_end"],
-                            next_segment["segment_start"],
-                            next_segment["segment_end"],
+                        turn_angle = _route_turn_angle_degrees(
+                            session, next_segment
                         )
                         if turn_angle > ROUTE_MAX_TURN_ANGLE_DEG:
                             next_label = (
@@ -1873,6 +1931,8 @@ class DroneClient(QThread):
         self._flight_logger.record_sample(self._active_flight_id, payload)
 
     def _compute_line_tracking_output(self, current, session):
+        if session.get("segment_kind") == "circular_arc":
+            return self._compute_circular_arc_tracking_output(current, session)
         result = self._tracking_service.execute(TrackingInput(
             uav_position=current,
             segment_start=session["segment_start"],
@@ -1883,6 +1943,69 @@ class DroneClient(QThread):
         if not result.is_valid:
             raise RuntimeError(result.error_message or "NCTEF không tính được setpoint.")
         return result
+
+    def _compute_circular_arc_tracking_output(self, current, session):
+        center = session["arc_center"]
+        radius = session["arc_radius_m"]
+        theta_start = session["arc_theta_start_rad"]
+        theta_sweep = session["arc_theta_sweep_rad"]
+        position_angle = math.atan2(
+            current.north_m - center.north_m,
+            current.east_m - center.east_m,
+        )
+        turn_direction = 1.0 if theta_sweep > 0.0 else -1.0
+        directed_progress = (
+            turn_direction * (position_angle - theta_start)
+        ) % (2.0 * math.pi)
+        if directed_progress > math.pi:
+            directed_progress -= 2.0 * math.pi
+        parameter = directed_progress / abs(theta_sweep)
+        clamped_parameter = max(0.0, min(1.0, parameter))
+        theta = theta_start + turn_direction * abs(theta_sweep) * clamped_parameter
+        projection = _arc_point_ned(center, radius, theta)
+        tangent = NEDPoint(
+            north_m=turn_direction * math.cos(theta),
+            east_m=-turn_direction * math.sin(theta),
+        )
+        normal = NEDPoint(
+            north_m=-tangent.east_m,
+            east_m=tangent.north_m,
+        )
+        cross_track = (
+            (current.north_m - projection.north_m) * normal.north_m
+            + (current.east_m - projection.east_m) * normal.east_m
+        )
+        projected_uav = NEDPoint(
+            north_m=projection.north_m + cross_track * normal.north_m,
+            east_m=projection.east_m + cross_track * normal.east_m,
+        )
+        tangent_target = NEDPoint(
+            north_m=projection.north_m + tangent.north_m,
+            east_m=projection.east_m + tangent.east_m,
+        )
+        reference_speed = session["reference_speed_m_s"]
+        result = self._tracking_service.execute(TrackingInput(
+            uav_position=projected_uav,
+            segment_start=projection,
+            segment_end=tangent_target,
+            reference_speed_m_s=reference_speed,
+            cross_track_gain_per_m=session["cross_track_gain_per_m"],
+        ))
+        if not result.is_valid:
+            raise RuntimeError(
+                result.error_message or "NCTEF không tính được vận tốc trên cung."
+            )
+        return replace(
+            result,
+            segment_length_m=radius * abs(theta_sweep),
+            projection_point_g=projection,
+            projection_parameter_s=parameter,
+            distance_uav_to_line_m=abs(cross_track),
+            cross_track_error_m=cross_track,
+            path_tangent=tangent,
+            path_normal=normal,
+            path_heading_rad=math.atan2(tangent.east_m, tangent.north_m),
+        )
 
     def _publish_line_tracking_sample(
         self, state, message, session, current, output, distance_to_endpoint
@@ -1902,15 +2025,15 @@ class DroneClient(QThread):
             ),
             current_gps,
         )
-        line = build_line_geometry(
-            session["segment_start"], session["segment_end"]
+        along_track = (
+            output.projection_parameter_s * output.segment_length_m
         )
         self._publish_line_tracking_state(
             state,
             message,
             cross_track_error_m=output.cross_track_error_m,
-            along_track_m=output.projection_parameter_s * line.length_m,
-            segment_length_m=line.length_m,
+            along_track_m=along_track,
+            segment_length_m=output.segment_length_m,
             distance_to_endpoint_m=distance_to_endpoint,
             target_altitude_agl_m=session["target_altitude_agl_m"],
             segment_index=session.get("active_segment_index", 0) + 1,
@@ -1932,7 +2055,6 @@ class DroneClient(QThread):
             segment_end_gps=session.get("segment_end_gps"),
         )
         if self._active_flight_id is not None:
-            along_track = output.projection_parameter_s * line.length_m
             segment_index = (
                 int(session.get("segment_number", 0))
                 if session.get("segment_kind") != "approach" else None
@@ -2450,17 +2572,36 @@ def _point_distance(first, second):
     )
 
 
-def _turn_angle_degrees(start_a, end_a, start_b, end_b):
-    first_n = end_a.north_m - start_a.north_m
-    first_e = end_a.east_m - start_a.east_m
-    second_n = end_b.north_m - start_b.north_m
-    second_e = end_b.east_m - start_b.east_m
-    first_length = math.hypot(first_n, first_e)
-    second_length = math.hypot(second_n, second_e)
-    if first_length <= 0.0 or second_length <= 0.0:
-        raise ValueError("Không xác định được hướng của đoạn chuyển.")
+def _arc_point_ned(center, radius_m, theta_rad):
+    return NEDPoint(
+        north_m=center.north_m + radius_m * math.sin(theta_rad),
+        east_m=center.east_m + radius_m * math.cos(theta_rad),
+    )
+
+
+def _route_turn_angle_degrees(previous, following):
+    first = previous.get("segment_end_tangent")
+    second = following.get("segment_start_tangent")
+    if first is None:
+        first = _unit_segment_direction(
+            previous["segment_start"], previous["segment_end"]
+        )
+    if second is None:
+        second = _unit_segment_direction(
+            following["segment_start"], following["segment_end"]
+        )
     cosine = (
-        first_n * second_n + first_e * second_e
-    ) / (first_length * second_length)
+        first.north_m * second.north_m
+        + first.east_m * second.east_m
+    )
     return math.degrees(math.acos(max(-1.0, min(1.0, cosine))))
+
+
+def _unit_segment_direction(start, end):
+    delta_north = end.north_m - start.north_m
+    delta_east = end.east_m - start.east_m
+    length = math.hypot(delta_north, delta_east)
+    if length <= 0.0:
+        raise ValueError("Không xác định được tangent của segment tuyến.")
+    return NEDPoint(delta_north / length, delta_east / length)
 

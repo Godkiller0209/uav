@@ -44,6 +44,12 @@ luồng Mission cũ được giữ lại để tiếp tục dùng.
 - Bổ sung hiện tại cho tuyến Polygonal Spiral: cung quét lớp offset cuối dừng
   trước khi khép kín, sau đó có segment bậc nhất vào trọng tâm lớp cuối. Code đã
   triển khai; phần bổ sung này cần được kiểm tra lại trên PX4 SITL.
+- Planner Polygonal Spiral có tùy chọn bo góc analytic bằng cung tròn. Bán
+  kính GUI mặc định 1 m; planner giảm bán kính ở đoạn ngắn để giữ ít nhất một
+  nửa mỗi đoạn thẳng. JSON lưu phương trình tham số; bản đồ lấy mẫu cung chỉ
+  để vẽ. Tracker bám cung theo tiếp tuyến và giữ độ lớn vận tốc đặt bằng V_ref
+  trên cả đoạn thẳng lẫn đoạn cong. Cần tạo lại tuyến cũ để nhận cung; thay đổi
+  này chưa được xác nhận trên SITL.
 - Phase 9 đã được nối vào luồng bám tuyến trang Bản đồ: ghi samples/events vào
   một SQLite `data/flight_logs.db`, có trang Performance Analysis và metrics
   trực tiếp. Code đã triển khai; chưa được xác nhận bằng lượt SITL Phase 9.
@@ -214,11 +220,15 @@ bằng `python -m unittest tests.test_coordinate_transform -v`.
    polygon đang chọn.
 4. Với Archimedean Spiral, nhập spacing/footprint và chọn tâm (hoặc dùng tâm tự
    động). Với Xoắn ốc đa giác, chọn vị trí UAV giả lập hoặc dùng GPS Telemetry;
-   spacing là khoảng cách vuông góc giữa các lớp offset.
+   spacing là khoảng cách vuông góc giữa các lớp offset. Ô **Bán kính làm mượt
+   R** chỉ hiện với thuật toán này; mặc định 1 m, phạm vi 0.1–50 m. Đây là bán
+   kính yêu cầu tối đa: planner có thể giảm R ở góc cạnh đoạn ngắn.
 5. Nhấn **Generate Trajectory**. Xoắn ốc đa giác vẽ lớp offset nét cyan, đoạn
    đi theo chu vi màu đỏ, connector N→A kế tiếp màu xanh lá, mũi tên chiều bay
-   CCW và các đỉnh A, A1, A2 cùng điểm N. Tất cả đoạn hiện là đường thẳng, chưa
-   làm mượt.
+   CCW và các đỉnh A, A1, A2 cùng điểm N. Những góc phù hợp được thay bằng cung
+   tròn tiếp tuyến với hai đoạn thẳng. Tooltip hiển thị phương trình tham số
+   `x(t)=cx+R cos(θ0+Δθt)`, `y(t)=cy+R sin(θ0+Δθt)`, `0≤t≤1`. Bản đồ lấy mẫu
+   phương trình để vẽ; JSON không lưu chuỗi điểm lấy mẫu.
 
 Bản đồ phân biệt polygon, tâm Spiral và từng segment quỹ đạo. Khu vực lõm có
 thể tạo nhiều segment; không có đường nối ngoài vùng. Xóa/tạo lại bằng cách
@@ -339,15 +349,21 @@ theo từng lượt không được lưu trong repository.
 4. Đặt `V_ref` thấp, khoảng 0.3–0.5 m/s cho lần chạy đầu, rồi nhấn
    **Bắt đầu bám quỹ đạo**. UAV đi từ vị trí hiện tại tới đầu tuyến nếu cần,
    sau đó bám lần lượt các segment đã lưu. Chặng tiếp cận chỉ tồn tại trong
-   lượt chạy, không sửa JSON.
+   lượt chạy, không sửa JSON. Ở `circular_arc`, NCTEF tính cross-track theo
+   tiếp tuyến tại điểm chiếu Q. Độ lớn vận tốc đặt trên cung và đoạn thẳng đều
+   bằng `V_ref`; hướng vector vẫn đổi theo tiếp tuyến và cross-track.
 5. Theo dõi mode `OFFBOARD`, segment hiện tại, `e_ct`, khoảng cách tới đầu mút
-   và độ cao. Ở lớp offset cuối, UAV phải quét cung mở rồi bám segment cuối từ
+   và độ cao. Ở lớp offset cuối, UAV phải quét đường bao mở rồi bám segment cuối từ
    điểm N vào trọng tâm polygon offset trong cùng. Quỹ đạo tham chiếu là nét
    đứt màu Amber; vệt GPS thực tế là nét liền màu Emerald; marker UAV màu Cyan
    có vòng pulse. Không có đường highlight riêng cho chặng tiếp cận hoặc segment
    đang bám.
 6. Dùng **Pause · Hold**, **Resume** và **Stop · Hold** để kiểm tra điều khiển
    phiên. Khi tới cuối tuyến, trạng thái bám phải hoàn tất và PX4 chuyển `HOLD`.
+
+Tuyến cũ không có cung vẫn đọc và bám như trước. Để áp dụng bán kính mới, tạo
+lại tuyến ở tab **Khu vực**, kiểm tra số cung bo góc trong thông báo và tab
+**Mission**, rồi mới chạy SITL.
 
 Ứng dụng không tự Arm/Takeoff; chỉ dùng PX4 SITL. `V_ref` tối đa 5.0 m/s,
 nhưng nên bắt đầu thấp. Kiểm tra cảnh báo PX4 và trạng thái failsafe trước mỗi

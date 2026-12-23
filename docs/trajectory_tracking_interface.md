@@ -106,7 +106,15 @@ tiếp. Segment index chỉ tăng. Góc hướng giữa hai segment kế tiếp 
 Không còn ngưỡng cross-track 25 m để chặn Start hoặc dừng phiên; các safety
 gate telemetry/SITL/Offboard vẫn giữ nguyên.
 
-Phần bổ sung cho lớp offset cuối: thay vì quét khép kín, planner dừng cung tại
+Planner có tùy chọn bo góc bằng các segment `circular_arc` analytic. JSON lưu
+tâm, bán kính, góc đầu/góc quét và phương trình
+`x(t)=cx+R cos(θ0+Δθt)`, `y(t)=cy+R sin(θ0+Δθt)`, `0≤t≤1`; không lưu mẫu rời
+rạc. Tracker tìm điểm chiếu Q trên cung hữu hạn và tính e_ct theo pháp tuyến
+được dựng từ tangent tại Q, sau đó dùng cùng NCTEF. Độ lớn vận tốc đặt bằng
+`V_ref` trên cả line và cung; hướng vận tốc vẫn do tangent và sai lệch ngang
+quyết định. Map lấy mẫu mỗi khoảng tối đa xấp xỉ 0.5 m chỉ để vẽ.
+
+Phần bổ sung cho lớp offset cuối: thay vì quét khép kín, planner dừng đường bao tại
 điểm N tìm bằng tia theo cùng quy tắc hình học dùng cho điểm chuyển lớp. Tia
 tham chiếu được lấy từ cạnh lớp cuối và kéo từ trọng tâm ra biên. Sau đó planner
 thêm một `terminal_transition` thẳng từ N tới trọng tâm diện tích của polygon
@@ -123,10 +131,11 @@ không tự Arm/Takeoff, không bay khi Mission API đang chạy, và chỉ mở
 sau khi operator xác nhận PX4 SITL. Giao diện chính dùng lại `UavPage` và một
 `DroneClient`/async loop duy nhất.
 
-**Trạng thái kiểm tra:** với phần bổ sung này, `py_compile` và `git diff --check`
-đạt. Chưa chạy unit tests hoặc kiểm tra JavaScript parser; Node.js không có trong
-môi trường. Người dùng đã nghiệm thu luồng Phase 8 gốc trên PX4 SITL, nhưng phần
-bổ sung `terminal_transition` chưa có kết quả SITL và chưa được nghiệm thu.
+**Trạng thái kiểm tra:** `py_compile` cho các module Python liên quan,
+`git diff --check` và parse cú pháp `assets/map.js` bằng Qt QJSEngine đều đạt.
+Không chạy unit tests trong lượt này; chưa có kết quả SITL. Người dùng đã nghiệm
+thu luồng Phase 8 gốc trên PX4 SITL, nhưng phần bổ sung `terminal_transition`
+và `circular_arc` chưa được nghiệm thu.
 
 ## Flight logging và Performance Analysis · Phase 9
 

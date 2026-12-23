@@ -422,8 +422,13 @@ class MapBridge(QObject):
         self.status_changed.emit(message)
 
     @pyqtSlot(str, float, str)
-    def generate_polygonal_spiral(self, area_json, spacing_m, uav_json):
+    @pyqtSlot(str, float, float, str)
+    def generate_polygonal_spiral(
+            self, area_json, spacing_m, smoothing_radius_m, uav_json=None):
         """Tạo, hiển thị và lưu tuyến offset đa giác cho polygon đang chọn."""
+        if uav_json is None:
+            uav_json = smoothing_radius_m
+            smoothing_radius_m = 1.0
         try:
             area = json.loads(area_json)
             self._validate_search_areas({
@@ -457,6 +462,7 @@ class MapBridge(QObject):
                 spacing_m,
                 start_position,
                 orientation="auto",
+                smoothing_radius_m=smoothing_radius_m,
             )
             trajectory["area_id"] = area["id"]
             trajectory["area_name"] = area["name"]
@@ -485,10 +491,15 @@ class MapBridge(QObject):
         self.status_changed.emit(
             f"Đã tạo quỹ đạo đa giác cho {area['name']}: "
             f"{len(trajectory['layers'])} lớp offset, "
-            f"{len(trajectory['segments'])} đoạn thẳng, "
+            f"{len(trajectory['segments'])} segment "
+            f"({trajectory['raw_segment_count']} đoạn thẳng ban đầu), "
             f"dài {trajectory['path_length_m']:.1f} m, "
-            f"chiều {trajectory['orientation']}; đoạn cuối vào trọng tâm lớp offset trong cùng. "
-            "Chưa làm mượt. "
+            f"chiều {trajectory['orientation']}; "
+            f"{trajectory['smoothing_curve_count']} cung làm mượt "
+            f"(R tối đa {trajectory['smoothing_radius_m']:.1f} m), "
+            f"{trajectory['smoothing_skipped_count']} góc không bo do hình học, "
+            "đoạn cuối vào trọng tâm lớp offset trong cùng. "
+            "Đoạn cong được lưu bằng phương trình tham số. "
             "Đã lưu vào data/polygonal_spiral_trajectories.json."
         )
 
@@ -519,6 +530,7 @@ class MapBridge(QObject):
         self.status_changed.emit(
             f"Đã nạp và kiểm tra quỹ đạo cho {adapted.area_name}: "
             f"{len(adapted.segments)} đoạn liên tục, "
+            f"{sum(segment.kind == 'circular_arc' for segment in adapted.segments)} cung bo góc, "
             f"{trajectory['path_length_m']:.1f} m."
             + (
                 " Đoạn cuối đã vào trọng tâm lớp offset cuối."

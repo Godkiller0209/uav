@@ -144,11 +144,16 @@ class MapMissionBridge(QObject):
                         "lat": raw["end"]["lat"],
                         "lon": raw["end"]["lon"],
                     },
+                    "geometry": (
+                        raw["geometry"]
+                        if adapted_segment.kind == "circular_arc" else None
+                    ),
                 })
             return json.dumps({
                 "is_valid": True,
                 "area_id": adapted.area_id,
                 "area_name": adapted.area_name,
+                "local_frame_origin": trajectory["local_frame_origin"],
                 "segment_count": len(segments),
                 "path_length_m": sum(item["length_m"] for item in segments),
                 "has_center_terminal": (
@@ -180,18 +185,32 @@ class MapMissionBridge(QObject):
                     "Tuyến đã lưu chưa có đoạn cuối vào trọng tâm polygon offset. "
                     "Hãy tạo lại Polygonal Spiral ở tab Khu vực rồi thử lại."
                 )
-            route_segments = [{
-                "area_id": adapted.area_id,
-                "kind": item.kind,
-                "start": {
-                    "lat": raw["start"]["lat"],
-                    "lon": raw["start"]["lon"],
-                },
-                "end": {
-                    "lat": raw["end"]["lat"],
-                    "lon": raw["end"]["lon"],
-                },
-            } for raw, item in zip(trajectory["segments"], adapted.segments)]
+            route_segments = []
+            for raw, item in zip(trajectory["segments"], adapted.segments):
+                route_item = {
+                    "area_id": adapted.area_id,
+                    "kind": item.kind,
+                    "start": {
+                        "lat": raw["start"]["lat"],
+                        "lon": raw["start"]["lon"],
+                    },
+                    "end": {
+                        "lat": raw["end"]["lat"],
+                        "lon": raw["end"]["lon"],
+                    },
+                }
+                if item.kind == "circular_arc":
+                    geometry = raw["geometry"]
+                    route_item["arc"] = {
+                        "center": {
+                            "lat": geometry["center"]["lat"],
+                            "lon": geometry["center"]["lon"],
+                        },
+                        "radius_m": geometry["radius_m"],
+                        "theta_start_rad": geometry["theta_start_rad"],
+                        "theta_sweep_rad": geometry["theta_sweep_rad"],
+                    }
+                route_segments.append(route_item)
         except (OSError, TypeError, ValueError, KeyError) as error:
             return f"Không thể bắt đầu bám tuyến: {error}"
 
@@ -286,6 +305,11 @@ class MapMissionBridge(QObject):
 
 
 def _equation_label(equation):
+    if equation.form == "circular_arc":
+        return (
+            f"Cung tròn R={equation.radius_m:.2f} m, "
+            f"Δθ={math.degrees(equation.theta_sweep_rad):.1f}°"
+        )
     if equation.form == "vertical":
         return f"x = {equation.east_constant_m:.3f}"
     return f"y = {equation.slope:.3f}x + {equation.intercept_m:.3f}"
