@@ -274,6 +274,10 @@ function renderMissionReadinessStatus() {
     } else if (px4Level >= 2 && px4Text) {
         severity = 'error';
         message = `PX4 ${px4Severity}: ${px4Text}`;
+    } else if (trackingState === 'RETURNING') {
+        message = 'Đã hoàn tất tuyến tìm kiếm; UAV đang RTL về Home.';
+    } else if (trackingState === 'RTH_COMPLETED') {
+        message = 'UAV đã RTL về Home và hạ cánh.';
     } else if (!authorized) {
         severity = 'warning';
         message = 'Chưa xác nhận PX4 SITL; các lệnh điều khiển đang khóa.';
@@ -381,14 +385,15 @@ function updateMissionControls() {
         );
     const state = String((missionTrackingState && missionTrackingState.state) || 'IDLE').toUpperCase();
     const fault = state === 'FAULT';
+    const routeLocked = ['ACTIVE', 'STARTING', 'STOPPING', 'RETURNING'].includes(state);
     const routeReady = Boolean(
         missionRouteData && missionRouteData.is_valid
         && missionRouteData.has_center_terminal === true
     );
     const inputs = ['mission-v-ref', 'mission-k-e'];
-    inputs.forEach(id => { document.getElementById(id).disabled = ['ACTIVE', 'STARTING', 'STOPPING'].includes(state); });
+    inputs.forEach(id => { document.getElementById(id).disabled = routeLocked; });
     document.getElementById('mission-start-tracking').disabled =
-        !(ready && routeReady && !fault && !['ACTIVE', 'STARTING', 'STOPPING'].includes(state));
+        !(ready && routeReady && !fault && !routeLocked);
     document.getElementById('mission-pause-tracking').disabled = state !== 'ACTIVE';
     document.getElementById('mission-resume-tracking').disabled = !(state === 'PAUSED' && ready);
     document.getElementById('mission-stop-tracking').disabled =

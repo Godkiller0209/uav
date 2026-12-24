@@ -62,8 +62,8 @@ class GPSMap(QWidget):
         self.pages.setObjectName("pages")
         self.pages.addWidget(self.map_page)
         self.pages.addWidget(self.uav_page)
-        self.pages.addWidget(self.tracking_test_page)
         self.pages.addWidget(self.performance_page)
+        self.pages.addWidget(self.tracking_test_page)
 
     def _create_layout(self):
         root_layout = QVBoxLayout(self)
@@ -121,15 +121,14 @@ class GPSMap(QWidget):
 
         self.map_nav_button = self._make_nav_button("📍\nBản đồ", sidebar)
         self.uav_nav_button = self._make_nav_button("🚁\nUAV", sidebar)
-        self.tracking_test_nav_button = self._make_nav_button(
-            "🧪\nTest NCTEF", sidebar
-        )
         self.performance_nav_button = self._make_nav_button(
             "📊\nPhân tích", sidebar
         )
+        self.tracking_test_nav_button = self._make_nav_button(
+            "🧪\nTest NCTEF", sidebar
+        )
         layout.addWidget(self.map_nav_button)
         layout.addWidget(self.uav_nav_button)
-        layout.addWidget(self.tracking_test_nav_button)
         layout.addWidget(self.performance_nav_button)
 
         for label in (
@@ -148,6 +147,7 @@ class GPSMap(QWidget):
             )
             layout.addWidget(future_button)
 
+        layout.addWidget(self.tracking_test_nav_button)
         layout.addStretch(1)
         return sidebar
 

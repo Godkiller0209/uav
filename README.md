@@ -40,7 +40,8 @@ luồng Mission cũ được giữ lại để tiếp tục dùng.
   telemetry thật để bám một đoạn AB. Chi tiết từng phép đo SITL không được ghi lại.
 - Phase 8 **hoàn thành theo xác nhận người dùng trên PX4 SITL**: tab Mission trên
   bản đồ chính bám toàn tuyến Polygonal Spiral nhiều segment, có chặng tiếp cận,
-  Pause/Resume/Stop và kết thúc bằng Hold. Không có log kết quả từng lượt trong repo.
+  Pause/Resume/Stop. Kết quả xác nhận trước đây dùng Hold sau tuyến; code hiện
+  chuyển sang RTL tự động, phần đổi này chưa được kiểm tra trên SITL.
 - Bổ sung hiện tại cho tuyến Polygonal Spiral: cung quét lớp offset cuối dừng
   trước khi khép kín, sau đó có segment bậc nhất vào trọng tâm lớp cuối. Code đã
   triển khai; phần bổ sung này cần được kiểm tra lại trên PX4 SITL.
@@ -359,7 +360,9 @@ theo từng lượt không được lưu trong repository.
    có vòng pulse. Không có đường highlight riêng cho chặng tiếp cận hoặc segment
    đang bám.
 6. Dùng **Pause · Hold**, **Resume** và **Stop · Hold** để kiểm tra điều khiển
-   phiên. Khi tới cuối tuyến, trạng thái bám phải hoàn tất và PX4 chuyển `HOLD`.
+   phiên. Khi hoàn tất segment cuối, app yêu cầu PX4 RTL về Home. Tab Mission
+   chuyển sang `RETURNING`; sau khi telemetry xác nhận hạ cánh, trạng thái thành
+   `RTH_COMPLETED`. Bấm Stop/Hold giữa tuyến vẫn dừng bám và giữ vị trí.
 
 Tuyến cũ không có cung vẫn đọc và bám như trước. Để áp dụng bán kính mới, tạo
 lại tuyến ở tab **Khu vực**, kiểm tra số cung bo góc trong thông báo và tab

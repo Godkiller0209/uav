@@ -510,6 +510,10 @@ class DroneClient(QThread):
                             "RTH_COMPLETED",
                             "PX4 telemetry xác nhận UAV đã hạ cánh sau RTH.",
                         )
+                        self._publish_line_tracking_state(
+                            "RTH_COMPLETED",
+                            "UAV đã về Home và hạ cánh sau khi hoàn tất tuyến.",
+                        )
                     elif self._active_flight_id is not None:
                         self._finish_active_flight(
                             "FAILED",
@@ -955,12 +959,36 @@ class DroneClient(QThread):
     async def _return_to_launch(self):
         await self._run_operation("RTL", self._rtl_impl)
 
-    async def _rtl_impl(self):
+    async def _request_route_completion_rtl(self):
+        if (self._flight_status == "RETURNING"
+                or _is_return_flight_mode(self._latest.get("flight_mode"))):
+            return
+        if self._operation_busy:
+            raise RuntimeError(
+                "Không thể gửi RTL tự động vì một lệnh MAVSDK khác đang chạy."
+            )
+
+        self._operation_busy = True
+        reason = (
+            "Đã hoàn tất Polygonal Spiral; tự động yêu cầu PX4 quay về Home. "
+            "Tiếp tục ghi telemetry đến khi hạ cánh."
+        )
+        try:
+            self._assert_sitl_control_authorized()
+            result = await self._rtl_impl(reason)
+        finally:
+            self._operation_busy = False
+        self.log_message.emit(f"UAV 1: AUTO RTL — {result}")
+
+    async def _rtl_impl(
+            self,
+            reason="Người dùng yêu cầu RTH; tiếp tục ghi telemetry đến khi hạ cánh.",
+    ):
         await self._read_safety_state()
         if not await self._telemetry.in_air():
             raise RuntimeError("RTL chỉ được gửi khi UAV đang bay.")
         self._mark_flight_returning(
-            "Người dùng yêu cầu RTH; tiếp tục ghi telemetry đến khi hạ cánh.",
+            reason,
             event_type="RTL_REQUESTED",
         )
         try:
@@ -1609,6 +1637,18 @@ class DroneClient(QThread):
                         continue
 
                 if endpoint_captured:
+                    if session.get("route_tracking"):
+                        self._publish_line_tracking_sample(
+                            "COMPLETED",
+                            "Đã hoàn tất tuyến tìm kiếm; đang yêu cầu PX4 RTL về Home.",
+                            session,
+                            current,
+                            output,
+                            distance_to_endpoint,
+                        )
+                        await self._request_route_completion_rtl()
+                        return
+
                     await self._offboard_service.stop(
                         "Đã tới điểm cuối tuyến; dừng bám và yêu cầu PX4 Hold."
                     )

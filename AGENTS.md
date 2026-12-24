@@ -13,7 +13,7 @@ Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinea
 - Phase 5: HOÀN THÀNH theo xác nhận người dùng. NCTEF 2D offline cho một đường thẳng; Q/P/A/B hiển thị theo Descartes gốc O, t/n và vận tốc hiển thị `(x,y)=(East,North)`. Bản đồ vẽ AB đỏ nét đứt, t xanh dương, n xanh lá và V_d tím; luật NCTEF giữ nguyên. Người dùng xác nhận toàn bộ tiêu chí kiểm thử GUI và tự động đạt. Bộ 80 tests đã đạt trước cập nhật giao diện gần nhất; phiên này không chạy lại tests.
 - Phase 6: Offboard đã được nghiệm thu trong luồng bám Phase 7 theo xác nhận SITL của người dùng; chưa có kiểm tra standalone riêng.
 - Phase 7: hoàn thành theo xác nhận của người dùng trên PX4 SITL; NCTEF bám một đoạn bằng telemetry và Offboard.
-- Phase 8: luồng bám nhiều line segment hoàn thành theo xác nhận SITL. Bổ sung `terminal_transition` vào tâm và bo góc `circular_arc` analytic đã triển khai nhưng chưa nghiệm thu SITL.
+- Phase 8: luồng bám nhiều line segment hoàn thành theo xác nhận SITL. Bổ sung `terminal_transition`, bo góc analytic và RTL tự động sau khi hoàn thành tuyến đã triển khai nhưng chưa nghiệm thu SITL.
 - Phase 9: flight logging SQLite, metrics và trang Performance đã triển khai; đang chờ người dùng kiểm thử SITL.
 - Phase 10: chưa bắt đầu. PX4 từng báo `Yaw estimate error`; luôn xem trạng thái preflight/failsafe trước mỗi lượt và không Arm/Takeoff nếu cảnh báo còn. Không thử UAV thật.
 
@@ -120,11 +120,11 @@ Giao diện nằm trong trang **Test NCTEF**: nút **Test Offboard** chuyển pa
 
 ### Phase 8 — Bám nhiều đoạn
 
-**Đã hoàn thành theo xác nhận người dùng trên PX4 SITL:** tab Mission bám lần lượt các đoạn Polygonal Spiral đã lưu, có chặng tiếp cận, NCTEF, Pause/Resume/Stop và kết thúc bằng Hold. Không tự Arm/Takeoff; chỉ chạy khi SITL, telemetry và health đạt.
+**Đã hoàn thành theo xác nhận người dùng trên PX4 SITL:** tab Mission bám lần lượt các đoạn Polygonal Spiral đã lưu, có chặng tiếp cận, NCTEF, Pause/Resume/Stop. Kết quả xác nhận trước đây dùng Hold sau tuyến; code hiện yêu cầu PX4 RTL khi segment cuối hoàn tất và chờ telemetry xác nhận hạ cánh, thay đổi này chưa được xác nhận SITL. Không tự Arm/Takeoff; chỉ chạy khi SITL, telemetry và health đạt.
 
 **Bổ sung hiện tại, chưa nghiệm thu SITL:** lớp offset cuối được quét mở, dừng ở N rồi có `terminal_transition` từ N tới trọng tâm. Tham số R thêm các segment `circular_arc` tiếp tuyến với line ở góc phù hợp. R là bán kính yêu cầu tối đa; planner giảm R nếu đoạn ngắn để giữ tối thiểu nửa chiều dài line. Góc dưới 3° không cần bo; góc từ 170° bị bỏ qua. JSON lưu phương trình tham số analytic, không lưu mẫu cung. Adapter xác thực phương trình/continuity; map chỉ lấy mẫu cung để vẽ. Tracker tìm Q trên cung và áp dụng NCTEF theo tangent; độ lớn vận tốc đặt giữ bằng V_ref trên line và cung. Tuyến JSON cũ vẫn đọc/bám như trước nhưng cần Generate lại để có cung.
 
-**Bạn kiểm thử phần bổ sung:** tạo lại Polygonal Spiral, xác nhận có cung bo giữa line phù hợp, tooltip hiện phương trình tham số, số cung/bán kính hợp lý; đồng thời xác nhận lớp cuối có một đoạn tới trọng tâm. Trên PX4 SITL, chạy với V_ref thấp; xác nhận UAV bám qua cung và đoạn cuối, hoàn tất rồi chuyển `HOLD`. Không Arm/Takeoff nếu PX4 báo preflight/failsafe; không thử UAV thật.
+**Bạn kiểm thử phần bổ sung:** tạo lại Polygonal Spiral, xác nhận có cung bo giữa line phù hợp, tooltip hiện phương trình tham số, số cung/bán kính hợp lý; đồng thời xác nhận lớp cuối có một đoạn tới trọng tâm. Trên PX4 SITL, chạy với V_ref thấp; xác nhận UAV bám qua cung và đoạn cuối, sau đó tự RTL về Home, telemetry vẫn ghi trong trạng thái `RETURNING`, hạ cánh xong thành `RTH_COMPLETED`. Không Arm/Takeoff nếu PX4 báo preflight/failsafe; không thử UAV thật.
 
 ### Phase 9 — GUI, log và metrics
 

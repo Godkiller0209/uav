@@ -120,9 +120,11 @@ tham chiếu được lấy từ cạnh lớp cuối và kéo từ trọng tâm 
 thêm một `terminal_transition` thẳng từ N tới trọng tâm diện tích của polygon
 offset cuối. Adapter xác thực endpoint trọng tâm và điểm bắt đầu trên biên;
 Mission bridge đưa segment cuối vào cùng danh sách route nên NCTEF bám nó theo
-luật endpoint hiện có. Khi đến trọng tâm, route hoàn tất và PX4 được yêu cầu
-Hold. Tuyến được sinh trước thay đổi này vẫn xem trước được nhưng cần tạo lại ở
-tab Khu vực trước khi Start.
+luật endpoint hiện có. Khi endpoint cuối được xác nhận, app dừng Offboard và
+yêu cầu PX4 RTL về Home. Flight chuyển `RETURNING` và tiếp tục ghi telemetry
+đến khi xác nhận hạ cánh rồi thành `RTH_COMPLETED`. Stop/Hold giữa tuyến vẫn
+dừng bám và giữ vị trí. Tuyến được sinh trước thay đổi hình học vẫn xem trước
+được nhưng cần tạo lại ở tab Khu vực trước khi Start.
 
 Độ cao mục tiêu vẫn lấy đúng giá trị `UavPage.takeoff_altitude` (AGL), được chốt
 khi Start. `V_ref` tối đa là 5.0 m/s; Offboard thủ công vẫn giới hạn 1.0 m/s.
@@ -172,7 +174,8 @@ Khi operator yêu cầu RTL hoặc PX4 telemetry báo mode Return, flight chuy�
 `RETURNING` và log tiếp tục nhận actual NED telemetry đến khi `in_air=False`;
 chỉ khi đó mới kết thúc `RTH_COMPLETED`. Mất kết nối trước xác nhận landing
 kết thúc `INTERRUPTED`, không được xem như RTH thành công. Pause giữ flight ở
-`PAUSED`; Stop/Hold kết thúc `STOPPED`; hoàn tất toàn tuyến là `COMPLETED`.
+`PAUSED`; Stop/Hold kết thúc `STOPPED`; hoàn tất toàn tuyến yêu cầu RTL và kết
+thúc `RTH_COMPLETED` khi telemetry xác nhận hạ cánh.
 
 **Tình trạng Phase 9:** source đã triển khai nhưng chưa có GUI/SITL acceptance
 run. Dùng workflow ở README để xác nhận cập nhật live, RTH đến landing, tách
