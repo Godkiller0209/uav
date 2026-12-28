@@ -11,7 +11,8 @@ LEGACY_SCHEMA_VERSION = 1
 
 
 def save_waypoints(
-        areas, algorithm, spacing_m, start_position, waypoints):
+        areas, algorithm, spacing_m, start_position, waypoints,
+        route_metadata=None):
     """Lưu tuyến tổng hợp mới nhất qua danh sách khu vực đã nhận."""
     document = _read_document()
     route = {
@@ -22,6 +23,8 @@ def save_waypoints(
         "start_position": start_position,
         "waypoints": waypoints,
     }
+    if route_metadata:
+        route.update(route_metadata)
 
     document["schema_version"] = WAYPOINTS_SCHEMA_VERSION
     document["routes"] = [route]
@@ -29,18 +32,15 @@ def save_waypoints(
 
 
 def remove_waypoint_routes_not_matching_areas(areas):
-    """Xóa tuyến cũ nếu danh sách khu vực đã thay đổi."""
+    """Remove routes if any referenced area's ID or name is no longer current."""
     if not WAYPOINTS_FILE.exists():
         return 0
 
     document = _read_document()
-    current_area_keys = [
-        (area["id"], area["name"])
-        for area in areas
-    ]
+    current_area_names = {area["id"]: area["name"] for area in areas}
     remaining_routes = [
         route for route in document["routes"]
-        if _get_route_area_keys(route) == current_area_keys
+        if _route_areas_still_match(route, current_area_names)
     ]
     removed_count = len(document["routes"]) - len(remaining_routes)
 
@@ -64,11 +64,38 @@ def clear_saved_waypoints():
     return removed_count
 
 
+def clear_waypoint_routes_for_area(area_id):
+    """Xóa các tuyến waypoint gắn với một khu vực, giữ các tuyến khác."""
+    if not isinstance(area_id, str) or not area_id.strip():
+        raise ValueError("area_id phải là chuỗi không rỗng.")
+    if not WAYPOINTS_FILE.exists():
+        return 0
+
+    document = _read_document()
+    remaining_routes = [
+        route for route in document["routes"]
+        if area_id not in route.get("area_ids", [])
+    ]
+    removed_count = len(document["routes"]) - len(remaining_routes)
+    if removed_count:
+        document["routes"] = remaining_routes
+        _write_document(document)
+    return removed_count
+
+
 def _get_route_area_keys(route):
     return [
         (area["area_id"], area["area_name"])
         for area in route["areas"]
     ]
+
+
+def _route_areas_still_match(route, current_area_names):
+    route_area_keys = _get_route_area_keys(route)
+    return bool(route_area_keys) and all(
+        current_area_names.get(area_id) == area_name
+        for area_id, area_name in route_area_keys
+    )
 
 
 def _read_document():

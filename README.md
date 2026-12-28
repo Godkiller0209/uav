@@ -9,13 +9,16 @@ luồng Mission cũ được giữ lại để tiếp tục dùng.
 
 - GUI PyQt5 có trang bản đồ Leaflet, vẽ/chọn/lưu nhiều polygon qua
   `QWebChannel` và trang thao tác UAV.
-- Zigzag cũ vẫn tạo tuyến waypoint, lưu `data/waypoints.json` và được trang UAV
-  dùng để dựng MAVSDK `MissionPlan`. Đây là **Mission waypoint**, chưa phải
-  continuous trajectory tracking.
+- Chế độ **Waypoints** tạo các điểm mẫu dọc cùng hình học Polygonal Spiral,
+  lưu tọa độ trong `data/waypoints.json` rồi dùng Mission API/MAVSDK
+  `MissionPlan`. Chế độ **Polygonal Spiral Offset** giữ phương trình segment
+  analytic và dùng NCTEF/Offboard. Hai chế độ dùng chung hình học tham chiếu để
+  hỗ trợ so sánh. Waypoints không bo góc; đặt bán kính bo `R = 0` ở chế độ
+  Polygonal Spiral để hình học hai tuyến giống hệt nhau.
 - Có planner Archimedean Spiral trong `trajectory_planning/`. Nó chuyển GPS
   sang XY cục bộ, kiểm tra polygon đơn giản, xác định tâm tự động hoặc nhận tâm
   người dùng, lấy mẫu đường xoắn, clip theo polygon và ước lượng các chỉ số.
-- Bản đồ có lựa chọn Zigzag, Archimedean Spiral và Xoắn ốc đa giác offset.
+- Bản đồ có lựa chọn Waypoints, Archimedean Spiral và Xoắn ốc đa giác offset.
   Archimedean được lưu ở `data/trajectories.json`; Xoắn ốc đa giác được lưu
   riêng theo khu vực ở `data/polygonal_spiral_trajectories.json`. Archimedean
   hiện là tuyến xem trước; Polygonal Spiral có thể được tab Mission bám bằng
@@ -51,9 +54,10 @@ luồng Mission cũ được giữ lại để tiếp tục dùng.
   để vẽ. Tracker bám cung theo tiếp tuyến và giữ độ lớn vận tốc đặt bằng V_ref
   trên cả đoạn thẳng lẫn đoạn cong. Cần tạo lại tuyến cũ để nhận cung; thay đổi
   này chưa được xác nhận trên SITL.
-- Phase 9 đã được nối vào luồng bám tuyến trang Bản đồ: ghi samples/events vào
-  một SQLite `data/flight_logs.db`, có trang Performance Analysis và metrics
-  trực tiếp. Code đã triển khai; chưa được xác nhận bằng lượt SITL Phase 9.
+- Phase 9 ghi samples/events của cả Waypoints Mission và bám quỹ đạo vào SQLite
+  `data/flight_logs.db`; trang Phân tích gắn nhãn từng kiểu bay và hiển thị
+  metrics tương ứng. Waypoints có Pause/Resume/Stop · Hold. Code đã triển khai;
+  chưa được xác nhận bằng lượt SITL Phase 9.
 - PX4 từng báo `Yaw estimate error`; kiểm tra trạng thái preflight hiện tại và
   không Arm/Takeoff nếu cảnh báo còn.
 - Chưa triển khai profile độ cao theo tuyến, Cascaded PID, Backstepping hay
@@ -120,7 +124,7 @@ khác. Đây là hình học đường bay, chưa có thời gian, vận tốc h
 ```text
 GUI/                         PyQt5 pages, QWebChannel bridge
 assets/                      Leaflet HTML/JavaScript
-coverage_path_planning/      Zigzag waypoint tương thích Mission cũ
+coverage_path_planning/      Lấy mẫu Polygonal Spiral thành waypoint và lưu Mission
 trajectory_planning/         Planner, adapter và phép đổi hệ tọa độ
 trajectory_tracking/         Models, hình học và controller NCTEF độc lập
 drone/                       DroneClient, MAVSDK và telemetry
@@ -129,10 +133,12 @@ tests/                       Unit test hình học và lưu trữ trajectory
 data/                        Polygon, waypoint và trajectory cục bộ
 ```
 
-Không xóa Zigzag hay Mission cũ: `GUI/map_bridge.py` gọi planner Zigzag,
-`mission/mission_service.py` nạp waypoint JSON, và `GUI/uav_page.py` tạo/
-upload MissionPlan. Spiral dùng định dạng trajectory riêng, không làm thay đổi
-schema waypoint Mission.
+Waypoints và continuous trajectory dùng hai biểu diễn riêng. `MapBridge` tạo
+Polygonal Spiral một lần, lấy mẫu các đoạn thẳng vào `data/waypoints.json` và
+lưu phương trình analytic tương ứng vào `data/polygonal_spiral_trajectories.json`.
+MissionService nạp danh sách GPS để tạo MissionPlan; MapMissionBridge nạp tuyến
+analytic cho NCTEF. Tuyến Waypoints Zigzag cũ trong JSON không được chạy nhầm:
+Mission yêu cầu Generate lại bằng thuật toán Waypoints hiện tại.
 
 ## Cài đặt và chạy
 
@@ -217,23 +223,43 @@ bằng `python -m unittest tests.test_coordinate_transform -v`.
 
 1. Chọn **Vẽ đa giác mới**, tạo polygon rồi **Hoàn thành và lưu**.
 2. Chọn polygon trong danh sách.
-3. Chọn một trong ba thuật toán. Zigzag dùng tất cả khu vực; hai Spiral dùng
-   polygon đang chọn.
-4. Với Archimedean Spiral, nhập spacing/footprint và chọn tâm (hoặc dùng tâm tự
-   động). Với Xoắn ốc đa giác, chọn vị trí UAV giả lập hoặc dùng GPS Telemetry;
-   spacing là khoảng cách vuông góc giữa các lớp offset. Ô **Bán kính làm mượt
-   R** chỉ hiện với thuật toán này; mặc định 1 m, phạm vi 0.1–50 m. Đây là bán
-   kính yêu cầu tối đa: planner có thể giảm R ở góc cạnh đoạn ngắn.
-5. Nhấn **Generate Trajectory**. Xoắn ốc đa giác vẽ lớp offset nét cyan, đoạn
+3. Chọn **Waypoints** hoặc **Xoắn ốc đa giác offset** cho polygon đang chọn.
+   Waypoints dùng cùng hình học Polygonal Spiral; Xoắn ốc đa giác giữ phương
+   trình analytic để NCTEF bám. Archimedean hiện chỉ tạo đường xem trước.
+4. Với Waypoints, nhập cạnh `n` của footprint camera hình vuông. `n` điều
+   khiển cả khoảng cách giữa hai lớp offset và khoảng cách tối đa giữa các
+   waypoint; chế độ này không bo góc. Với Xoắn ốc đa giác, nhập khoảng cách
+   giữa các lớp và bán kính bo góc R (0–50 m); không có khoảng waypoint riêng.
+   Hai chế độ dùng cùng vị trí UAV làm gốc chọn điểm bắt đầu.
+5. Nhấn **Generate**. Waypoints hiển thị các điểm đánh số, lưu tuyến vào
+   `data/waypoints.json` và lưu hình học tham chiếu analytic cùng khu vực trong
+   file Polygonal Spiral. Xoắn ốc đa giác vẽ lớp offset nét cyan, đoạn
    đi theo chu vi màu đỏ, connector N→A kế tiếp màu xanh lá, mũi tên chiều bay
    CCW và các đỉnh A, A1, A2 cùng điểm N. Những góc phù hợp được thay bằng cung
    tròn tiếp tuyến với hai đoạn thẳng. Tooltip hiển thị phương trình tham số
    `x(t)=cx+R cos(θ0+Δθt)`, `y(t)=cy+R sin(θ0+Δθt)`, `0≤t≤1`. Bản đồ lấy mẫu
    phương trình để vẽ; JSON không lưu chuỗi điểm lấy mẫu.
 
+Trong tab **Mission**, Waypoints cho phép cấu hình độ cao AGL, tốc độ, ngưỡng
+cảnh báo khoảng cách tới waypoint đầu và hành động kết thúc. Chỉ cần Load rồi
+Start Mission; Start tự Build actions, tạo MissionPlan, Validate và Upload
+trước khi hiện xác nhận chạy. Sau xác nhận, PX4 tự Arm, cất cánh và chạy
+Mission; UAV phải đang Landed, telemetry Fresh và SITL đã xác nhận. Ngưỡng
+khoảng cách waypoint đầu chỉ tạo cảnh báo để người vận hành kiểm tra, không
+chặn Start. Chế độ này không dùng NCTEF/Offboard. Polygonal Spiral giữ panel
+bám NCTEF hiện tại.
+
+Sau khi Waypoints Mission kết thúc, chỉ đổi thuật toán khi telemetry Fresh
+xác nhận UAV **Disarmed · Landed**. Chọn **Xoắn ốc đa giác offset** sẽ xóa
+tuyến Waypoints và vệt GPS khỏi bản đồ, xóa route của khu vực đang chọn khỏi
+`data/waypoints.json`, đồng thời xóa quỹ đạo tham chiếu của khu vực đó trong
+`data/polygonal_spiral_trajectories.json`. Polygon tìm kiếm và flight log vẫn
+được giữ. Nhấn Generate để tạo tuyến Polygonal Spiral mới; muốn chạy Waypoints
+lại thì Generate Waypoints lần nữa.
+
 Bản đồ phân biệt polygon, tâm Spiral và từng segment quỹ đạo. Khu vực lõm có
 thể tạo nhiều segment; không có đường nối ngoài vùng. Xóa/tạo lại bằng cách
-đổi tham số và nhấn Generate Trajectory. Zigzag cũ vẫn chọn được riêng.
+đổi tham số và nhấn Generate.
 
 Trong tab **Khu vực**, phần **Hiển thị trên bản đồ** bật/tắt hình khu vực,
 đường quỹ đạo đã tạo và vệt GPS của UAV. Quỹ đạo tham chiếu màu Amber `#F59E0B`
@@ -374,31 +400,32 @@ lượt bay.
 
 ### Ghi log và phân tích hiệu suất · Phase 9 đang chờ kiểm thử SITL
 
-Mỗi lần **Bắt đầu bám quỹ đạo** hợp lệ trên trang Bản đồ tạo Flight ID mới.
-Tất cả flight, mẫu telemetry và sự kiện được lưu trong một SQLite:
-`data/flight_logs.db`. Writer chạy ở thread riêng, gom mẫu theo batch; khi mở
-lại ứng dụng, flight còn trạng thái hoạt động được đổi thành `INTERRUPTED` vì
-không thể khẳng định UAV đã hạ cánh. Không tạo CSV riêng cho mỗi flight.
+Mỗi lượt **Bắt đầu bám quỹ đạo** hoặc **Start Mission** Waypoints được PX4 chấp
+nhận sẽ tạo Flight ID riêng. Metadata flight, samples telemetry và events nằm
+trong `data/flight_logs.db`; writer dùng thread riêng và ghi theo batch. Khi mở
+lại ứng dụng, flight còn hoạt động được đổi thành `INTERRUPTED` vì chưa có xác
+nhận an toàn rằng lượt bay đã kết thúc.
 
-1. Tạo hoặc chọn Polygonal Spiral, kết nối PX4 SITL, chờ telemetry Fresh/local
-   position OK, xác nhận SITL và kiểm tra preflight.
-2. Arm/Takeoff thủ công theo workflow Phase 8 rồi nhấn **Bắt đầu bám quỹ đạo**.
-   Mở trang **Phân tích**: Flight mới phải xuất hiện với trạng thái `RUNNING`;
-   các metric và biểu đồ được cập nhật khoảng 2 lần/giây trong khi log nhận mẫu
-   khoảng 10 Hz khi NCTEF đang bám.
-3. Chọn tab Flight khác để xem riêng lịch sử của flight đó. Biểu đồ vận tốc so
-   sánh độ lớn desired/actual NED; biểu đồ cross-track có đường 0 và ngưỡng
-   ±1.5 m. Rê chuột để xem giá trị và dùng bánh xe chuột để phóng/thu thời gian.
-4. Dùng một tuyến đủ dài để có thể nhấn **RTL** khi Flight vẫn `RUNNING` (hoặc
-   đang `PAUSED`); nếu tuyến đã hoàn tất trước đó, log đã đóng và RTL tiếp theo
-   không thuộc Flight ấy. Flight phải thành
-   `RETURNING`, tiếp tục ghi actual telemetry và chỉ thành `RTH_COMPLETED` khi
-   telemetry PX4 xác nhận đã hạ cánh. Nếu mất kết nối trước xác nhận hạ cánh,
-   trạng thái là `INTERRUPTED`.
-5. Sau khi flight kết thúc, chọn tab của nó và **Xóa chuyến bay**. Xác nhận hộp
-   thoại; chỉ Flight đã chọn cùng samples/events bị xóa. Flight đang chạy hoặc
-   `RETURNING` không thể xóa. Khởi động lại GUI để xác nhận flight đã xóa không
-   xuất hiện và các flight khác vẫn còn.
+1. Kết nối PX4 SITL, chờ telemetry Fresh/local position OK, xác nhận SITL và
+   kiểm tra cảnh báo preflight trước khi bay.
+2. Chạy Waypoints Mission hoặc Polygonal Spiral. Mở trang **Phân tích**: flight
+   mới xuất hiện lần lượt là `Flight N (Waypoints)` hoặc
+   `Flight N (Bám quỹ đạo)`. Metrics và biểu đồ được cập nhật khi có mẫu mới.
+3. Với Waypoints, nhấn **Pause** rồi **Resume**; kiểm tra trạng thái Mission và
+   tốc độ thực tế trong biểu đồ. **Stop · Hold** dừng Mission, yêu cầu PX4 giữ
+   vị trí và đóng flight với trạng thái `STOPPED`. Với bám quỹ đạo, có thể dùng
+   Pause/Resume/Stop · Hold hiện có ở panel Mission.
+4. Waypoints ghi cross-track tới đoạn hiện do PX4 thực hiện, tốc độ đặt từ
+   Mission và tốc độ thực từ telemetry. Bám quỹ đạo ghi sai lệch NCTEF và vận
+   tốc đặt/thực. Hai kiểu bay dùng cùng trang metrics và biểu đồ; tab mỗi flight
+   hiển thị nhãn thuật toán để so sánh.
+5. Khi Mission kết thúc bằng RTL, log tiếp tục ghi đến khi PX4 xác nhận hạ cánh;
+   trạng thái cuối là `RTH_COMPLETED`. Với bám quỹ đạo, dùng RTL khi log còn
+   `RUNNING`/`PAUSED` để ghi chặng trở về. Nếu mất kết nối trước xác nhận hạ
+   cánh, flight thành `INTERRUPTED`.
+6. Chọn một flight đã kết thúc rồi **Xóa chuyến bay**. Chỉ flight đang chọn cùng
+   samples/events của nó bị xóa; lịch sử flight khác vẫn còn sau khi khởi động
+   lại GUI. Flight đang chạy, Pause hoặc `RETURNING` không thể xóa.
 
 Metrics là RMS, max absolute và mean absolute cross-track trên các mẫu có
 `cross_track_error_m`; Completion là tiến độ quỹ đạo lớn nhất đã ghi; Duration
@@ -408,7 +435,8 @@ lệ thời gian dựa trên các khoảng mẫu có CTE hợp lệ trong ±1.5 
 mẫu hợp lệ, GUI hiển thị `N/A`.
 
 Phase 9 đã được triển khai trong source nhưng **chưa nghiệm thu**. Cần xác nhận
-trên SITL rằng ghi log, cập nhật khi đang bay, RTH đến khi hạ cánh, xóa riêng
+trên SITL rằng cả hai kiểu bay được gắn nhãn đúng, mẫu/metrics cập nhật,
+Pause/Resume/Stop Waypoints hoạt động, RTL được ghi tới lúc hạ cánh, xóa riêng
 flight và khôi phục lịch sử sau khởi động lại đều hoạt động như mô tả.
 
 ## Kiểm tra
@@ -470,7 +498,7 @@ python main.py
 ```
 
 Cửa sổ **UAV Search & Rescue** sẽ mở. Chọn **Bản đồ** để vẽ polygon và tạo
-Zigzag/Spiral theo mục [Dùng Spiral trên bản đồ](#dùng-spiral-trên-bản-đồ).
+Waypoints/Spiral theo mục [Dùng Spiral trên bản đồ](#dùng-spiral-trên-bản-đồ).
 Chỉ dùng GUI bản đồ và sinh quỹ đạo thì không cần khởi động PX4/Gazebo.
 
 ### Linux: chạy GUI cùng PX4 SITL và Gazebo Sim

@@ -98,6 +98,12 @@ class DroneClient(QThread):
         self._flight_last_sample_monotonic = None
         self._flight_last_progress = None
         self._flight_last_segment_index = None
+        self._flight_algorithm = None
+        self._waypoint_flight_origin = None
+        self._waypoint_flight_path = []
+        self._waypoint_flight_target_speeds = []
+        self._waypoint_flight_progress_current = 0
+        self._waypoint_flight_progress_total = 0
 
     def set_flight_logger(self, flight_logger):
         """Attach the queued flight logger before route tracking is started."""
@@ -277,6 +283,9 @@ class DroneClient(QThread):
 
     def resume_mission(self):
         self._submit(self._resume_mission())
+
+    def stop_mission(self):
+        self._submit(self._stop_mission())
 
     def stop_worker(self):
         if self.isRunning():
@@ -466,7 +475,9 @@ class DroneClient(QThread):
                 async for value in subscribe():
                     self._record_navigation_sample()
                     self._apply_position_velocity_ned(value)
-                    if self._flight_status in {"PAUSED", "RETURNING"}:
+                    if self._flight_algorithm == "waypoints":
+                        self._record_waypoint_flight_sample()
+                    elif self._flight_status in {"PAUSED", "RETURNING", "LANDING"}:
                         self._record_nontracking_flight_sample()
                 return
 
@@ -478,7 +489,9 @@ class DroneClient(QThread):
             async for value in telemetry.subscribe_velocity_ned():
                 self._record_navigation_sample()
                 self._apply_velocity_ned(value)
-                if self._flight_status in {"PAUSED", "RETURNING"}:
+                if self._flight_algorithm == "waypoints":
+                    self._record_waypoint_flight_sample()
+                elif self._flight_status in {"PAUSED", "RETURNING", "LANDING"}:
                     self._record_nontracking_flight_sample()
 
         async def stream_battery():
@@ -505,7 +518,10 @@ class DroneClient(QThread):
                 elif not bool(value) and was_in_air:
                     self.log_message.emit("UAV 1: LANDED — telemetry xác nhận đã hạ cánh.")
                     if self._flight_status == "RETURNING":
-                        self._record_nontracking_flight_sample(force=True)
+                        if self._flight_algorithm == "waypoints":
+                            self._record_waypoint_flight_sample(force=True)
+                        else:
+                            self._record_nontracking_flight_sample(force=True)
                         self._finish_active_flight(
                             "RTH_COMPLETED",
                             "PX4 telemetry xác nhận UAV đã hạ cánh sau RTH.",
@@ -513,6 +529,12 @@ class DroneClient(QThread):
                         self._publish_line_tracking_state(
                             "RTH_COMPLETED",
                             "UAV đã về Home và hạ cánh sau khi hoàn tất tuyến.",
+                        )
+                    elif self._flight_status == "LANDING":
+                        self._record_waypoint_flight_sample(force=True)
+                        self._finish_active_flight(
+                            "COMPLETED",
+                            "Waypoint Mission hoàn tất và PX4 xác nhận đã hạ cánh.",
                         )
                     elif self._active_flight_id is not None:
                         self._finish_active_flight(
@@ -728,6 +750,21 @@ class DroneClient(QThread):
                             break
                         current = int(value.current)
                         total = int(value.total)
+                        if (self._flight_algorithm == "waypoints"
+                                and self._active_flight_id is not None):
+                            self._waypoint_flight_progress_current = current
+                            self._waypoint_flight_progress_total = total
+                            if total > 0:
+                                route_legs = max(
+                                    1, len(self._waypoint_flight_target_speeds)
+                                )
+                                self._flight_last_segment_index = min(
+                                    route_legs, max(1, current + 1)
+                                )
+                                self._flight_last_progress = min(
+                                    1.0, max(0.0, current / total)
+                                )
+                            self._record_waypoint_flight_sample(force=True)
                         self.mission_progress.emit(current, total)
                         progress = (current, total)
                         if progress != self._last_mission_progress:
@@ -755,6 +792,26 @@ class DroneClient(QThread):
         self.log_message.emit("UAV 1: MISSION COMPLETED — PX4 báo current == total.")
         self.mission_state_changed.emit("Mission hoàn tất.")
         end_action = getattr(self, "_mission_end_action", "rtl")
+
+        if (self._active_flight_id is not None
+                and self._flight_algorithm == "waypoints"):
+            if end_action == "rtl":
+                self._set_active_flight_status(
+                    "RETURNING",
+                    "MISSION_ROUTE_COMPLETED_RTL",
+                    "Đã hoàn thành waypoint; PX4 đang RTL về Home.",
+                )
+            elif end_action == "land":
+                self._set_active_flight_status(
+                    "LANDING",
+                    "MISSION_ROUTE_COMPLETED_LAND",
+                    "Đã hoàn thành waypoint; PX4 đang hạ cánh.",
+                )
+            else:
+                self._record_waypoint_flight_sample(force=True)
+                self._finish_active_flight(
+                    "COMPLETED", "PX4 đã hoàn thành toàn bộ Waypoint Mission."
+                )
 
         try:
             if end_action == "land":
@@ -1845,7 +1902,8 @@ class DroneClient(QThread):
             east_m=current_ned.east_m + offset.east_m,
         )
 
-    async def _start_flight_log(self, total_path_length_m, segment_count):
+    async def _start_flight_log(self, total_path_length_m, segment_count,
+                                algorithm="trajectory_tracking"):
         if self._flight_logger is None:
             raise RuntimeError("Flight logger chưa được gắn vào DroneClient.")
         if self._active_flight_id is not None:
@@ -1854,17 +1912,169 @@ class DroneClient(QThread):
             total_path_length_m,
             segment_count,
             FLIGHT_LOG_TOLERANCE_M,
+            algorithm,
         )
         flight_id = await asyncio.wrap_future(future)
         self._active_flight_id = int(flight_id)
+        self._flight_algorithm = str(algorithm)
         self._flight_started_monotonic = time.monotonic()
         self._flight_status = "RUNNING"
         self._flight_last_sample_monotonic = None
         self._flight_last_progress = 0.0
         self._flight_last_segment_index = None
         self.log_message.emit(
-            f"UAV 1: FLIGHT LOG STARTED — Flight {flight_id}."
+            f"UAV 1: FLIGHT LOG STARTED — Flight {flight_id} ({algorithm})."
         )
+
+    async def _start_waypoint_flight_log(self, mission_definition):
+        waypoints = mission_definition.get("waypoints", [])
+        if not waypoints:
+            raise RuntimeError("Không thể ghi log Waypoints Mission rỗng.")
+
+        start_latitude = _optional_finite(self._latest.get("lat"))
+        start_longitude = _optional_finite(self._latest.get("lon"))
+        if start_latitude is None or start_longitude is None:
+            start = mission_definition.get("source_route", {}).get(
+                "start_position", {}
+            )
+            start_latitude = _optional_finite(start.get("lat"))
+            start_longitude = _optional_finite(start.get("lon"))
+        if start_latitude is None or start_longitude is None:
+            raise RuntimeError("Không có GPS điểm bắt đầu để ghi log Waypoints.")
+
+        altitude = _optional_finite(self._latest.get("absolute_altitude_m"))
+        altitude = 0.0 if altitude is None else altitude
+        origin = GeodeticPoint(start_latitude, start_longitude, altitude)
+        path = [NEDPoint(0.0, 0.0)]
+        for index, waypoint in enumerate(waypoints, start=1):
+            latitude = _optional_finite(waypoint.get("lat"))
+            longitude = _optional_finite(waypoint.get("lon"))
+            if latitude is None or longitude is None:
+                raise RuntimeError(
+                    f"Waypoint {index} không hợp lệ để ghi flight log."
+                )
+            local = geodetic_to_local_ned(
+                GeodeticPoint(latitude, longitude, altitude), origin
+            )
+            path.append(NEDPoint(local.north_m, local.east_m))
+
+        total_length_m = sum(
+            _point_distance(first, second)
+            for first, second in zip(path, path[1:])
+        )
+        speeds = []
+        for waypoint in waypoints:
+            speed = _optional_finite(waypoint.get("speed_m_s"))
+            speeds.append(0.0 if speed is None else speed)
+
+        self._waypoint_flight_origin = origin
+        self._waypoint_flight_path = path
+        self._waypoint_flight_target_speeds = speeds
+        self._waypoint_flight_progress_current = 0
+        self._waypoint_flight_progress_total = len(waypoints)
+        await self._start_flight_log(
+            total_length_m,
+            len(waypoints),
+            algorithm="waypoints",
+        )
+
+    def _record_waypoint_flight_sample(self, force=False):
+        if (self._active_flight_id is None
+                or self._flight_algorithm != "waypoints"
+                or self._waypoint_flight_origin is None
+                or len(self._waypoint_flight_path) < 2):
+            return
+
+        now = time.monotonic()
+        if (not force and self._flight_last_sample_monotonic is not None
+                and now - self._flight_last_sample_monotonic < 0.08):
+            return
+
+        latitude = _optional_finite(self._latest.get("lat"))
+        longitude = _optional_finite(self._latest.get("lon"))
+        current = None
+        if latitude is not None and longitude is not None:
+            try:
+                local = geodetic_to_local_ned(
+                    GeodeticPoint(
+                        latitude,
+                        longitude,
+                        self._waypoint_flight_origin.altitude_amsl_m,
+                    ),
+                    self._waypoint_flight_origin,
+                )
+                current = NEDPoint(local.north_m, local.east_m)
+            except (TypeError, ValueError):
+                current = None
+
+        route_legs = len(self._waypoint_flight_target_speeds)
+        total = self._waypoint_flight_progress_total or route_legs
+        progress_current = max(0, self._waypoint_flight_progress_current)
+        leg_index = min(max(progress_current, 0), route_legs - 1)
+        segment_start = self._waypoint_flight_path[leg_index]
+        segment_end = self._waypoint_flight_path[leg_index + 1]
+        north_delta = segment_end.north_m - segment_start.north_m
+        east_delta = segment_end.east_m - segment_start.east_m
+        segment_length_sq = north_delta * north_delta + east_delta * east_delta
+        cross_track_error = None
+        if current is not None and segment_length_sq > 1e-9:
+            relative_north = current.north_m - segment_start.north_m
+            relative_east = current.east_m - segment_start.east_m
+            projection_fraction = min(1.0, max(0.0, (
+                relative_north * north_delta
+                + relative_east * east_delta
+            ) / segment_length_sq))
+            error_north = relative_north - projection_fraction * north_delta
+            error_east = relative_east - projection_fraction * east_delta
+            cross_track_error = (
+                north_delta * error_east - east_delta * error_north
+            ) / math.sqrt(segment_length_sq)
+
+        returning = self._flight_status in {"RETURNING", "LANDING"}
+        if returning:
+            cross_track_error = None
+        desired_speed = self._waypoint_flight_target_speeds[leg_index]
+        if self._flight_status == "PAUSED" or returning:
+            desired_speed = 0.0
+        actual_north = _optional_finite(
+            self._latest.get("velocity_north_m_s")
+        )
+        actual_east = _optional_finite(
+            self._latest.get("velocity_east_m_s")
+        )
+        actual_down = _optional_finite(
+            self._latest.get("velocity_down_m_s")
+        )
+        actual_speed = _speed_3d(actual_north, actual_east, actual_down)
+        self._flight_last_segment_index = leg_index + 1
+        if total > 0:
+            self._flight_last_progress = min(
+                1.0, max(0.0, progress_current / total)
+            )
+        self._queue_flight_sample({
+            "position_n_m": _optional_finite(
+                self._latest.get("position_north_m")
+            ),
+            "position_e_m": _optional_finite(
+                self._latest.get("position_east_m")
+            ),
+            "position_d_m": _optional_finite(
+                self._latest.get("position_down_m")
+            ),
+            "desired_vn_m_s": None,
+            "desired_ve_m_s": None,
+            "desired_vd_m_s": None,
+            "actual_vn_m_s": actual_north,
+            "actual_ve_m_s": actual_east,
+            "actual_vd_m_s": actual_down,
+            "desired_speed_m_s": desired_speed,
+            "actual_speed_m_s": actual_speed,
+            "cross_track_error_m": cross_track_error,
+            "segment_index": leg_index + 1,
+            "trajectory_progress": self._flight_last_progress,
+            "controller_state": "PX4_MISSION_" + str(self._flight_status or "RUNNING"),
+            "mission_state": self._flight_status or "RUNNING",
+        }, now, force=force)
 
     def _set_active_flight_status(self, status, event_type, details):
         if self._active_flight_id is None:
@@ -1918,6 +2128,12 @@ class DroneClient(QThread):
         self._flight_last_sample_monotonic = None
         self._flight_last_progress = None
         self._flight_last_segment_index = None
+        self._flight_algorithm = None
+        self._waypoint_flight_origin = None
+        self._waypoint_flight_path = []
+        self._waypoint_flight_target_speeds = []
+        self._waypoint_flight_progress_current = 0
+        self._waypoint_flight_progress_total = 0
 
     def _record_nontracking_flight_sample(self, force=False):
         if self._active_flight_id is None:
@@ -2400,11 +2616,24 @@ class DroneClient(QThread):
                 await self._wait_for_state("armed", True, 8.0)
                 self.log_message.emit("UAV 1: ARMED — telemetry xác nhận.")
 
-            await self._mission.start_mission()
+            self._mission_end_action = mission_definition["end_action"]
+            await self._start_waypoint_flight_log(mission_definition)
+            try:
+                await self._mission.start_mission()
+            except Exception as error:
+                self._finish_active_flight(
+                    "FAILED", f"PX4 không Start được Waypoint Mission: {error}"
+                )
+                raise
             self._mission_running = True
             self._mission_paused = False
-            self._mission_end_action = mission_definition["end_action"]
             self._last_mission_progress = None
+            self._waypoint_flight_progress_current = 0
+            self._waypoint_flight_progress_total = len(
+                mission_definition["waypoints"]
+            )
+            self._flight_last_segment_index = 1
+            self._flight_last_progress = 0.0
             self.mission_state_changed.emit("PX4 đã chấp nhận Start Mission.")
             self.log_message.emit(
                 "UAV 1: MISSION START REQUEST ACCEPTED — đang chờ tiến độ PX4."
@@ -2424,6 +2653,10 @@ class DroneClient(QThread):
             await self._mission.pause_mission()
             self._mission_running = False
             self._mission_paused = True
+            self._record_waypoint_flight_sample(force=True)
+            self._set_active_flight_status(
+                "PAUSED", "MISSION_PAUSED", "Waypoints Mission được Pause qua Mission API."
+            )
             self.mission_state_changed.emit("Mission đã được Pause qua Mission API.")
             return "Mission API đã chấp nhận Pause Mission. UAV có thể vẫn đang bay/giữ vị trí."
 
@@ -2431,16 +2664,41 @@ class DroneClient(QThread):
 
     async def _resume_mission(self):
         async def resume():
-            if not self._connected or not self._mission_paused:
+            await self._require_live_telemetry()
+            if not self._mission_paused:
                 raise RuntimeError("Không có Mission đã Pause để tiếp tục.")
             await self._read_safety_state()
             await self._mission.start_mission()
             self._mission_paused = False
             self._mission_running = True
+            self._set_active_flight_status(
+                "RUNNING", "MISSION_RESUMED", "Waypoints Mission được Resume."
+            )
             self.mission_state_changed.emit("Đã gửi yêu cầu Resume Mission.")
             return "PX4 đã chấp nhận tiếp tục Mission."
 
         await self._run_operation("Resume Mission", resume)
+
+    async def _stop_mission(self):
+        async def stop():
+            await self._require_live_telemetry()
+            if not self._mission_running and not self._mission_paused:
+                raise RuntimeError("Không có Waypoint Mission để dừng.")
+
+            if self._mission_running:
+                await self._mission.pause_mission()
+            if await self._telemetry.in_air():
+                await self._action.hold()
+
+            self._mission_running = False
+            self._mission_paused = False
+            reason = "Waypoints Mission dừng theo yêu cầu; PX4 chuyển sang Hold."
+            self._record_waypoint_flight_sample(force=True)
+            self._finish_active_flight("STOPPED", reason)
+            self.mission_state_changed.emit("Mission đã dừng theo yêu cầu; PX4 Hold.")
+            return reason
+
+        await self._run_operation("Stop Mission", stop)
 
     async def _run_operation(self, name, operation, requires_sitl=True):
         if self._operation_busy:

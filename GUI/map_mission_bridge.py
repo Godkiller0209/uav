@@ -21,6 +21,9 @@ class MapMissionBridge(QObject):
     tracking_state_changed = pyqtSignal(str)
     action_finished = pyqtSignal(str, bool, str)
     takeoff_altitude_changed = pyqtSignal(float)
+    waypoint_workflow_changed = pyqtSignal(str)
+    waypoint_progress_changed = pyqtSignal(int, int)
+    waypoint_mission_state_changed = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -47,12 +50,21 @@ class MapMissionBridge(QObject):
             self._uav_page.sitl_control_checkbox.toggled.disconnect(
                 self.update_control_authorization
             )
+            self._uav_page.mission_workflow_changed.disconnect(
+                self._on_waypoint_workflow_changed
+            )
         if self._drone_client is not None:
             self._drone_client.line_tracking_state_changed.disconnect(
                 self._on_tracking_state_changed
             )
             self._drone_client.operation_finished.disconnect(
                 self._on_operation_finished
+            )
+            self._drone_client.mission_progress.disconnect(
+                self.waypoint_progress_changed
+            )
+            self._drone_client.mission_state_changed.disconnect(
+                self.waypoint_mission_state_changed
             )
 
         self._uav_page = uav_page
@@ -68,15 +80,27 @@ class MapMissionBridge(QObject):
         uav_page.sitl_control_checkbox.toggled.connect(
             self.update_control_authorization
         )
+        uav_page.mission_workflow_changed.connect(
+            self._on_waypoint_workflow_changed
+        )
         self._drone_client.line_tracking_state_changed.connect(
             self._on_tracking_state_changed
         )
         self._drone_client.operation_finished.connect(
             self._on_operation_finished
         )
+        self._drone_client.mission_progress.connect(
+            self.waypoint_progress_changed
+        )
+        self._drone_client.mission_state_changed.connect(
+            self.waypoint_mission_state_changed
+        )
         self.update_vehicle_state(uav_page._telemetry_snapshot)
         self.update_control_authorization(uav_page._sitl_control_confirmed)
         self.update_takeoff_altitude(uav_page.tracking_takeoff_altitude_m())
+        self._on_waypoint_workflow_changed(
+            json.dumps(uav_page.mission_workflow_snapshot(), ensure_ascii=False)
+        )
 
     def update_vehicle_state(self, snapshot):
         self._telemetry = dict(snapshot or {})
@@ -100,6 +124,20 @@ class MapMissionBridge(QObject):
     @pyqtSlot(result=str)
     def get_tracking_state(self):
         return json.dumps(self._tracking_state, allow_nan=False)
+
+    @pyqtSlot(result=str)
+    def get_waypoint_workflow_state(self):
+        if self._uav_page is None:
+            return json.dumps({"status": "Trang UAV chưa sẵn sàng."})
+        return json.dumps(
+            self._uav_page.mission_workflow_snapshot(), ensure_ascii=False
+        )
+
+    @pyqtSlot(str, result=str)
+    def clear_waypoint_mission_for_area(self, area_id):
+        if self._uav_page is None:
+            return "Trang UAV chưa sẵn sàng."
+        return self._uav_page.clear_loaded_mission_for_area(str(area_id))
 
     @pyqtSlot(result=float)
     def get_takeoff_altitude(self):
@@ -265,6 +303,99 @@ class MapMissionBridge(QObject):
         button.click()
         return "Mở yêu cầu điều khiển qua giao diện UAV và các xác nhận hiện có."
 
+    @pyqtSlot(str, str, result=str)
+    def request_waypoint_mission_step(self, step, area_id):
+        if self._uav_page is None:
+            return "Trang UAV chưa sẵn sàng."
+        area_id = str(area_id).strip()
+        if not area_id:
+            return "Hãy chọn khu vực cần chạy Mission Waypoints."
+        if str(step) == "load":
+            loaded = self._uav_page.load_mission_for_area(area_id)
+            if not loaded:
+                return self._uav_page.mission_status_label.text()
+            return "Đã Load Mission Waypoints của khu vực đang chọn."
+        if not self._uav_page.loaded_mission_matches_area(area_id):
+            return (
+                "Mission hiện tại không thuộc khu vực đang chọn. Hãy Generate "
+                "Waypoints cho khu vực này rồi Load lại trước khi tiếp tục."
+            )
+        if str(step) == "start":
+            return self._uav_page.start_loaded_mission_for_area(area_id)
+        button_names = {
+            "build": "build_actions_button",
+            "plan": "create_plan_button",
+            "validate": "validate_mission_button",
+            "upload": "upload_mission_button",
+        }
+        button_name = button_names.get(str(step))
+        button = getattr(self._uav_page, button_name, None)
+        if button is None:
+            return "Bước Mission Waypoints không được hỗ trợ."
+        if not button.isEnabled():
+            return "Bước đang bị khóa; hoàn thành bước trước và kiểm tra telemetry/SITL."
+        button.click()
+        return f"Đã gửi thao tác Mission Waypoints: {step}."
+
+    @pyqtSlot(str, str, float, result=str)
+    def request_waypoint_mission_step_for_footprint(
+            self, step, area_id, camera_footprint_side_m):
+        """Load/start only the route generated for the currently selected footprint."""
+        if self._uav_page is None:
+            return "Trang UAV chưa sẵn sàng."
+        area_id = str(area_id).strip()
+        if not area_id:
+            return "Hãy chọn khu vực cần chạy Mission Waypoints."
+        try:
+            footprint = float(camera_footprint_side_m)
+        except (TypeError, ValueError):
+            return "Cạnh footprint camera hiện tại không hợp lệ."
+        if not math.isfinite(footprint) or footprint <= 0:
+            return "Cạnh footprint camera hiện tại không hợp lệ."
+
+        if str(step) == "load":
+            loaded = self._uav_page.load_mission_for_area(area_id, footprint)
+            if not loaded:
+                return self._uav_page.mission_status_label.text()
+            return "Đã Load Mission Waypoints khớp footprint hiện tại."
+        if str(step) == "start":
+            return self._uav_page.start_loaded_mission_for_area(
+                area_id, footprint
+            )
+        return self.request_waypoint_mission_step(step, area_id)
+
+    @pyqtSlot(str, result=str)
+    def request_waypoint_mission_control(self, action):
+        if self._drone_client is None:
+            return "Trang UAV chưa khởi tạo MAVSDK DroneClient."
+        controls = {
+            "pause": ("pause_mission", "Đã gửi yêu cầu Pause Mission."),
+            "resume": ("resume_mission", "Đã gửi yêu cầu Resume Mission."),
+            "stop": ("stop_mission", "Đã gửi yêu cầu Stop · Hold."),
+        }
+        selected = controls.get(str(action).strip().lower())
+        if selected is None:
+            return "Lệnh điều khiển Waypoints Mission không được hỗ trợ."
+        method_name, response = selected
+        method = getattr(self._drone_client, method_name, None)
+        if not callable(method):
+            return "DroneClient chưa hỗ trợ điều khiển Waypoints Mission."
+        method()
+        return response
+
+    @pyqtSlot(float, float, float, str, result=str)
+    def apply_waypoint_mission_settings(
+            self, altitude_m, speed_m_s, start_distance_m, end_action):
+        if self._uav_page is None:
+            return "Trang UAV chưa sẵn sàng."
+        try:
+            self._uav_page.apply_map_mission_settings(
+                altitude_m, speed_m_s, start_distance_m, end_action
+            )
+        except (TypeError, ValueError) as error:
+            return f"Không áp dụng được cấu hình Mission: {error}"
+        return "Đã áp dụng cấu hình Mission Waypoints."
+
     def _load_adapted_route(self, area_id):
         if not isinstance(area_id, str) or not area_id.strip():
             raise ValueError("Chưa chọn khu vực.")
@@ -298,10 +429,14 @@ class MapMissionBridge(QObject):
     def _on_operation_finished(self, name, succeeded, message):
         if str(name).startswith((
                 "Arm", "Disarm", "Takeoff", "Hold", "RTL", "Land",
-                "Offboard", "Line tracking")):
+                "Offboard", "Line tracking", "Pause Mission",
+                "Resume Mission", "Stop Mission")):
             self.action_finished.emit(
                 str(name), bool(succeeded), str(message)
             )
+
+    def _on_waypoint_workflow_changed(self, state_json):
+        self.waypoint_workflow_changed.emit(str(state_json))
 
 
 def _equation_label(equation):

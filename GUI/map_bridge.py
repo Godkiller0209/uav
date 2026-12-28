@@ -10,9 +10,14 @@ from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
 from coverage_path_planning.coverage_path import create_multi_area_coverage_path
 from coverage_path_planning.waypoint_store import (
     clear_saved_waypoints as clear_waypoint_routes,
+    clear_waypoint_routes_for_area,
     remove_waypoint_routes_not_matching_areas,
     save_waypoints,
 )
+from coverage_path_planning.polygonal_spiral_waypoints import (
+    sample_polygonal_spiral,
+)
+from mission.mission_service import load_latest_route
 from trajectory_planning.coverage.archimedean_spiral import (
     create_archimedean_spiral,
 )
@@ -24,6 +29,7 @@ from trajectory_planning.coverage.polygonal_spiral import (
     create_inward_polygonal_spiral,
 )
 from trajectory_planning.coverage.polygonal_spiral_store import (
+    clear_area_trajectory as clear_polygonal_area_trajectory,
     clear_trajectories as clear_saved_polygonal_spirals,
     load_area_trajectory as load_saved_polygonal_spiral,
     save_area_trajectory as save_polygonal_spiral,
@@ -74,9 +80,38 @@ class MapBridge(QObject):
             json.dumps(self._mission_waypoints, ensure_ascii=False)
         )
 
+    @pyqtSlot()
     def clear_mission_route(self):
         self._mission_waypoints = []
         self.mission_route_changed.emit("[]")
+
+    @pyqtSlot(str, result=str)
+    def clear_waypoint_artifacts_for_area(self, area_id):
+        """Remove the completed Waypoints route and its generated reference."""
+        try:
+            removed_routes = clear_waypoint_routes_for_area(str(area_id))
+            removed_trajectory = clear_polygonal_area_trajectory(
+                str(area_id), path=POLYGONAL_SPIRAL_FILE
+            )
+        except (OSError, TypeError, ValueError) as error:
+            return json.dumps({
+                "ok": False,
+                "error": f"Không xóa được dữ liệu Waypoints: {error}",
+            }, ensure_ascii=False)
+
+        self.clear_mission_route()
+        message = (
+            f"Đã xóa {removed_routes} tuyến Waypoints và "
+            f"{'quỹ đạo tham chiếu' if removed_trajectory else 'không có quỹ đạo tham chiếu'} "
+            f"đã lưu của khu vực {area_id}; polygon tìm kiếm vẫn được giữ."
+        )
+        self.status_changed.emit(message)
+        return json.dumps({
+            "ok": True,
+            "removed_routes": removed_routes,
+            "removed_trajectory": bool(removed_trajectory),
+            "message": message,
+        }, ensure_ascii=False)
 
     def set_live_uav_telemetry(self, telemetry):
         """Phát telemetry thật để JavaScript di chuyển marker UAV."""
@@ -234,6 +269,52 @@ class MapBridge(QObject):
                 "Đã xóa tuyến waypoint cũ vì vị trí bắt đầu UAV thay đổi."
             )
 
+    @pyqtSlot(str, result=str)
+    def load_waypoint_route_preview(self, area_id):
+        """Read the saved Waypoints route for map preview without changing it."""
+        try:
+            route_data = load_latest_route()
+            source_route = route_data["source_route"]
+            if source_route.get("algorithm") != "polygonal_spiral_waypoints":
+                raise ValueError("Chưa có tuyến Waypoints được lưu.")
+
+            area_metadata = next(
+                (area for area in source_route["areas"]
+                 if str(area.get("area_id")) == str(area_id)),
+                None,
+            )
+            if area_metadata is None:
+                raise ValueError(
+                    "Khu vực này chưa có tuyến Waypoints đã lưu."
+                )
+            start_index = int(area_metadata["waypoint_start"]) - 1
+            end_index = int(area_metadata["waypoint_end"])
+            waypoints = route_data["waypoints"][start_index:end_index]
+            if not waypoints:
+                raise ValueError("Tuyến Waypoints đã lưu không có điểm.")
+
+            footprint_side_m = float(source_route.get(
+                "camera_footprint_side_m",
+                source_route.get("coverage_spacing_m", source_route["spacing_m"]),
+            ))
+            if not math.isfinite(footprint_side_m) or footprint_side_m <= 0:
+                raise ValueError("Cạnh footprint lưu trong tuyến không hợp lệ.")
+            return json.dumps({
+                "is_valid": True,
+                "area_id": str(area_id),
+                "area_name": area_metadata["area_name"],
+                "camera_footprint_side_m": footprint_side_m,
+                "start_position": source_route["start_position"],
+                "start_source": source_route.get("start_source", "unknown"),
+                "waypoints": waypoints,
+            }, ensure_ascii=False, allow_nan=False)
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            return json.dumps({
+                "is_valid": False,
+                "area_id": str(area_id),
+                "error": str(error),
+            }, ensure_ascii=False)
+
     @pyqtSlot()
     def clear_saved_polygonal_spirals(self):
         try:
@@ -368,6 +449,129 @@ class MapBridge(QObject):
             f"khoảng cách tối đa {coverage_path['spacing_m']} m; "
             f"điểm gốc từ {'GPS Telemetry UAV' if start_source == 'telemetry' else 'vị trí giả lập'}. "
             "Đã lưu vào data/waypoints.json."
+        )
+
+    @pyqtSlot(str, float, str)
+    def generate_waypoint_route(
+            self, area_json, camera_footprint_side_m, uav_json):
+        """Use square camera footprint for offset and waypoint spacing."""
+        try:
+            area = json.loads(area_json)
+            self._validate_search_areas({
+                "schema_version": SEARCH_AREAS_SCHEMA_VERSION,
+                "areas": [area],
+            })
+            camera_footprint_side_m = float(camera_footprint_side_m)
+            if (not math.isfinite(camera_footprint_side_m)
+                    or not 0.5 <= camera_footprint_side_m <= 100.0):
+                raise ValueError(
+                    "Cạnh vùng phủ camera phải nằm trong khoảng 0.5–100 m."
+                )
+
+            live_telemetry = self._live_uav_telemetry
+            if self._has_fresh_live_position(live_telemetry):
+                start_position = {
+                    "lat": float(live_telemetry["lat"]),
+                    "lon": float(live_telemetry["lon"]),
+                }
+                self._validate_gps_point(start_position, "GPS Telemetry UAV")
+                start_source = "telemetry"
+            else:
+                start_position = json.loads(uav_json)
+                if start_position is None:
+                    raise ValueError(
+                        "Chưa có GPS Telemetry Fresh hoặc điểm gốc giả lập. "
+                        "Hãy đợi GPS cập nhật hoặc chọn điểm gốc offline trên bản đồ."
+                    )
+                self._validate_gps_point(start_position, "Vị trí UAV giả lập")
+                start_position = {
+                    "lat": float(start_position["lat"]),
+                    "lon": float(start_position["lon"]),
+                }
+                start_source = "manual"
+
+            trajectory = create_inward_polygonal_spiral(
+                area["coordinates"],
+                camera_footprint_side_m,
+                start_position,
+                orientation="auto",
+                smoothing_radius_m=0.0,
+            )
+            trajectory["area_id"] = area["id"]
+            trajectory["area_name"] = area["name"]
+            trajectory["uav_position"] = start_position
+            trajectory["start_source"] = start_source
+            adapt_polygonal_spiral(trajectory, expected_area_id=area["id"])
+            waypoints = sample_polygonal_spiral(
+                trajectory, camera_footprint_side_m
+            )
+            area_metadata = {
+                "area_id": area["id"],
+                "area_name": area["name"],
+                "lane_count": max(0, len(trajectory["layers"]) - 1),
+                "spacing_m": camera_footprint_side_m,
+                "waypoint_start": 1,
+                "waypoint_end": len(waypoints),
+            }
+            route = {
+                "algorithm": "polygonal_spiral_waypoints",
+                "spacing_m": camera_footprint_side_m,
+                "coverage_spacing_m": camera_footprint_side_m,
+                "camera_footprint_side_m": camera_footprint_side_m,
+                "camera_footprint_shape": "square",
+                "smoothing_radius_m": 0.0,
+                "lane_count": area_metadata["lane_count"],
+                "areas": [area_metadata],
+                "waypoints": waypoints,
+                "start_position": start_position,
+                "start_source": start_source,
+                "path_length_m": trajectory["path_length_m"],
+            }
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+            self.status_changed.emit(
+                f"Không thể tạo Mission Waypoints: {error}"
+            )
+            return
+
+        try:
+            save_polygonal_spiral(
+                area, trajectory, path=POLYGONAL_SPIRAL_FILE
+            )
+            save_waypoints(
+                route["areas"],
+                route["algorithm"],
+                route["spacing_m"],
+                start_position,
+                waypoints,
+                route_metadata={
+                    "coverage_spacing_m": camera_footprint_side_m,
+                    "camera_footprint_side_m": camera_footprint_side_m,
+                    "camera_footprint_shape": "square",
+                    "smoothing_radius_m": 0.0,
+                    "path_length_m": trajectory["path_length_m"],
+                    "start_source": start_source,
+                },
+            )
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as error:
+            self.status_changed.emit(
+                f"Đã tạo tuyến nhưng không lưu được dữ liệu Waypoints: {error}"
+            )
+            return
+
+        self.coverage_path_ready.emit(
+            json.dumps(route, ensure_ascii=False, allow_nan=False)
+        )
+        self.trajectory_ready.emit(
+            json.dumps(trajectory, ensure_ascii=False, allow_nan=False)
+        )
+        self.status_changed.emit(
+            f"Đã tạo Mission Waypoints cho {area['name']}: "
+            f"{len(trajectory['segments'])} segment tham chiếu, "
+            f"{len(waypoints)} waypoint, footprint camera hình vuông cạnh "
+            f"{camera_footprint_side_m:.1f} m dùng cho spacing lớp và "
+            "khoảng cách waypoint, không bo góc; dài "
+            f"{trajectory['path_length_m']:.1f} m. Dùng chung hình học offset "
+            "gốc với Polygonal Spiral; đã lưu vào data/waypoints.json."
         )
 
     @pyqtSlot(str, float, float, str, float)

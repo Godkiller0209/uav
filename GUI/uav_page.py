@@ -2,6 +2,8 @@
 
 from copy import deepcopy
 from datetime import datetime
+import json
+import math
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
@@ -50,6 +52,7 @@ class UavPage(QWidget):
 
     connection_state_changed = pyqtSignal(bool, str)
     telemetry_updated = pyqtSignal(dict)
+    mission_workflow_changed = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -83,6 +86,12 @@ class UavPage(QWidget):
         self._mission_uploaded = False
         self._uploaded_signature = None
         self._pending_plan_signature = None
+        self._map_auto_start_pending = False
+        self._map_auto_start_warnings = ()
+        self._last_validation_warnings = ()
+        self._mission_execution_active = False
+        self._mission_execution_paused = False
+        self._mission_start_pending = False
         self._current_card = None
 
         self._create_ui()
@@ -343,8 +352,10 @@ class UavPage(QWidget):
         end_controls = QHBoxLayout()
         self.pause_mission_button = QPushButton("Pause Mission")
         self.resume_mission_button = QPushButton("Resume Mission")
+        self.stop_mission_button = QPushButton("Stop · Hold")
         end_controls.addWidget(self.pause_mission_button)
         end_controls.addWidget(self.resume_mission_button)
+        end_controls.addWidget(self.stop_mission_button)
         end_controls.addStretch(1)
         layout.addLayout(end_controls)
 
@@ -422,6 +433,15 @@ class UavPage(QWidget):
         self.drone_client.operation_finished.connect(self._on_operation_finished)
         self.drone_client.mission_progress.connect(self._on_mission_progress)
         self.drone_client.mission_state_changed.connect(self._on_mission_state)
+        self.pause_mission_button.clicked.connect(
+            lambda _checked=False: self.drone_client.pause_mission()
+        )
+        self.resume_mission_button.clicked.connect(
+            lambda _checked=False: self.drone_client.resume_mission()
+        )
+        self.stop_mission_button.clicked.connect(
+            lambda _checked=False: self.drone_client.stop_mission()
+        )
 
     def _connect_uav(self):
         if self._connecting or self._connected:
@@ -597,6 +617,27 @@ class UavPage(QWidget):
 
     def _on_telemetry_updated(self, snapshot):
         self._telemetry_snapshot = dict(snapshot)
+        telemetry_fresh = (
+            snapshot.get("connected") is True
+            and snapshot.get("telemetry_stale") is False
+        )
+        flight_mode = str(snapshot.get("flight_mode") or "").upper()
+        if self._mission_execution_active and telemetry_fresh:
+            if (snapshot.get("armed") is True
+                    or snapshot.get("in_air") is True
+                    or flight_mode == "MISSION"):
+                self._mission_start_pending = False
+            elif (not self._mission_start_pending
+                    and snapshot.get("in_air") is False
+                    and snapshot.get("armed") is False):
+                self._mission_execution_active = False
+                self._mission_execution_paused = False
+                if not self.mission_progress_label.text().startswith(
+                        "Mission hoàn tất"):
+                    self.mission_status_label.setText(
+                        "Mission đã kết thúc · UAV đã hạ cánh và disarm."
+                    )
+                self._emit_mission_workflow_state()
         self.telemetry_updated.emit(dict(snapshot))
 
         if snapshot.get("lat") is not None and snapshot.get("lon") is not None:
@@ -779,19 +820,57 @@ class UavPage(QWidget):
                     f"Upload thất bại: {message}"
                 )
         if name == "Action Mission" and not success:
+            self._mission_execution_active = False
+            self._mission_execution_paused = False
+            self._mission_start_pending = False
             self.mission_status_label.setText(f"Không chạy Mission: {message}")
         if name == "Action Mission" and success:
+            self._mission_execution_active = True
+            self._mission_execution_paused = False
+            self._mission_start_pending = False
+            self.mission_status_label.setText(message)
+        elif name == "Pause Mission" and success:
+            self._mission_execution_active = True
+            self._mission_execution_paused = True
+            self.mission_status_label.setText(message)
+        elif name == "Resume Mission" and success:
+            self._mission_execution_active = True
+            self._mission_execution_paused = False
+            self.mission_status_label.setText(message)
+        elif name == "Stop Mission" and success:
+            self._mission_execution_active = False
+            self._mission_execution_paused = False
+            self._mission_start_pending = False
             self.mission_status_label.setText(message)
         if not success:
             QMessageBox.warning(self, f"{name} thất bại", message)
         else:
             self.mission_status_label.setText(message)
         self._refresh_controls()
+        if name == "Create MissionPlan" and self._map_auto_start_pending:
+            self._continue_map_auto_start_after_plan(success)
+        elif name == "Upload Mission" and self._map_auto_start_pending:
+            if success and self._mission_uploaded:
+                if not self._start_uploaded_mission(already_confirmed=True):
+                    self._cancel_map_auto_start(
+                        "Điều kiện thay đổi sau Upload; Mission chưa được Start."
+                    )
+            else:
+                self._cancel_map_auto_start(
+                    f"Tự chuẩn bị Mission dừng ở bước Upload: {message}"
+                )
+        elif name == "Action Mission" and self._map_auto_start_pending:
+            self._cancel_map_auto_start()
 
     def _on_mission_progress(self, current, total):
+        self._mission_execution_active = total > 0 and current < total
+        if total > 0 and current >= total:
+            self._mission_execution_paused = False
+            self._mission_start_pending = False
         if total <= 0:
             self.mission_progress_label.setText("Tiến độ: không có waypoint")
             self.mission_progress_bar.setValue(0)
+            self._emit_mission_workflow_state()
             return
         progress = max(0, min(100, int(current * 100 / total)))
         self.mission_progress_bar.setValue(progress)
@@ -805,26 +884,74 @@ class UavPage(QWidget):
                 f"Đang hướng tới Waypoint {current_waypoint}/{total} "
                 f"· PX4 progress {current}/{total}"
             )
+        self._emit_mission_workflow_state()
 
     def _on_mission_state(self, message):
+        message = str(message)
         self.mission_status_label.setText(message)
+        if any(token in message for token in (
+                "Mission hoàn tất", "Mission đã dừng", "đã kết thúc")):
+            self._mission_execution_active = False
+            self._mission_execution_paused = False
+            self._mission_start_pending = False
+        elif "Pause" in message:
+            self._mission_execution_active = True
+            self._mission_execution_paused = True
+            self._mission_start_pending = False
+        elif any(token in message for token in (
+                "Mission đang chạy", "Start Mission", "Resume Mission")):
+            self._mission_execution_active = True
+            self._mission_execution_paused = False
+            if "Start Mission" in message or "Resume Mission" in message:
+                self._mission_start_pending = False
+        self._emit_mission_workflow_state()
 
-    def _load_mission(self):
+    def _load_mission(self, expected_area_id=None,
+                      expected_camera_footprint_side_m=None):
         try:
             route_data = load_latest_route()
+            if (route_data["source_route"].get("algorithm")
+                    != "polygonal_spiral_waypoints"):
+                raise ValueError(
+                    "data/waypoints.json chưa chứa tuyến Waypoints từ "
+                    "Polygonal Spiral. Hãy chọn Waypoints ở tab Khu vực "
+                    "và bấm Generate để tạo tuyến mới."
+                )
+            if (expected_area_id is not None
+                    and route_data["source_route"].get("area_ids")
+                    != [str(expected_area_id)]):
+                raise ValueError(
+                    "Waypoint Mission trong data/waypoints.json thuộc khu vực "
+                    "khác. Hãy chọn Waypoints và Generate cho khu vực đang chọn."
+                )
+            if expected_camera_footprint_side_m is not None:
+                saved_footprint = self._route_camera_footprint_side_m(
+                    route_data["source_route"]
+                )
+                expected_footprint = float(expected_camera_footprint_side_m)
+                if (saved_footprint is None
+                        or not math.isfinite(expected_footprint)
+                        or abs(saved_footprint - expected_footprint) > 1e-6):
+                    raise ValueError(
+                        "Cạnh footprint hiện tại khác tuyến đã lưu. Hãy bấm "
+                        "Generate Waypoints rồi Load lại trước khi chạy."
+                    )
             mission_definition = apply_default_settings(
                 route_data,
                 self.default_altitude.value(),
                 self.default_speed.value(),
             )
+            mission_definition["end_action"] = self.end_action.currentData()
             mission_definition["max_start_distance_m"] = (
                 self.max_start_distance.value()
             )
             self._search_areas = load_search_areas()
         except (OSError, TypeError, ValueError) as error:
+            self.mission_status_label.setText(str(error))
             QMessageBox.warning(self, "Không thể Load Mission", str(error))
             self._append_log(f"LOAD MISSION FAILED — {error}")
-            return
+            self._refresh_controls()
+            return False
 
         self._route_data = route_data
         self._mission_definition = mission_definition
@@ -850,6 +977,86 @@ class UavPage(QWidget):
             "tọa độ nguồn giữ nguyên."
         )
         self._refresh_controls()
+        return True
+
+    def load_mission_for_area(
+            self, area_id, expected_camera_footprint_side_m=None):
+        return self._load_mission(
+            expected_area_id=str(area_id),
+            expected_camera_footprint_side_m=expected_camera_footprint_side_m,
+        )
+
+    @staticmethod
+    def _route_camera_footprint_side_m(source_route):
+        value = source_route.get(
+            "camera_footprint_side_m",
+            source_route.get("coverage_spacing_m", source_route.get("spacing_m")),
+        )
+        try:
+            footprint = float(value)
+        except (TypeError, ValueError):
+            return None
+        return footprint if math.isfinite(footprint) and footprint > 0 else None
+
+    def loaded_mission_matches_area(
+            self, area_id, expected_camera_footprint_side_m=None):
+        if not self._route_data:
+            return False
+        expected_ids = [str(area_id)]
+        source_route = self._route_data["source_route"]
+        if source_route.get("area_ids") != expected_ids:
+            return False
+        if expected_camera_footprint_side_m is None:
+            return True
+        saved_footprint = self._route_camera_footprint_side_m(source_route)
+        try:
+            expected_footprint = float(expected_camera_footprint_side_m)
+        except (TypeError, ValueError):
+            return False
+        return (
+            saved_footprint is not None
+            and math.isfinite(expected_footprint)
+            and abs(saved_footprint - expected_footprint) <= 1e-6
+        )
+
+    def clear_loaded_mission_for_area(self, area_id):
+        """Drop the in-memory waypoint plan after its source route is removed."""
+        if self._mission_start_pending:
+            return "Start Mission đang được xử lý; chưa xóa Mission đang nạp."
+        if self._mission_execution_active:
+            if (not self._has_fresh_telemetry()
+                    or self._telemetry_snapshot.get("armed") is not False
+                    or self._telemetry_snapshot.get("in_air") is not False):
+                return "Mission chưa kết thúc hoặc UAV chưa xác nhận Landed + Disarmed."
+
+        source_route = (
+            self._route_data.get("source_route", {})
+            if isinstance(self._route_data, dict) else {}
+        )
+        if str(area_id) not in source_route.get("area_ids", []):
+            return "Không có Mission Waypoints đang nạp cho khu vực này."
+
+        self._route_data = None
+        self._mission_definition = None
+        self._action_list_built = False
+        self._mission_plan_ready = False
+        self._mission_validated = False
+        self._mission_uploaded = False
+        self._uploaded_signature = None
+        self._pending_plan_signature = None
+        self._last_validation_warnings = ()
+        self._current_card = None
+        self.action_cards.clear()
+        self.validation_output.clear()
+        self.mission_source_label.setText("Chưa nạp Mission Waypoints.")
+        self.mission_upload_status_label.setText("Upload: chưa có tuyến Waypoints")
+        self.mission_status_label.setText(
+            "Đã xóa Mission Waypoints của khu vực khỏi giao diện."
+        )
+        self.mission_progress_label.setText("Tiến độ: —")
+        self.mission_progress_bar.setValue(0)
+        self._refresh_controls()
+        return "Đã xóa Mission Waypoints đang nạp khỏi giao diện."
 
     def _populate_waypoint_cards(self, waypoints_only=False):
         self.action_cards.clear()
@@ -1045,6 +1252,7 @@ class UavPage(QWidget):
         errors, warnings = validate_mission(
             self._mission_definition, telemetry, self._search_areas
         )
+        self._last_validation_warnings = tuple(warnings)
         lines = [
             f"Waypoint count: {len(self._mission_definition['waypoints'])}",
             f"End action: {self._end_action_label()}",
@@ -1083,14 +1291,14 @@ class UavPage(QWidget):
         }
         return snapshot
 
-    def _upload_mission(self):
+    def _upload_mission(self, preconfirmed_warnings=False):
         if not self._require_fresh_telemetry():
-            return
+            return False
         if not self._mission_plan_ready or not self._mission_validated:
             QMessageBox.information(
                 self, "Upload Mission", "Tạo MissionPlan và Validate thành công trước."
             )
-            return
+            return False
         if not self._source_route_is_current():
             self._invalidate_mission_plan(
                 "data/waypoints.json đã đổi sau khi Load; hãy Load Mission mới."
@@ -1101,7 +1309,7 @@ class UavPage(QWidget):
                 "Tệp waypoint đã thay đổi sau khi nạp Mission. Hãy Load lại và kiểm tra "
                 "tuyến mới trước khi Upload.",
             )
-            return
+            return False
         errors, warnings = validate_mission(
             self._mission_definition,
             self._telemetry_for_validation(),
@@ -1116,21 +1324,31 @@ class UavPage(QWidget):
             )
             self._mission_validated = False
             self._refresh_controls()
-            return
+            return False
         if warnings:
-            answer = QMessageBox.warning(
+            if not preconfirmed_warnings:
+                answer = QMessageBox.warning(
+                    self,
+                    "Cảnh báo tuyến Mission",
+                    "\n\n".join(warnings)
+                    + "\n\nUpload Mission lên PX4? UAV sẽ không tự Arm hoặc cất cánh.",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if answer != QMessageBox.Yes:
+                    return False
+        if (preconfirmed_warnings
+                and tuple(warnings) != self._map_auto_start_warnings):
+            QMessageBox.warning(
                 self,
-                "Cảnh báo tuyến Mission",
-                "\n\n".join(warnings)
-                + "\n\nUpload Mission lên PX4? UAV sẽ không tự Arm hoặc cất cánh.",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
+                "Cảnh báo tuyến đã thay đổi",
+                "Kết quả kiểm tra thay đổi trong lúc chuẩn bị Mission. "
+                "Hãy xem cảnh báo rồi bấm Start lại.",
             )
-            if answer != QMessageBox.Yes:
-                return
+            return False
 
         if not self._require_fresh_telemetry():
-            return
+            return False
 
         self._pending_upload_signature = self._current_mission_signature()
         self._mission_uploaded = False
@@ -1139,15 +1357,22 @@ class UavPage(QWidget):
             deepcopy(self._mission_definition), self._pending_upload_signature
         )
         self._refresh_controls()
+        return True
 
     def _confirm_execute_mission(self):
+        self._start_uploaded_mission(already_confirmed=False)
+
+    def _start_uploaded_mission(self, already_confirmed):
         if not self._require_fresh_telemetry():
-            return
+            return False
         if not self._mission_uploaded:
-            QMessageBox.warning(
-                self, "Mission chưa Upload", "Không thể chạy Mission trước khi Upload thành công."
-            )
-            return
+            if not already_confirmed:
+                QMessageBox.warning(
+                    self,
+                    "Mission chưa Upload",
+                    "Không thể chạy Mission trước khi Upload thành công.",
+                )
+            return False
         if not self._source_route_is_current():
             self._mission_uploaded = False
             self._uploaded_signature = None
@@ -1158,22 +1383,129 @@ class UavPage(QWidget):
                 "data/waypoints.json đã thay đổi từ sau khi Mission được Load/Upload. "
                 "Không chạy bản Mission cũ; hãy Load, kiểm tra và Upload lại.",
             )
-            return
+            return False
+        if not already_confirmed:
+            answer = QMessageBox.warning(
+                self,
+                "Xác nhận Action Mission",
+                f"Bắt đầu Mission {len(self._mission_definition['waypoints'])} waypoint?\n\n"
+                "Ứng dụng sẽ kiểm tra kết nối, GPS, Home, health và trạng thái mặt đất; "
+                "sau đó Arm và gọi Mission.start_mission(). PX4 multicopter tự cất cánh "
+                "theo Mission. Chỉ thực hiện trong PX4 SITL + Gazebo.",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return False
+        if not self._require_fresh_telemetry():
+            return False
+        self.drone_client.start_mission(
+            deepcopy(self._mission_definition),
+            self._current_mission_signature(),
+        )
+        self._mission_execution_active = True
+        self._mission_start_pending = True
+        self._emit_mission_workflow_state()
+        return True
+
+    def start_loaded_mission_for_area(
+            self, area_id, expected_camera_footprint_side_m=None):
+        """Prepare, upload and start a loaded Waypoint Mission after one confirm."""
+        if not self.loaded_mission_matches_area(
+                area_id, expected_camera_footprint_side_m):
+            return (
+                "Mission chưa Load đúng khu vực hoặc cạnh footprint đã đổi. "
+                "Hãy Generate Waypoints và Load lại trước."
+            )
+        if self._map_auto_start_pending:
+            return "Mission đang được tự chuẩn bị; chờ trạng thái cập nhật."
+        if not self._has_fresh_telemetry():
+            return "Cần kết nối UAV và telemetry Fresh trước khi Start Mission."
+        if not self._sitl_control_confirmed:
+            return "Hãy xác nhận kết nối hiện tại là PX4 SITL trước khi Start."
+        if self._telemetry_snapshot.get("in_air"):
+            return "UAV đang trên không. Hãy RTL/Land và chờ trạng thái Landed trước."
+        if self._mission_execution_active:
+            return "Mission đang chạy hoặc đang tạm dừng. Hãy chờ Mission kết thúc."
+        if not self._source_route_is_current():
+            return "Tuyến waypoint đã đổi sau Load. Hãy Load lại trước khi Start."
+
+        if not self._action_list_built:
+            self._build_actions()
+        self._mission_validated = False
+        self._last_validation_warnings = ()
+        self._validate_current_mission()
+        if not self._mission_validated:
+            return self.mission_status_label.text()
+
+        warning_text = (
+            "\n\nCảnh báo kiểm tra tuyến:\n• " + "\n• ".join(
+                self._last_validation_warnings
+            )
+            if self._last_validation_warnings else ""
+        )
         answer = QMessageBox.warning(
             self,
-            "Xác nhận Action Mission",
-            f"Bắt đầu Mission {len(self._mission_definition['waypoints'])} waypoint?\n\n"
-            "Ứng dụng sẽ kiểm tra kết nối, GPS, Home, health và trạng thái mặt đất; "
-            "sau đó Arm và gọi Mission.start_mission(). PX4 multicopter tự cất cánh "
-            "theo Mission. Chỉ thực hiện trong PX4 SITL + Gazebo.",
+            "Xác nhận chạy Mission Waypoints",
+            f"Bắt đầu Mission {len(self._mission_definition['waypoints'])} waypoint?"
+            "\n\nỨng dụng sẽ tự Build, tạo MissionPlan, kiểm tra và Upload. "
+            "Sau đó PX4 sẽ Arm, tự cất cánh và bay theo Mission. "
+            "Yêu cầu PX4 SITL + Gazebo, UAV đang Landed và preflight đạt."
+            f"{warning_text}",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
-        if answer == QMessageBox.Yes and self._require_fresh_telemetry():
-            self.drone_client.start_mission(
-                deepcopy(self._mission_definition),
-                self._current_mission_signature(),
+        if answer != QMessageBox.Yes:
+            return "Đã hủy Start Mission."
+
+        self._map_auto_start_pending = True
+        self._map_auto_start_warnings = self._last_validation_warnings
+        self.mission_status_label.setText(
+            "Đang tự tạo MissionPlan; sau đó sẽ Validate, Upload và Start."
+        )
+        self._refresh_controls()
+        self._create_mission_plan()
+        return "Đang tự chuẩn bị MissionPlan, Upload rồi Start Mission."
+
+    def _continue_map_auto_start_after_plan(self, succeeded):
+        if not self._map_auto_start_pending:
+            return
+        if not succeeded or not self._mission_plan_ready:
+            self._cancel_map_auto_start(
+                "Không tạo được MissionPlan; UAV chưa được yêu cầu cất cánh."
             )
+            return
+
+        self._validate_current_mission()
+        if not self._mission_validated:
+            self._cancel_map_auto_start(
+                "Validate sau khi tạo MissionPlan không đạt; UAV chưa cất cánh."
+            )
+            return
+        if self._last_validation_warnings != self._map_auto_start_warnings:
+            self._cancel_map_auto_start(
+                "Cảnh báo tuyến đã thay đổi trong lúc chuẩn bị. Hãy xem Validate "
+                "rồi bấm Start Mission lại."
+            )
+            QMessageBox.warning(
+                self,
+                "Cảnh báo tuyến đã thay đổi",
+                self.mission_status_label.text(),
+            )
+            return
+        if not self._upload_mission(preconfirmed_warnings=True):
+            self._cancel_map_auto_start(
+                "Tự chuẩn bị Mission dừng ở bước Upload; UAV chưa cất cánh."
+            )
+
+    def _cancel_map_auto_start(self, message=None):
+        if not self._map_auto_start_pending:
+            return
+        self._map_auto_start_pending = False
+        self._map_auto_start_warnings = ()
+        if message:
+            self.mission_status_label.setText(message)
+        self._refresh_controls()
 
     def _sync_mission_settings(self):
         self._mission_definition["end_action"] = self.end_action.currentData()
@@ -1244,9 +1576,21 @@ class UavPage(QWidget):
         self.sitl_control_checkbox.setEnabled(connected)
         for button in (
                 self.arm_button, self.disarm_button, self.takeoff_button,
-                self.hold_button, self.rtl_button, self.land_button,
-                self.pause_mission_button, self.resume_mission_button):
+                self.hold_button, self.rtl_button, self.land_button):
             button.setEnabled(control_ready)
+        self.pause_mission_button.setEnabled(
+            control_ready and self._mission_execution_active
+            and not self._mission_execution_paused
+            and not self._mission_start_pending
+        )
+        self.resume_mission_button.setEnabled(
+            control_ready and self._mission_execution_active
+            and self._mission_execution_paused
+        )
+        self.stop_mission_button.setEnabled(
+            control_ready and self._mission_execution_active
+            and not self._mission_start_pending
+        )
 
         loaded = self._mission_definition is not None
         self.build_actions_button.setEnabled(loaded)
@@ -1264,6 +1608,98 @@ class UavPage(QWidget):
             bool(self._current_card)
             and self._current_card.get("kind") == "waypoint"
         )
+        self._emit_mission_workflow_state()
+
+    def mission_workflow_snapshot(self):
+        loaded = self._mission_definition is not None
+        telemetry_ready = self._has_fresh_telemetry()
+        in_air = bool(self._telemetry_snapshot.get("in_air"))
+        start_block_reason = ""
+        if not loaded:
+            start_block_reason = "Load Mission Waypoints trước."
+        elif self._map_auto_start_pending:
+            start_block_reason = "Đang tự chuẩn bị Mission; hãy chờ."
+        elif not telemetry_ready:
+            start_block_reason = "Cần kết nối UAV và telemetry Fresh."
+        elif not self._sitl_control_confirmed:
+            start_block_reason = "Cần xác nhận PX4 SITL."
+        elif in_air:
+            start_block_reason = "UAV đang trên không; Mission chỉ Start khi Landed."
+        elif self._mission_execution_active:
+            start_block_reason = "Mission đang chạy hoặc đang tạm dừng."
+        return {
+            "loaded": loaded,
+            "actions_built": bool(loaded and self._action_list_built),
+            "plan_ready": self._mission_plan_ready,
+            "validated": self._mission_validated,
+            "uploaded": self._mission_uploaded,
+            "execution_active": bool(self._mission_execution_active),
+            "execution_paused": bool(self._mission_execution_paused),
+            "execution_pending": bool(self._mission_start_pending),
+            "in_air": in_air,
+            "waypoint_count": (
+                len(self._mission_definition["waypoints"]) if loaded else 0
+            ),
+            "loaded_camera_footprint_side_m": (
+                self._route_camera_footprint_side_m(
+                    self._route_data["source_route"]
+                ) if self._route_data else None
+            ),
+            "source": self.mission_source_label.text(),
+            "status": self.mission_status_label.text(),
+            "upload_status": self.mission_upload_status_label.text(),
+            "progress": self.mission_progress_label.text(),
+            "progress_percent": self.mission_progress_bar.value(),
+            "default_altitude_m": self.takeoff_altitude.value(),
+            "default_speed_m_s": self.default_speed.value(),
+            "max_start_distance_m": self.max_start_distance.value(),
+            "end_action": self.end_action.currentData(),
+            "start_block_reason": start_block_reason,
+            "can_load": self.load_mission_button.isEnabled(),
+            "can_build": self.build_actions_button.isEnabled(),
+            "can_create_plan": self.create_plan_button.isEnabled(),
+            "can_validate": self.validate_mission_button.isEnabled(),
+            "can_upload": self.upload_mission_button.isEnabled(),
+            "can_start": not bool(start_block_reason),
+            "can_pause": bool(
+                self._mission_execution_active
+                and not self._mission_execution_paused
+                and not self._mission_start_pending
+                and telemetry_ready and self._sitl_control_confirmed
+            ),
+            "can_resume": bool(
+                self._mission_execution_active
+                and self._mission_execution_paused
+                and telemetry_ready and self._sitl_control_confirmed
+            ),
+            "can_stop": bool(
+                self._mission_execution_active
+                and not self._mission_start_pending
+                and telemetry_ready and self._sitl_control_confirmed
+            ),
+        }
+
+    def _emit_mission_workflow_state(self):
+        self.mission_workflow_changed.emit(
+            json.dumps(self.mission_workflow_snapshot(), ensure_ascii=False)
+        )
+
+    def apply_map_mission_settings(
+            self, altitude_m, speed_m_s, start_distance_m, end_action):
+        self.default_altitude.setValue(float(altitude_m))
+        self.default_speed.setValue(float(speed_m_s))
+        self.max_start_distance.setValue(float(start_distance_m))
+        index = self.end_action.findData(str(end_action))
+        if index < 0:
+            raise ValueError("Hành động kết thúc Mission không hợp lệ.")
+        self.end_action.setCurrentIndex(index)
+        if self._mission_definition is not None:
+            self._apply_defaults_to_all()
+            self._mission_definition["end_action"] = self.end_action.currentData()
+            self._invalidate_mission_plan(
+                "Đã áp dụng cấu hình Mission từ tab Bản đồ."
+            )
+        self._refresh_controls()
 
     def closeEvent(self, event):
         if self.drone_client.isRunning():

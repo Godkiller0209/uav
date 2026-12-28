@@ -112,6 +112,22 @@ def clear_trajectories(path=TRAJECTORIES_FILE):
     return cleared_count
 
 
+def clear_area_trajectory(area_id, path=TRAJECTORIES_FILE):
+    """Xóa quỹ đạo của một khu vực nhưng giữ polygon và các khu vực khác."""
+    if not isinstance(area_id, str) or not area_id.strip():
+        raise ValueError("area_id phải là chuỗi không rỗng.")
+
+    document = _read_document(path)
+    for entry in document["areas"]:
+        if entry.get("area_id") == area_id:
+            if entry.get("trajectory") is None:
+                return False
+            entry["trajectory"] = None
+            _write_document(document, path)
+            return True
+    return False
+
+
 def _read_document(path):
     source = Path(path)
     if not source.exists():

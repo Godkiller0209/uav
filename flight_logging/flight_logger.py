@@ -33,14 +33,15 @@ class FlightLogger:
     def set_error_handler(self, callback):
         self._error_handler = callback
 
-    def start_flight(self, total_path_length_m, segment_count, tolerance_m=1.5):
+    def start_flight(self, total_path_length_m, segment_count, tolerance_m=1.5,
+                     algorithm="trajectory_tracking"):
         future = Future()
         if self._closed:
             future.set_exception(RuntimeError("FlightLogger đã đóng."))
             return future
         self._queue.put((
             "start", float(total_path_length_m), int(segment_count),
-            float(tolerance_m), future,
+            float(tolerance_m), str(algorithm), future,
         ))
         return future
 
@@ -122,9 +123,9 @@ class FlightLogger:
             try:
                 if command == "start":
                     flight_id = self.database.create_flight(
-                        item[1], item[2], item[3]
+                        item[1], item[2], item[3], item[4]
                     )
-                    item[4].set_result(flight_id)
+                    item[5].set_result(flight_id)
                 elif command == "event":
                     self.database.record_event(item[1], item[2], item[3])
                 elif command == "status":
@@ -135,8 +136,8 @@ class FlightLogger:
                     )
             except Exception as error:
                 self._report_error(error)
-                if command == "start" and not item[4].done():
-                    item[4].set_exception(error)
+                if command == "start" and not item[5].done():
+                    item[5].set_exception(error)
 
     def _flush_samples(self, pending):
         if not pending:

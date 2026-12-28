@@ -14,18 +14,18 @@ Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinea
 - Phase 6: Offboard đã được nghiệm thu trong luồng bám Phase 7 theo xác nhận SITL của người dùng; chưa có kiểm tra standalone riêng.
 - Phase 7: hoàn thành theo xác nhận của người dùng trên PX4 SITL; NCTEF bám một đoạn bằng telemetry và Offboard.
 - Phase 8: luồng bám nhiều line segment hoàn thành theo xác nhận SITL. Bổ sung `terminal_transition`, bo góc analytic và RTL tự động sau khi hoàn thành tuyến đã triển khai nhưng chưa nghiệm thu SITL.
-- Phase 9: flight logging SQLite, metrics và trang Performance đã triển khai; đang chờ người dùng kiểm thử SITL.
+- Phase 9: flight logging SQLite, metrics và trang Performance cho cả Waypoints Mission lẫn bám quỹ đạo đã triển khai; Waypoints có Pause/Resume/Stop · Hold. Đang chờ người dùng kiểm thử SITL.
 - Phase 10: chưa bắt đầu. PX4 từng báo `Yaw estimate error`; luôn xem trạng thái preflight/failsafe trước mỗi lượt và không Arm/Takeoff nếu cảnh báo còn. Không thử UAV thật.
 
 ## Kiến trúc đang có
 
 - main.py mở GUI.main_window.GPSMap; GUI có trang bản đồ và trang UAV.
 - GUI.map_bridge.MapBridge nối bản đồ/QWebChannel với planner và JSON stores.
-- coverage_path_planning giữ Zigzag waypoint; mission/mission_service.py đọc data/waypoints.json và tạo MAVSDK MissionPlan.
+- Waypoints planner lấy mẫu line/cung từ Polygonal Spiral dùng chung; mission/mission_service.py đọc data/waypoints.json và tạo MAVSDK MissionPlan.
 - trajectory_planning giữ Archimedean Spiral và Polygonal Inward Spiral. Giữ hai planner tách biệt.
 - drone/drone_client.py quản lý MAVSDK trong QThread và asyncio loop riêng. drone/vehicle_state.py chuẩn hóa telemetry cho GUI.
 - Planner Spiral dùng local XY: X=East, Y=North. Telemetry MAVSDK local position dùng NED: North, East, Down. `trajectory_planning/coordinate_transform.py` đổi các hệ này; adapter Phase 4 đổi XY sang N/E ngang và xác thực line/circular arc; NCTEF offline Phase 5 được dùng lại để bám tuyến qua Offboard ở Phase 7/8.
-- `GUI.map_mission_bridge.MapMissionBridge` nạp và kiểm tra Polygonal Spiral theo area rồi dùng lại `UavPage`/`DroneClient` hiện có. Mission waypoint vẫn là chức năng riêng; tuyến Spiral không được đổi thành MissionPlan.
+- `GUI.map_mission_bridge.MapMissionBridge` nạp và kiểm tra Polygonal Spiral theo area rồi dùng lại `UavPage`/`DroneClient` hiện có. Mission Waypoints và NCTEF/Offboard dùng chung hình học nhưng giữ hai luồng điều khiển riêng.
 
 ## Cách làm
 
@@ -35,7 +35,7 @@ Phát triển theo từng bước từ hệ thống hiện có đến **Nonlinea
 4. Mở rộng module hiện có; không tạo package rỗng hoặc chức năng trùng. Kiểm tra requirements.txt trước khi thêm dependency.
 5. Dùng đường dẫn dựa trên __file__. Không ghi credential hay tọa độ riêng lấy từ JSON runtime vào tài liệu/log/test cố định.
 6. MAVSDK chạy trong worker loop hiện có; không block GUI và không tạo event loop thứ hai.
-7. Mặc định chỉ offline hoặc SITL. Không kết nối hay gửi lệnh UAV thật, không tự Arm/Takeoff. Chỉ làm Offboard từ Phase 6.
+7. Mặc định chỉ offline hoặc SITL. Không kết nối hay gửi lệnh UAV thật. Arm/Takeoff chỉ xảy ra sau thao tác Start Mission tường minh và hộp thoại xác nhận; không tự bay khi mở ứng dụng. Chỉ làm Offboard từ Phase 6.
 8. Sau phase, cập nhật trạng thái và báo cáo theo mục “Báo cáo sau mỗi phase”. Không tự bắt đầu phase kế tiếp nếu chưa được yêu cầu.
 
 ## Kế hoạch theo phase
@@ -126,11 +126,47 @@ Giao diện nằm trong trang **Test NCTEF**: nút **Test Offboard** chuyển pa
 
 **Bạn kiểm thử phần bổ sung:** tạo lại Polygonal Spiral, xác nhận có cung bo giữa line phù hợp, tooltip hiện phương trình tham số, số cung/bán kính hợp lý; đồng thời xác nhận lớp cuối có một đoạn tới trọng tâm. Trên PX4 SITL, chạy với V_ref thấp; xác nhận UAV bám qua cung và đoạn cuối, sau đó tự RTL về Home, telemetry vẫn ghi trong trạng thái `RETURNING`, hạ cánh xong thành `RTH_COMPLETED`. Không Arm/Takeoff nếu PX4 báo preflight/failsafe; không thử UAV thật.
 
-### Phase 9 — GUI, log và metrics
+### Waypoints Mission để so sánh với bám liên tục · ĐÃ TRIỂN KHAI, CHƯA NGHIỆM THU SITL
 
-**Codex:** hoàn thiện load/validate/preview/start/pause/resume/stop; hiển thị nguồn vị trí, segment hiện tại, cross-track/along-track, desired/actual velocity, controller state và map trail. Ghi CSV có timestamp, source, vị trí/vận tốc, e_ct, segment và setpoint; tính RMS/max/mean error, completion và số lần chuyển đoạn. Cập nhật README.
+Tab **Khu vực** đổi lựa chọn Zigzag thành **Waypoints**. Generate chạy cùng
+`create_inward_polygonal_spiral()` với Polygonal Spiral Offset, lấy mẫu các
+đoạn thẳng theo khoảng cách waypoint, lưu GPS points vào schema hiện tại
+`data/waypoints.json`, đồng thời cập nhật analytic reference trong
+`data/polygonal_spiral_trajectories.json`. Ở chế độ Waypoints, cạnh footprint
+camera hình vuông được dùng đồng thời làm khoảng cách lớp và khoảng waypoint;
+bo góc luôn tắt. Route ghi cạnh footprint, coverage spacing bằng cùng giá trị,
+smoothing radius bằng 0, path length và nguồn điểm bắt đầu.
 
-**Bạn kiểm thử:** chạy workflow trên SITL, đối chiếu GUI/map với CSV; xác nhận metrics và trạng thái tracking/failsafe khớp dữ liệu.
+Tab **Mission** đổi panel theo thuật toán: Waypoints gọi workflow Mission của
+`UavPage` và Mission API/PX4; Polygonal Spiral tiếp tục dùng NCTEF/Offboard. Ở
+panel Waypoints, người dùng chỉ cần Load rồi Start; Start tự Build, tạo Plan,
+Validate, Upload, hỏi xác nhận rồi yêu cầu PX4 Arm/cất cánh. Kết nối,
+telemetry, cảnh báo và manual actions vẫn dùng cùng `DroneClient`. Chỉ cho
+Load route mới có algorithm `polygonal_spiral_waypoints`; route Zigzag cũ
+trong JSON cần Generate lại để tránh chạy tuyến khác hình học.
+
+**Bạn kiểm thử:** tạo một polygon lồi, chọn Waypoints, nhập cạnh footprint
+camera hình vuông rồi Generate; kiểm tra cùng giá trị được dùng cho spacing
+lớp và khoảng waypoint, không có cung bo, marker bám đường line analytic,
+điểm cuối vào trọng tâm lớp cuối. Trong Mission, chạy Load rồi Start trên PX4
+SITL; xác nhận Start tự chạy Build/Plan/Validate/Upload trước khi PX4 Arm/cất
+cánh. Sau khi Mission kết thúc và telemetry Fresh xác nhận Disarmed + Landed,
+đổi sang Polygonal Spiral: bản đồ xóa tuyến Waypoints/vệt bay; `data/waypoints.json`
+xóa route gắn với khu vực đang chọn và `data/polygonal_spiral_trajectories.json`
+xóa trajectory của khu vực đó. Polygon tìm kiếm và flight log được giữ lại.
+Generate lại để tạo quỹ đạo Polygonal Spiral; muốn chạy Waypoints lần nữa thì
+Generate Waypoints lại. Đặt R = 0 nếu cần hình học góc gấp giống hệt Waypoints.
+Mission mặc định kết thúc bằng RTL; Start có xác nhận và dùng workflow Mission
+hiện có để Arm/cất cánh. Kiểm tra PX4 preflight trước khi xác nhận. Không thử
+UAV thật.
+
+### Phase 9 — GUI, log và metrics · ĐÃ TRIỂN KHAI, CHỜ KIỂM THỬ SITL
+
+**Đã triển khai:** lưu flight, telemetry samples và events trong SQLite `data/flight_logs.db`. Writer ghi theo batch trên thread riêng. Bảng `flights` có cột `algorithm`; database cũ được migrate khi mở ứng dụng và các flight cũ mặc định là `trajectory_tracking`. Trang Phân tích gắn nhãn `Flight N (Waypoints)` hoặc `Flight N (Bám quỹ đạo)` và dùng cùng cơ chế xem/xóa, metrics, biểu đồ cho hai kiểu bay.
+
+Waypoints Mission ghi GPS-projected cross-track error tới leg PX4 đang chạy, chỉ số waypoint, tiến độ, tốc độ Mission đặt và tốc độ thực tế từ telemetry. Pause/Resume dùng Mission API; Stop yêu cầu PX4 Pause rồi Hold và kết thúc flight log với `STOPPED`. RTL/land sau khi hoàn tất Mission tiếp tục được ghi cho tới khi telemetry xác nhận hạ cánh. Các nút điều khiển chỉ mở khi telemetry Fresh và xác nhận SITL còn hiệu lực.
+
+**Bạn kiểm thử:** trên SITL, chạy một lượt Waypoints; xác nhận trang Phân tích có tab `Flight N (Waypoints)`, số liệu/biểu đồ cập nhật và trạng thái kết thúc đúng. Khi đang bay, thử Pause rồi Resume và kiểm tra trạng thái cùng vận tốc; thử Stop · Hold trên lượt riêng và xác nhận Mission dừng, PX4 giữ vị trí, flight thành `STOPPED`. Sau đó chạy một lượt bám quỹ đạo và xác nhận tab `Flight N (Bám quỹ đạo)` vẫn hoạt động. Xóa riêng từng flight rồi mở lại GUI để xác nhận lịch sử còn lại được giữ. Không thử UAV thật.
 
 ### Phase 10 — Checklist sẵn sàng đánh giá UAV thật
 
@@ -157,7 +193,7 @@ Giao diện nằm trong trang **Test NCTEF**: nút **Test Offboard** chuyển pa
 - GPS là latitude/longitude theo độ; mọi altitude phải ghi rõ loại tham chiếu. Local NED dùng mét: North/East/Down; Down dương hướng xuống, Up = -Down.
 - Độ cao mục tiêu khi bám Polygonal Spiral lấy từ ô `Độ cao Takeoff` trên trang UAV, đơn vị mét trên mặt đất; dùng cùng giá trị đã cấu hình để Takeoff. Đây không phải elevation của world hay altitude AMSL. Dùng `relative_altitude_m` làm phản hồi độ cao; khi đổi sang NED phải tính theo vertical origin và nhớ Down dương hướng xuống.
 - Không coi X của Spiral là North: planner hiện dùng X=East, Y=North. Đổi sang NED phải hoán đổi đúng thành phần ngang; không suy ra Down khi chưa có altitude reference/target.
-- Code hiện lưu Polygonal Spiral trong data/polygonal_spiral_trajectories.json; Archimedean trong data/trajectories.json; Zigzag/Mission trong data/waypoints.json. Chi tiết schema nằm trong docs/architecture_uav_control.md.
+- Code hiện lưu Polygonal Spiral trong data/polygonal_spiral_trajectories.json; Archimedean trong data/trajectories.json; waypoint Mission lấy mẫu trong data/waypoints.json. Chi tiết schema nằm trong docs/architecture_uav_control.md.
 - Polygonal Spiral nhận polygon lồi, lưu line cùng tùy chọn circular fillet và terminal transition; Entry từ vị trí UAV là segment runtime, Return không thuộc planner tuyến tìm kiếm. Không thay thuật toán nền khi chỉ làm adapter/controller.
 
 ## Môi trường và kiểm tra

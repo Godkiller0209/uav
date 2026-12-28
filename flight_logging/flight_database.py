@@ -9,7 +9,9 @@ import sqlite3
 DEFAULT_FLIGHT_DB_PATH = (
     Path(__file__).resolve().parents[1] / "data" / "flight_logs.db"
 )
-ACTIVE_FLIGHT_STATUSES = frozenset({"RUNNING", "PAUSED", "RETURNING"})
+ACTIVE_FLIGHT_STATUSES = frozenset({
+    "RUNNING", "PAUSED", "RETURNING", "LANDING",
+})
 FINAL_FLIGHT_STATUSES = frozenset({
     "COMPLETED", "RTH_COMPLETED", "STOPPED", "FAILED", "INTERRUPTED",
 })
@@ -61,7 +63,8 @@ class FlightDatabase:
                     segment_count INTEGER NOT NULL,
                     status TEXT NOT NULL,
                     end_reason TEXT,
-                    tolerance_m REAL NOT NULL DEFAULT 1.5
+                    tolerance_m REAL NOT NULL DEFAULT 1.5,
+                    algorithm TEXT NOT NULL DEFAULT 'trajectory_tracking'
                 );
 
                 CREATE TABLE IF NOT EXISTS flight_samples (
@@ -102,6 +105,15 @@ class FlightDatabase:
                 CREATE INDEX IF NOT EXISTS idx_flight_events_flight_time
                     ON flight_events(flight_id, event_id);
             """)
+            flight_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(flights)")
+            }
+            if "algorithm" not in flight_columns:
+                connection.execute(
+                    "ALTER TABLE flights ADD COLUMN algorithm TEXT NOT NULL "
+                    "DEFAULT 'trajectory_tracking'"
+                )
 
     def recover_unfinished(self):
         """Mark records left open by a previous process as interrupted."""
@@ -120,21 +132,28 @@ class FlightDatabase:
                 (utc_now_iso(), *sorted(ACTIVE_FLIGHT_STATUSES)),
             )
 
-    def create_flight(self, total_path_length_m, segment_count, tolerance_m=1.5):
+    def create_flight(self, total_path_length_m, segment_count, tolerance_m=1.5,
+                      algorithm="trajectory_tracking"):
         with self._connection() as connection:
             cursor = connection.execute(
                 """INSERT INTO flights (
                        started_at_utc, total_path_length_m, segment_count,
-                       status, tolerance_m
-                   ) VALUES (?, ?, ?, 'RUNNING', ?)""",
+                       status, tolerance_m, algorithm
+                   ) VALUES (?, ?, ?, 'RUNNING', ?, ?)""",
                 (utc_now_iso(), float(total_path_length_m), int(segment_count),
-                 float(tolerance_m)),
+                 float(tolerance_m), str(algorithm)),
             )
             flight_id = int(cursor.lastrowid)
             connection.execute(
                 "INSERT INTO flight_events (flight_id, timestamp_utc, event_type, details) "
-                "VALUES (?, ?, 'FLIGHT_STARTED', 'Bắt đầu bám quỹ đạo Polygonal Spiral.')",
-                (flight_id, utc_now_iso()),
+                "VALUES (?, ?, 'FLIGHT_STARTED', ?)",
+                (
+                    flight_id,
+                    utc_now_iso(),
+                    "Bắt đầu Mission Waypoints."
+                    if algorithm == "waypoints"
+                    else "Bắt đầu bám quỹ đạo Polygonal Spiral.",
+                ),
             )
             return flight_id
 

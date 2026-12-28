@@ -394,7 +394,14 @@
             gap: 6px;
         }
 
+        .mission-control-grid {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 6px;
+        }
+
         .mission-action-grid .control-button:disabled,
+        .mission-control-grid .control-button:disabled,
         .mission-connection-row .control-button:disabled,
         .mission-settings input:disabled {
             opacity: 0.5;
@@ -435,7 +442,8 @@
         }
 
         #area-list, #trajectory-algorithm, #area-name, #spacing,
-        #initial-radius, #footprint-width {
+        #initial-radius, #footprint-width,
+        #waypoint-end-action {
             width: 100%;
             min-height: 38px;
             padding: 8px 10px;
@@ -447,7 +455,8 @@
         }
 
         #area-list:focus, #trajectory-algorithm:focus, #area-name:focus,
-        #spacing:focus, #initial-radius:focus, #footprint-width:focus {
+        #spacing:focus, #initial-radius:focus, #footprint-width:focus,
+        #waypoint-end-action:focus {
             border-color: #4792ef;
         }
 
@@ -633,13 +642,13 @@
                     <h2 class="section-title">Tạo tuyến bay</h2>
                     <label class="field-label" for="trajectory-algorithm">Thuật toán</label>
                     <select id="trajectory-algorithm" aria-label="Thuật toán tạo quỹ đạo">
-                        <option value="zigzag">Zigzag · tất cả khu vực</option>
+                        <option value="waypoints">Waypoints · cùng tuyến Polygonal Spiral</option>
                         <option value="archimedean_spiral">Archimedean Spiral · khu vực đang chọn</option>
                         <option value="polygonal_spiral">Xoắn ốc đa giác offset · khu vực đang chọn</option>
                     </select>
                     <button id="choose-uav-position" class="control-button" type="button">📍 Điểm gốc giả lập (offline)</button>
-                    <label class="field-label" for="spacing">Khoảng cách quét (m)</label>
-                    <input id="spacing" type="number" min="1" step="1" value="20">
+                    <label id="spacing-label" class="field-label" for="spacing">Khoảng cách quét (m)</label>
+                    <input id="spacing" type="number" min="0.5" step="0.5" value="20">
                     <div id="spiral-options" class="parameter-group" hidden>
                         <div class="section-title">Thông số Archimedean Spiral</div>
                         <span class="field-label">Tâm xoắn</span>
@@ -656,7 +665,11 @@
                         <input id="smoothing-radius" type="number" min="0.1" max="50" step="0.1" value="1.0">
                         <div class="map-layer-note">Planner bo góc bằng cung tròn; bán kính có thể giảm tại đoạn ngắn để tránh chồng lấn.</div>
                     </div>
-                    <button id="generate-path" class="control-button primary" type="button">⚙ Generate Trajectory</button>
+                    <div id="waypoint-options" class="parameter-group" hidden>
+                        <div class="section-title">Mission Waypoints · footprint camera hình vuông</div>
+                        <div class="map-layer-note">Nhập cạnh vùng phủ camera n (m). Hệ thống dùng n cho cả khoảng cách giữa hai lớp offset và khoảng cách tối đa giữa các waypoint dọc tuyến. Chế độ này không bo góc.</div>
+                    </div>
+                    <button id="generate-path" class="control-button primary" type="button">⚙ Generate</button>
                 </div>
 
                 <div class="section">
@@ -708,7 +721,7 @@
                     </div>
                 </div>
 
-                <div class="section">
+                <div id="mission-route-nctef" class="section">
                     <h2 class="section-title">Bám tuyến Polygonal Spiral</h2>
                     <div id="mission-route-summary" class="message">
                         Chọn khu vực có quỹ đạo Polygonal Spiral đã lưu.
@@ -724,6 +737,46 @@
                         <button id="mission-stop-tracking" class="control-button" type="button" disabled>Stop · Hold</button>
                     </div>
                     <div id="mission-tracking-progress" class="message">Chưa chạy lượt bám.</div>
+                </div>
+
+                <div id="mission-route-waypoints" class="section" hidden>
+                    <h2 class="section-title">Mission Waypoints · PX4</h2>
+                    <div class="map-layer-note">Chỉ cần Load rồi Start Mission. Start tự tạo MissionPlan, Validate, Upload; sau xác nhận, PX4 tự Arm, cất cánh và bay theo Mission. Cần SITL, telemetry Fresh và UAV đang Landed. Luồng này không dùng NCTEF/Offboard.</div>
+                    <div id="waypoint-mission-summary" class="message">Hãy tạo tuyến Waypoints ở tab Khu vực.</div>
+                    <div class="mission-settings">
+                        <label class="field-label">Độ cao waypoint AGL (m)<input id="waypoint-mission-altitude" type="number" min="1" max="120" step="0.5" value="3"></label>
+                        <label class="field-label">Tốc độ (m/s)<input id="waypoint-mission-speed" type="number" min="0.5" max="15" step="0.5" value="2"></label>
+                        <label class="field-label" title="Chỉ tạo cảnh báo nếu UAV cách waypoint đầu xa hơn ngưỡng này; không phải lệnh điều khiển hay giới hạn cự ly bay.">Cảnh báo nếu UAV cách WP đầu quá (m)<input id="waypoint-start-distance" type="number" min="10" max="5000" step="50" value="500"></label>
+                        <label class="field-label">Kết thúc Mission
+                            <select id="waypoint-end-action">
+                                <option value="rtl">RTL về Home</option>
+                                <option value="land">Land tại điểm kết thúc</option>
+                                <option value="hold">Hold tại điểm kết thúc</option>
+                            </select>
+                        </label>
+                    </div>
+                    <div class="map-layer-note">Ngưỡng waypoint đầu chỉ tạo cảnh báo khi UAV xa hơn giá trị này; đây không phải điều kiện chặn Start.</div>
+                    <div class="mission-action-grid">
+                        <button id="waypoint-load" class="control-button" type="button">1 · Load</button>
+                        <button id="waypoint-build" class="control-button" type="button" disabled hidden>2 · Build actions</button>
+                        <button id="waypoint-plan" class="control-button" type="button" disabled hidden>3 · Create Plan</button>
+                        <button id="waypoint-validate" class="control-button" type="button" disabled hidden>4 · Validate</button>
+                        <button id="waypoint-upload" class="control-button" type="button" disabled hidden>5 · Upload</button>
+                        <button id="waypoint-start" class="control-button primary" type="button" disabled>2 · Start Mission</button>
+                    </div>
+                    <div class="mission-control-grid">
+                        <button id="waypoint-pause" class="control-button" type="button" disabled>Pause</button>
+                        <button id="waypoint-resume" class="control-button" type="button" disabled>Resume</button>
+                        <button id="waypoint-stop" class="control-button" type="button" disabled>Stop · Hold</button>
+                    </div>
+                    <div id="waypoint-mission-progress" class="message">Tiến độ: —</div>
+                    <div id="waypoint-mission-status" class="message">Mission chưa được tạo.</div>
+                    <div id="waypoint-upload-status" class="message">Upload: chưa gửi lên PX4</div>
+                </div>
+
+                <div id="mission-route-unavailable" class="section" hidden>
+                    <h2 class="section-title">Mission chưa hỗ trợ thuật toán này</h2>
+                    <div class="message">Archimedean Spiral hiện chỉ có chế độ xem trước. Chọn Waypoints hoặc Polygonal Spiral Offset để chạy UAV.</div>
                 </div>
             </div>
         </aside>

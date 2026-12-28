@@ -29,6 +29,12 @@ let missionBridge = null;
 let liveUavTelemetry = { connected: false };
 let routeStartPosition = null;
 let routeStartSource = null;
+let waypointMissionSettingsInitialized = false;
+let waypointAltitudeManuallySet = false;
+let previousTrajectoryAlgorithm = 'waypoints';
+let waypointMissionWorkflow = null;
+let savedWaypointRoutePreview = null;
+let waypointRoutePreviewRequestId = 0;
 let liveUavMarker = null;
 let liveTrackSegments = [];
 let liveTrackSessionActive = false;
@@ -113,12 +119,20 @@ function getSelectedArea() {
 }
 
 function loadSelectedPolygonalSpiral() {
-    if (mapBridge && selectedAreaId) {
+    if (mapBridge && selectedAreaId
+            && document.getElementById('trajectory-algorithm').value
+                === 'polygonal_spiral') {
         mapBridge.load_polygonal_spiral(selectedAreaId);
     }
 }
 
 function loadMissionRoutePreview() {
+    if (document.getElementById('trajectory-algorithm').value === 'waypoints') {
+        missionPreviewLayer.clearLayers();
+        missionRouteData = null;
+        renderMissionRouteSummary();
+        return;
+    }
     const trackingState = String((missionTrackingState && missionTrackingState.state) || 'IDLE').toUpperCase();
     if (missionTrackedRouteData
             && ['STARTING', 'ACTIVE', 'PAUSED', 'STOPPING'].includes(trackingState)) {
@@ -408,6 +422,173 @@ function switchMapPanel(tab) {
     document.getElementById('mission-tab').setAttribute('aria-selected', String(!areaSelected));
     document.getElementById('map-panel-content').hidden = !areaSelected;
     document.getElementById('mission-panel').hidden = areaSelected;
+    if (!areaSelected) updateMissionRouteMode();
+}
+
+function updateMissionRouteMode() {
+    const algorithm = document.getElementById('trajectory-algorithm').value;
+    const isWaypoints = algorithm === 'waypoints';
+    const isPolygonal = algorithm === 'polygonal_spiral';
+    document.getElementById('mission-route-waypoints').hidden = !isWaypoints;
+    document.getElementById('mission-route-nctef').hidden = !isPolygonal;
+    document.getElementById('mission-route-unavailable').hidden =
+        isWaypoints || isPolygonal;
+    if (isWaypoints && missionBridge) {
+        missionBridge.get_waypoint_workflow_state(stateJson => {
+            try {
+                renderWaypointMissionWorkflow(JSON.parse(stateJson));
+            } catch (error) {
+                document.getElementById('waypoint-mission-status').textContent =
+                    `Không đọc được Mission Waypoints: ${error}`;
+            }
+        });
+    }
+}
+
+function renderWaypointMissionWorkflow(state) {
+    waypointMissionWorkflow = state || {};
+    const summary = document.getElementById('waypoint-mission-summary');
+    const loadedFootprint = Number(
+        waypointMissionWorkflow.loaded_camera_footprint_side_m
+    );
+    const currentFootprint = Number(document.getElementById('spacing').value);
+    const footprintMismatch = waypointMissionWorkflow.loaded === true
+        && Number.isFinite(loadedFootprint)
+        && Number.isFinite(currentFootprint)
+        && Math.abs(loadedFootprint - currentFootprint) > 1e-6;
+    summary.textContent = footprintMismatch
+        ? `${waypointMissionWorkflow.waypoint_count} waypoint đang nạp dùng footprint `
+            + `${loadedFootprint.toFixed(1)} m; thông số hiện tại là `
+            + `${currentFootprint.toFixed(1)} m. Generate rồi Load lại.`
+        : waypointMissionWorkflow.loaded
+            ? `${waypointMissionWorkflow.waypoint_count} waypoint đã nạp từ tuyến Waypoints.`
+            : 'Chưa nạp Mission. Hãy Generate Waypoints ở tab Khu vực rồi bấm Load.';
+    const missionStatus = waypointMissionWorkflow.status || 'Mission chưa được tạo.';
+    const startBlockReason = footprintMismatch
+        ? 'Footprint đã đổi; cần Generate và Load tuyến mới trước khi Start.'
+        : waypointMissionWorkflow.start_block_reason || '';
+    document.getElementById('waypoint-mission-status').textContent = startBlockReason
+        ? `${missionStatus}\n${startBlockReason}`
+        : missionStatus;
+    document.getElementById('waypoint-upload-status').textContent =
+        waypointMissionWorkflow.upload_status || 'Upload: chưa gửi lên PX4';
+    document.getElementById('waypoint-mission-progress').textContent =
+        waypointMissionWorkflow.progress || 'Tiến độ: —';
+    document.getElementById('waypoint-load').disabled =
+        waypointMissionWorkflow.can_load === false;
+    document.getElementById('waypoint-build').disabled =
+        waypointMissionWorkflow.can_build !== true;
+    document.getElementById('waypoint-plan').disabled =
+        waypointMissionWorkflow.can_create_plan !== true;
+    document.getElementById('waypoint-validate').disabled =
+        waypointMissionWorkflow.can_validate !== true;
+    document.getElementById('waypoint-upload').disabled =
+        waypointMissionWorkflow.can_upload !== true;
+    document.getElementById('waypoint-start').disabled =
+        waypointMissionWorkflow.can_start !== true || footprintMismatch;
+    document.getElementById('waypoint-pause').disabled =
+        waypointMissionWorkflow.can_pause !== true;
+    document.getElementById('waypoint-resume').disabled =
+        waypointMissionWorkflow.can_resume !== true;
+    document.getElementById('waypoint-stop').disabled =
+        waypointMissionWorkflow.can_stop !== true;
+
+    if (!waypointMissionSettingsInitialized) {
+        setNumericInput('waypoint-mission-altitude',
+            waypointMissionWorkflow.default_altitude_m);
+        setNumericInput('waypoint-mission-speed',
+            waypointMissionWorkflow.default_speed_m_s);
+        setNumericInput('waypoint-start-distance',
+            waypointMissionWorkflow.max_start_distance_m);
+        const endAction = document.getElementById('waypoint-end-action');
+        if (waypointMissionWorkflow.end_action) {
+            endAction.value = waypointMissionWorkflow.end_action;
+        }
+        waypointMissionSettingsInitialized = true;
+    }
+}
+
+function setNumericInput(id, value) {
+    if (Number.isFinite(Number(value))) {
+        document.getElementById(id).value = String(value);
+    }
+}
+
+function applyWaypointMissionSettings(onComplete) {
+    if (!missionBridge) {
+        document.getElementById('waypoint-mission-status').textContent =
+            'Chưa kết nối được với cầu nối Mission.';
+        return;
+    }
+    const altitude = Number(document.getElementById('waypoint-mission-altitude').value);
+    const speed = Number(document.getElementById('waypoint-mission-speed').value);
+    const startDistance = Number(document.getElementById('waypoint-start-distance').value);
+    const endAction = document.getElementById('waypoint-end-action').value;
+    if (!Number.isFinite(altitude) || altitude < 1 || altitude > 120
+            || !Number.isFinite(speed) || speed < 0.5 || speed > 15
+            || !Number.isFinite(startDistance) || startDistance < 10
+            || startDistance > 5000) {
+        document.getElementById('waypoint-mission-status').textContent =
+            'Độ cao, tốc độ hoặc khoảng cách cảnh báo nằm ngoài giới hạn.';
+        return;
+    }
+    document.getElementById('waypoint-mission-status').textContent =
+        'Đang áp dụng cấu hình Mission...';
+    missionBridge.apply_waypoint_mission_settings(
+        altitude, speed, startDistance, endAction, response => {
+            const message = String(response || 'Không nhận được phản hồi cấu hình Mission.');
+            document.getElementById('waypoint-mission-status').textContent = message;
+            if (typeof onComplete === 'function') {
+                onComplete(message.startsWith('Đã áp dụng'), message);
+            }
+        }
+    );
+}
+
+function requestWaypointMissionStep(step, areaId, cameraFootprintSideM) {
+    if (!missionBridge) {
+        document.getElementById('waypoint-mission-status').textContent =
+            'Chưa kết nối được với cầu nối Mission.';
+        return;
+    }
+    const pendingMessage = step === 'load'
+        ? 'Đang nạp Mission Waypoints từ data/waypoints.json...'
+        : step === 'start'
+            ? 'Đang kiểm tra và chuẩn bị Mission Waypoints...'
+            : `Đang gửi bước Mission: ${step}...`;
+    document.getElementById('waypoint-mission-status').textContent = pendingMessage;
+    const handleResponse = response => {
+            document.getElementById('waypoint-mission-status').textContent =
+                String(response || 'Không nhận được phản hồi từ Mission.');
+        };
+    if (step === 'load' || step === 'start') {
+        missionBridge.request_waypoint_mission_step_for_footprint(
+            step, areaId || '', Number(cameraFootprintSideM), handleResponse
+        );
+    } else {
+        missionBridge.request_waypoint_mission_step(
+            step, areaId || '', handleResponse
+        );
+    }
+}
+
+function requestWaypointMissionControl(action) {
+    if (!missionBridge) {
+        document.getElementById('waypoint-mission-status').textContent =
+            'Chưa kết nối được với cầu nối Mission.';
+        return;
+    }
+    const labels = {
+        pause: 'Pause Mission',
+        resume: 'Resume Mission',
+        stop: 'Stop Mission · Hold'
+    };
+    document.getElementById('waypoint-mission-status').textContent =
+        `Đang gửi ${labels[action] || action}...`;
+    missionBridge.request_waypoint_mission_control(action, response => {
+        document.getElementById('waypoint-mission-status').textContent =
+            String(response || 'Không nhận được phản hồi điều khiển Mission.');
+    });
 }
 
 function saveAreas() {
@@ -432,6 +613,132 @@ function clearDisplayedRoute() {
     polygonalSpiralLayer.clearLayers();
     routeStartPosition = null;
     routeStartSource = null;
+}
+
+function clearWaypointRoutePreviewLayers() {
+    clearDisplayedRoute();
+    missionRouteLayer.clearLayers();
+    missionWaypointLayer.clearLayers();
+    missionPreviewLayer.clearLayers();
+    missionRouteData = null;
+    if (mapBridge) mapBridge.clear_mission_route();
+}
+
+function waypointPreviewAreaId(route) {
+    if (route && route.area_id) return String(route.area_id);
+    const area = route && Array.isArray(route.areas) ? route.areas[0] : null;
+    return area && area.area_id ? String(area.area_id) : '';
+}
+
+function waypointPreviewFootprint(route) {
+    return Number(route.camera_footprint_side_m
+        ?? route.coverage_spacing_m ?? route.spacing_m);
+}
+
+function waypointPreviewMatchesCurrentSettings(route) {
+    if (!route || waypointPreviewAreaId(route) !== String(selectedAreaId || '')) {
+        return false;
+    }
+    const savedFootprint = waypointPreviewFootprint(route);
+    const currentFootprint = Number(document.getElementById('spacing').value);
+    return Number.isFinite(savedFootprint)
+        && Number.isFinite(currentFootprint)
+        && Math.abs(savedFootprint - currentFootprint) <= 1e-6;
+}
+
+function renderWaypointRoutePreview(route = savedWaypointRoutePreview) {
+    if (document.getElementById('trajectory-algorithm').value !== 'waypoints') {
+        return;
+    }
+    clearWaypointRoutePreviewLayers();
+    if (!route || waypointPreviewAreaId(route) !== String(selectedAreaId || '')) {
+        return;
+    }
+    if (!waypointPreviewMatchesCurrentSettings(route)) {
+        showMessage(
+            `Footprint camera đã đổi. Đường Waypoints cũ được ẩn; dữ liệu vẫn giữ. `
+            + 'Bấm Generate để tạo tuyến theo thông số mới.'
+        );
+        return;
+    }
+
+    const waypoints = Array.isArray(route.waypoints) ? route.waypoints : [];
+    const start = route.start_position;
+    if (!start || waypoints.length === 0) {
+        showMessage('Tuyến Waypoints đã lưu thiếu vị trí bắt đầu hoặc waypoint.');
+        return;
+    }
+    routeStartPosition = { lat: Number(start.lat), lon: Number(start.lon) };
+    routeStartSource = route.start_source || 'saved';
+    const routePoints = [routeStartPosition].concat(waypoints)
+        .map(point => [Number(point.lat), Number(point.lon)]);
+    L.polyline(routePoints, {
+        color: REFERENCE_TRAJECTORY_COLOR,
+        weight: 3,
+        opacity: 0.9,
+        dashArray: '8, 7'
+    }).addTo(routeLayer);
+    waypoints.forEach((point, index) => {
+        const firstWaypointClass = index === 0 ? ' waypoint-first' : '';
+        const icon = L.divIcon({
+            className: `waypoint-icon${firstWaypointClass}`,
+            html: `<span>${index + 1}</span>`,
+            iconSize: [28, 28],
+            iconAnchor: [14, 14]
+        });
+        L.marker([Number(point.lat), Number(point.lon)], { icon })
+            .bindTooltip(`Waypoint ${index + 1}`)
+            .addTo(waypointLayer);
+    });
+    showMessage(
+        `${waypoints.length} Waypoints · footprint camera `
+        + `${waypointPreviewFootprint(route).toFixed(1)} m.`
+    );
+}
+
+function loadSavedWaypointRoutePreview(areaId = selectedAreaId) {
+    if (!mapBridge || !areaId) {
+        clearWaypointRoutePreviewLayers();
+        return;
+    }
+    const requestId = ++waypointRoutePreviewRequestId;
+    const requestedAreaId = String(areaId);
+    mapBridge.load_waypoint_route_preview(requestedAreaId, routeJson => {
+        if (requestId !== waypointRoutePreviewRequestId
+                || requestedAreaId !== String(selectedAreaId || '')
+                || document.getElementById('trajectory-algorithm').value !== 'waypoints') {
+            return;
+        }
+        let route;
+        try {
+            route = JSON.parse(routeJson);
+        } catch (error) {
+            route = { is_valid: false, error: `Không đọc được tuyến Waypoints: ${error}` };
+        }
+        if (!route.is_valid) {
+            savedWaypointRoutePreview = null;
+            clearWaypointRoutePreviewLayers();
+            if (!String(route.error || '').includes('Chưa có tuyến')) {
+                showMessage(route.error || 'Không đọc được tuyến Waypoints đã lưu.');
+            }
+            return;
+        }
+        savedWaypointRoutePreview = route;
+        renderWaypointRoutePreview(route);
+    });
+}
+
+function refreshWaypointRoutePreview() {
+    if (document.getElementById('trajectory-algorithm').value !== 'waypoints') {
+        return;
+    }
+    if (savedWaypointRoutePreview
+            && waypointPreviewAreaId(savedWaypointRoutePreview)
+                === String(selectedAreaId || '')) {
+        renderWaypointRoutePreview(savedWaypointRoutePreview);
+    } else {
+        loadSavedWaypointRoutePreview();
+    }
 }
 
 function setSpiralCenter(latlng) {
@@ -494,9 +801,13 @@ function renderArchimedeanTrajectory(trajectory) {
 }
 
 function renderPolygonalSpiral(trajectory) {
-    routeLayer.clearLayers();
-    waypointLayer.clearLayers();
-    spiralLayer.clearLayers();
+    const keepWaypointMissionPreview =
+        document.getElementById('trajectory-algorithm').value === 'waypoints';
+    if (!keepWaypointMissionPreview) {
+        routeLayer.clearLayers();
+        waypointLayer.clearLayers();
+        spiralLayer.clearLayers();
+    }
     polygonalSpiralLayer.clearLayers();
 
     trajectory.segments.forEach(segment => {
@@ -884,6 +1195,9 @@ function selectArea(areaId) {
         loadSelectedPolygonalSpiral();
     }
     loadMissionRoutePreview();
+    if (document.getElementById('trajectory-algorithm').value === 'waypoints') {
+        loadSavedWaypointRoutePreview(areaId);
+    }
 }
 
 function startDrawing() {
@@ -967,10 +1281,78 @@ document.getElementById('automatic-spiral-center').addEventListener('click', () 
 });
 
 document.getElementById('trajectory-algorithm').addEventListener('change', () => {
-    clearDisplayedRoute();
     const algorithm = document.getElementById('trajectory-algorithm').value;
+    const priorAlgorithm = previousTrajectoryAlgorithm;
+    const trackingState = String(
+        (missionTrackingState && missionTrackingState.state) || 'IDLE'
+    ).toUpperCase();
+    const flightMode = String(missionTelemetry.flight_mode || '').toUpperCase();
+    const telemetryFresh = missionTelemetry.connected === true
+        && missionTelemetry.telemetry_stale === false;
+    const confirmedOnGround = telemetryFresh
+        && missionTelemetry.in_air === false
+        && missionTelemetry.armed === false;
+    const waypointStartPending = Boolean(
+        waypointMissionWorkflow
+        && waypointMissionWorkflow.execution_pending === true
+    );
+    const waypointMissionActive = waypointMissionWorkflow
+        ? waypointMissionWorkflow.execution_active === true
+        : flightMode === 'MISSION';
+    const uavInAir = missionTelemetry.in_air === true;
+    const trackingActive = ['ACTIVE', 'STARTING', 'STOPPING', 'PAUSED'].includes(
+        trackingState
+    ) || (trackingState === 'RETURNING' && !confirmedOnGround);
+    if (waypointStartPending || (!confirmedOnGround && (
+        trackingActive || waypointMissionActive || uavInAir
+    ))) {
+        document.getElementById('trajectory-algorithm').value =
+            previousTrajectoryAlgorithm;
+        showMessage(
+            'Chỉ đổi thuật toán khi Mission đã kết thúc và UAV đã hạ cánh.'
+        );
+        return;
+    }
+    previousTrajectoryAlgorithm = algorithm;
+    const leavingWaypointsForPolygonal = (
+        algorithm === 'polygonal_spiral'
+        && priorAlgorithm === 'waypoints'
+    );
+    clearDisplayedRoute();
+    if (leavingWaypointsForPolygonal) {
+        missionRouteLayer.clearLayers();
+        missionWaypointLayer.clearLayers();
+        missionPreviewLayer.clearLayers();
+        liveTrackLayer.clearLayers();
+        missionRouteData = null;
+        missionTrackedRouteData = null;
+        savedWaypointRoutePreview = null;
+        waypointRoutePreviewRequestId += 1;
+    }
+    if (mapBridge) {
+        if (leavingWaypointsForPolygonal && selectedAreaId) {
+            mapBridge.clear_waypoint_artifacts_for_area(
+                String(selectedAreaId), resultJson => {
+                    try {
+                        const result = JSON.parse(resultJson);
+                        if (!result.ok) showMessage(result.error);
+                    } catch (error) {
+                        showMessage(`Không xác nhận được việc xóa tuyến Waypoints: ${error}`);
+                    }
+                }
+            );
+            if (missionBridge) {
+                missionBridge.clear_waypoint_mission_for_area(
+                    String(selectedAreaId), () => {}
+                );
+            }
+        } else {
+            mapBridge.clear_mission_route();
+        }
+    }
     const isArchimedean = algorithm === 'archimedean_spiral';
     updateTrajectoryControls();
+    updateMissionRouteMode();
     if (isArchimedean) {
         isChoosingUavPosition = false;
         document.getElementById('choose-uav-position').classList.remove('mode-active');
@@ -987,8 +1369,11 @@ document.getElementById('trajectory-algorithm').addEventListener('change', () =>
             fillOpacity: 1
         }).bindTooltip('Tâm Archimedean Spiral').addTo(spiralLayer);
     }
+    if (algorithm === 'waypoints' && selectedAreaId) {
+        loadSavedWaypointRoutePreview(selectedAreaId);
+    }
     const messages = {
-        zigzag: 'Zigzag sẽ tạo waypoint cho tất cả polygon đã lưu.',
+        waypoints: 'Waypoints sẽ lấy mẫu cùng tuyến Polygonal Spiral, sau đó chạy bằng PX4 Mission API.',
         archimedean_spiral: 'Archimedean Spiral sẽ tạo quỹ đạo cho polygon đang chọn.',
         polygonal_spiral: 'Xoắn ốc đa giác sẽ offset polygon lồi từ ngoài vào trong.'
     };
@@ -997,19 +1382,41 @@ document.getElementById('trajectory-algorithm').addEventListener('change', () =>
 
 function updateTrajectoryControls() {
     const algorithm = document.getElementById('trajectory-algorithm').value;
+    const isWaypoints = algorithm === 'waypoints';
     const isArchimedean = algorithm === 'archimedean_spiral';
     const isPolygonalSpiral = algorithm === 'polygonal_spiral';
+    const usesPolygonalGeometry = isWaypoints || isPolygonalSpiral;
     document.getElementById('spiral-options').hidden = !isArchimedean;
     document.getElementById('polygonal-options').hidden = !isPolygonalSpiral;
+    document.getElementById('waypoint-options').hidden = !isWaypoints;
     document.getElementById('choose-uav-position').hidden = isArchimedean;
-    document.querySelector('label[for="spacing"]').textContent = isArchimedean
+    const spacingInput = document.getElementById('spacing');
+    spacingInput.min = isWaypoints ? '0.5' : '1';
+    spacingInput.step = isWaypoints ? '0.5' : '1';
+    document.getElementById('generate-path').textContent = isWaypoints
+        ? '⚙ Generate'
+        : '⚙ Generate Trajectory';
+    const spacingLabel = document.getElementById('spacing-label');
+    spacingLabel.textContent = isArchimedean
         ? 'Khoảng cách giữa các vòng xoắn (m)'
-        : (isPolygonalSpiral
-            ? 'Khoảng cách giữa hai lớp offset (m)'
-            : 'Khoảng cách giữa các làn Zigzag (m)');
+        : (isWaypoints
+            ? 'Cạnh vùng phủ camera hình vuông n (m)'
+            : (usesPolygonalGeometry
+                ? 'Khoảng cách giữa hai lớp offset (m)'
+                : 'Khoảng cách quét (m)'));
 }
 
 updateTrajectoryControls();
+
+document.getElementById('spacing').addEventListener('input', () => {
+    if (document.getElementById('trajectory-algorithm').value !== 'waypoints') {
+        return;
+    }
+    refreshWaypointRoutePreview();
+    if (waypointMissionWorkflow) {
+        renderWaypointMissionWorkflow(waypointMissionWorkflow);
+    }
+});
 
 document.getElementById('cancel-drawing').addEventListener('click', () => {
     draftPoints = [];
@@ -1104,6 +1511,24 @@ document.getElementById('generate-path').addEventListener('click', () => {
 
     const algorithm = document.getElementById('trajectory-algorithm').value;
     const spacing = Number(document.getElementById('spacing').value);
+    if (algorithm === 'waypoints') {
+        const selectedArea = getSelectedArea();
+        if (!selectedArea) {
+            showMessage('Hãy chọn polygon cần tạo Mission Waypoints.');
+            return;
+        }
+        if (!Number.isFinite(spacing) || spacing < 0.5 || spacing > 100) {
+            showMessage(
+                'Cạnh vùng phủ camera phải nằm trong khoảng 0.5–100 m.'
+            );
+            return;
+        }
+        mapBridge.generate_waypoint_route(
+            JSON.stringify(selectedArea), spacing, JSON.stringify(uavPosition)
+        );
+        return;
+    }
+
     if (algorithm === 'archimedean_spiral') {
         const selectedArea = getSelectedArea();
         if (!selectedArea) {
@@ -1173,32 +1598,7 @@ document.getElementById('generate-path').addEventListener('click', () => {
         return;
     }
 
-    mapBridge.latest_live_uav_telemetry(telemetryJson => {
-        let telemetry;
-        try {
-            telemetry = JSON.parse(telemetryJson);
-        } catch (error) {
-            showMessage(`Không đọc được GPS Telemetry UAV: ${error}`);
-            return;
-        }
-
-        updateLiveUav(telemetry);
-        const startPosition = hasValidLiveUavPosition(telemetry)
-            ? { lat: telemetry.lat, lon: telemetry.lon }
-            : uavPosition;
-        if (!startPosition) {
-            showMessage(
-                'Chưa có GPS UAV thật. Hãy kết nối UAV hoặc chọn điểm gốc giả lập offline.'
-            );
-            return;
-        }
-
-        mapBridge.generate_coverage_path(
-            JSON.stringify(areas),
-            spacing,
-            JSON.stringify(uavPosition)
-        );
-    });
+    showMessage(`Thuật toán không được hỗ trợ: ${algorithm}`);
 });
 
 document.getElementById('area-tab').addEventListener('click', () => switchMapPanel('area'));
@@ -1275,8 +1675,8 @@ new QWebChannel(qt.webChannelTransport, channel => {
         showMessage(message);
     });
     mapBridge.search_areas_loaded.connect(documentJson => {
-        const document = JSON.parse(documentJson);
-        areas = document.areas;
+        const searchAreasDocument = JSON.parse(documentJson);
+        areas = searchAreasDocument.areas;
         selectedAreaId = areas.length > 0 ? areas[0].id : null;
         renderSavedAreas();
 
@@ -1289,16 +1689,42 @@ new QWebChannel(qt.webChannelTransport, channel => {
             loadSelectedPolygonalSpiral();
         }
         loadMissionRoutePreview();
+        if (document.getElementById('trajectory-algorithm').value === 'waypoints'
+                && selectedAreaId) {
+            loadSavedWaypointRoutePreview(selectedAreaId);
+        }
     });
     mapBridge.search_areas_saved.connect(documentJson => {
-        const document = JSON.parse(documentJson);
-        areas = document.areas;
+        const searchAreasDocument = JSON.parse(documentJson);
+        areas = searchAreasDocument.areas;
         renderSavedAreas();
         loadSelectedPolygonalSpiral();
         loadMissionRoutePreview();
+        if (document.getElementById('trajectory-algorithm').value === 'waypoints'
+                && selectedAreaId) {
+            loadSavedWaypointRoutePreview(selectedAreaId);
+        }
     });
     mapBridge.coverage_path_ready.connect(pathJson => {
         const coveragePath = JSON.parse(pathJson);
+        if (coveragePath.algorithm === 'polygonal_spiral_waypoints') {
+            savedWaypointRoutePreview = {
+                is_valid: true,
+                area_id: waypointPreviewAreaId(coveragePath)
+                    || String(selectedAreaId || ''),
+                areas: coveragePath.areas,
+                algorithm: coveragePath.algorithm,
+                spacing_m: coveragePath.spacing_m,
+                camera_footprint_side_m: coveragePath.camera_footprint_side_m,
+                start_position: coveragePath.start_position,
+                start_source: coveragePath.start_source,
+                waypoints: coveragePath.waypoints
+            };
+            if (document.getElementById('trajectory-algorithm').value === 'waypoints') {
+                renderWaypointRoutePreview(savedWaypointRoutePreview);
+            }
+            return;
+        }
         spiralLayer.clearLayers();
         routeStartPosition = coveragePath.start_position
             || (hasValidLiveUavPosition(liveUavTelemetry)
@@ -1335,7 +1761,9 @@ new QWebChannel(qt.webChannelTransport, channel => {
     mapBridge.trajectory_ready.connect(trajectoryJson => {
         const trajectory = JSON.parse(trajectoryJson);
         if (trajectory.algorithm === 'inward_polygonal_spiral'
-                && trajectory.area_id !== selectedAreaId) {
+                && (trajectory.area_id !== selectedAreaId
+                    || document.getElementById('trajectory-algorithm').value
+                        !== 'polygonal_spiral')) {
             return;
         }
         renderArchimedeanTrajectory(trajectory);
@@ -1366,6 +1794,10 @@ new QWebChannel(qt.webChannelTransport, channel => {
         renderMissionTrackingState(JSON.parse(stateJson));
     });
     missionBridge.action_finished.connect((name, succeeded, message) => {
+        if (/^(Pause Mission|Resume Mission|Stop Mission)$/.test(name)) {
+            document.getElementById('waypoint-mission-status').textContent =
+                `${succeeded ? '' : 'Lệnh thất bại: '}${message}`;
+        }
         if (!succeeded) {
             const severity = /hold|stop/i.test(message) ? 'critical' : 'error';
             setMissionReadinessMessage(`${name}: ${message}`, severity);
@@ -1376,6 +1808,9 @@ new QWebChannel(qt.webChannelTransport, channel => {
     missionBridge.takeoff_altitude_changed.connect(altitude => {
         document.getElementById('mission-takeoff-target').textContent =
             `${Number(altitude).toFixed(1)} m AGL`;
+        if (!waypointAltitudeManuallySet) {
+            setNumericInput('waypoint-mission-altitude', Number(altitude));
+        }
     });
     missionBridge.connection_changed.connect((connected, message) => {
         setMissionReadinessMessage(
@@ -1383,14 +1818,92 @@ new QWebChannel(qt.webChannelTransport, channel => {
             connected ? 'info' : 'warning'
         );
     });
-    try {
-        updateMissionTelemetry(JSON.parse(missionBridge.get_vehicle_state()));
-        renderMissionTrackingState(JSON.parse(missionBridge.get_tracking_state()));
+    missionBridge.waypoint_workflow_changed.connect(stateJson => {
+        try {
+            renderWaypointMissionWorkflow(JSON.parse(stateJson));
+        } catch (error) {
+            document.getElementById('waypoint-mission-status').textContent =
+                `Không đọc được trạng thái Mission: ${error}`;
+        }
+    });
+    missionBridge.waypoint_progress_changed.connect((current, total) => {
+        const label = total > 0
+            ? `Tiến độ PX4: ${Math.min(current, total)}/${total} waypoint`
+            : 'Tiến độ: —';
+        document.getElementById('waypoint-mission-progress').textContent = label;
+    });
+    missionBridge.waypoint_mission_state_changed.connect(message => {
+        document.getElementById('waypoint-mission-status').textContent = message;
+    });
+    document.getElementById('waypoint-mission-altitude').addEventListener(
+        'input', () => { waypointAltitudeManuallySet = true; }
+    );
+    [
+        ['waypoint-load', 'load'],
+        ['waypoint-build', 'build'],
+        ['waypoint-plan', 'plan'],
+        ['waypoint-validate', 'validate'],
+        ['waypoint-upload', 'upload'],
+        ['waypoint-start', 'start']
+    ].forEach(([buttonId, step]) => {
+        document.getElementById(buttonId).addEventListener('click', () => {
+            const areaId = selectedAreaId || '';
+            if (step === 'load' || step === 'start') {
+                const cameraFootprintSideM = Number(
+                    document.getElementById('spacing').value
+                );
+                applyWaypointMissionSettings(applied => {
+                    if (applied) {
+                        requestWaypointMissionStep(
+                            step, areaId, cameraFootprintSideM
+                        );
+                    }
+                });
+                return;
+            }
+            requestWaypointMissionStep(step, areaId);
+        });
+    });
+    [
+        ['waypoint-pause', 'pause'],
+        ['waypoint-resume', 'resume'],
+        ['waypoint-stop', 'stop']
+    ].forEach(([buttonId, action]) => {
+        document.getElementById(buttonId).addEventListener('click', () => {
+            requestWaypointMissionControl(action);
+        });
+    });
+    missionBridge.get_vehicle_state(stateJson => {
+        try {
+            updateMissionTelemetry(JSON.parse(stateJson));
+        } catch (error) {
+            setMissionReadinessMessage(
+                `Không đọc được telemetry: ${error}`, 'warning'
+            );
+        }
+    });
+    missionBridge.get_tracking_state(stateJson => {
+        try {
+            renderMissionTrackingState(JSON.parse(stateJson));
+        } catch (error) {
+            setMissionReadinessMessage(
+                `Không đọc được trạng thái bám tuyến: ${error}`, 'warning'
+            );
+        }
+    });
+    missionBridge.get_waypoint_workflow_state(stateJson => {
+        try {
+            renderWaypointMissionWorkflow(JSON.parse(stateJson));
+        } catch (error) {
+            document.getElementById('waypoint-mission-status').textContent =
+                `Không đọc được trạng thái Mission: ${error}`;
+        }
+    });
+    missionBridge.get_takeoff_altitude(altitude => {
         document.getElementById('mission-takeoff-target').textContent =
-            `${Number(missionBridge.get_takeoff_altitude()).toFixed(1)} m AGL`;
-    } catch (error) {
-        setMissionReadinessMessage('Chưa khởi tạo kết nối UAV.', 'warning');
-    }
+            `${Number(altitude).toFixed(1)} m AGL`;
+    });
+    updateMissionRouteMode();
     switchMapPanel('area');
     mapBridge.load_search_areas();
 });

@@ -12,6 +12,8 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QTabBar,
+    QToolButton,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -24,6 +26,106 @@ from flight_logging.performance_metrics import PerformanceAccumulator
 CHART_REFRESH_MS = 500
 CHART_COLORS = {"Desired Velocity": "#3B82F6", "Actual Velocity": "#10B981"}
 ERROR_COLOR = "#F59E0B"
+TAB_DRAG_THRESHOLD_PX = 8
+
+
+class DraggableTabBar(QTabBar):
+    """Let the user pan a long flight tab strip with a horizontal drag."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._press_x = None
+        self._last_x = None
+        self._pressed_tab = -1
+        self._dragging = False
+        self._scroll_remainder = 0
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            tab_index = self.tabAt(event.pos())
+            if tab_index >= 0:
+                self._press_x = event.pos().x()
+                self._last_x = self._press_x
+                self._pressed_tab = tab_index
+                self._dragging = False
+                self._scroll_remainder = 0
+                self.setCursor(Qt.OpenHandCursor)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (self._press_x is None
+                or not (event.buttons() & Qt.LeftButton)):
+            super().mouseMoveEvent(event)
+            return
+
+        current_x = event.pos().x()
+        if (not self._dragging
+                and abs(current_x - self._press_x) >= TAB_DRAG_THRESHOLD_PX):
+            self._dragging = True
+            self.setCursor(Qt.ClosedHandCursor)
+
+        if self._dragging:
+            self._scroll_remainder += self._last_x - current_x
+            self._last_x = current_x
+            step_px = self._average_tab_width()
+            while abs(self._scroll_remainder) >= step_px:
+                direction = Qt.RightArrow if self._scroll_remainder > 0 else Qt.LeftArrow
+                if not self._click_scroll_button(direction):
+                    self._scroll_remainder = 0
+                    break
+                self._scroll_remainder -= (
+                    step_px if self._scroll_remainder > 0 else -step_px
+                )
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._press_x is not None and event.button() == Qt.LeftButton:
+            tab_index = self._pressed_tab
+            was_dragging = self._dragging
+            self._press_x = None
+            self._last_x = None
+            self._pressed_tab = -1
+            self._dragging = False
+            self._scroll_remainder = 0
+            self.unsetCursor()
+            if not was_dragging and tab_index >= 0:
+                self.setCurrentIndex(tab_index)
+                self.tabBarClicked.emit(tab_index)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def _average_tab_width(self):
+        if self.count() <= 0:
+            return 120
+        widths = [self.tabSizeHint(index).width() for index in range(self.count())]
+        visible_widths = [width for width in widths if width > 0]
+        if not visible_widths:
+            return 120
+        return max(80, int(sum(visible_widths) / len(visible_widths)))
+
+    def _click_scroll_button(self, direction):
+        target_name = (
+            "scrollrightbutton" if direction == Qt.RightArrow
+            else "scrollleftbutton"
+        )
+        for button in self.findChildren(QToolButton):
+            name_matches = button.objectName().lower() == target_name
+            if ((name_matches or button.arrowType() == direction)
+                    and button.isVisible()):
+                button.click()
+                return True
+        return False
+
+
+class FlightTabWidget(QTabWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setTabBar(DraggableTabBar(self))
 
 
 class PerformanceAnalysisPage(QWidget):
@@ -41,6 +143,9 @@ class PerformanceAnalysisPage(QWidget):
             "QTabBar::tab { background: #14243a; color: #cbd8e8; padding: 8px 13px; "
             "border: 1px solid #2a4261; border-radius: 5px 5px 0 0; }"
             "QTabBar::tab:selected { background: #1769d2; color: white; }"
+            "QTabBar QToolButton { min-width: 32px; max-width: 32px; "
+            "min-height: 32px; max-height: 32px; padding: 0px; }"
+            "QTabBar QToolButton:hover { background: #233b5d; }"
         )
 
         root = QVBoxLayout(self)
@@ -65,16 +170,19 @@ class PerformanceAnalysisPage(QWidget):
         self.store_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         root.addWidget(self.store_label)
 
-        self.tabs = QTabWidget(self)
+        self.tabs = FlightTabWidget(self)
         self.tabs.setTabsClosable(False)
         self.tabs.setMovable(False)
         self.tabs.setUsesScrollButtons(True)
+        self.tabs.tabBar().setToolTip(
+            "Kéo ngang trên hàng tab để cuộn danh sách chuyến bay."
+        )
         self.tabs.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self.tabs, 1)
 
         self.empty_label = QLabel(
-            "Chưa có chuyến bay. Bắt đầu bám một tuyến Polygonal Spiral "
-            "trên trang Bản đồ để tạo Flight đầu tiên."
+            "Chưa có chuyến bay. Chạy Mission Waypoints hoặc bám quỹ đạo "
+            "Polygonal Spiral để tạo Flight đầu tiên."
         )
         self.empty_label.setAlignment(Qt.AlignCenter)
         self.empty_label.setStyleSheet("color: #9db0c9; padding: 32px;")
@@ -87,6 +195,7 @@ class PerformanceAnalysisPage(QWidget):
         self.refresh()
 
     def refresh(self):
+        selected_before = self._selected_flight_id()
         try:
             summaries = self._database.list_flights()
         except Exception as error:
@@ -105,7 +214,6 @@ class PerformanceAnalysisPage(QWidget):
         for flight_id in existing_ids - listed_ids:
             self._remove_tab(flight_id)
 
-        selected_before = self._selected_flight_id()
         for summary in reversed(summaries):
             flight_id = int(summary["flight_id"])
             view = self._tabs_by_id.get(flight_id)
@@ -113,14 +221,18 @@ class PerformanceAnalysisPage(QWidget):
                 view = FlightView(summary, self._database, self)
                 self._tabs_by_id[flight_id] = view
                 self.tabs.addTab(view, _tab_text(summary))
+                self._resize_tab_scroll_buttons()
             else:
                 view.update_summary(summary)
-                self.tabs.setTabText(self.tabs.indexOf(view), _tab_text(summary))
+                index = self.tabs.indexOf(view)
+                title = _tab_text(summary)
+                if index >= 0 and self.tabs.tabText(index) != title:
+                    self.tabs.setTabText(index, title)
 
         if self.tabs.count() == 0:
             self.empty_label.setText(
-                "Chưa có chuyến bay. Bắt đầu bám một tuyến Polygonal Spiral "
-                "trên trang Bản đồ để tạo Flight đầu tiên."
+                "Chưa có chuyến bay. Chạy Mission Waypoints hoặc bám quỹ đạo "
+                "Polygonal Spiral để tạo Flight đầu tiên."
             )
         else:
             self.empty_label.setVisible(False)
@@ -130,9 +242,11 @@ class PerformanceAnalysisPage(QWidget):
                 if newly_active_summary is not None else None
             )
             if newly_active is not None:
-                self.tabs.setCurrentWidget(newly_active)
+                if self.tabs.currentWidget() is not newly_active:
+                    self.tabs.setCurrentWidget(newly_active)
             elif selected_view is not None:
-                self.tabs.setCurrentWidget(selected_view)
+                if self.tabs.currentWidget() is not selected_view:
+                    self.tabs.setCurrentWidget(selected_view)
             elif selected_before is None:
                 newest_running = next((
                     self._tabs_by_id[int(item["flight_id"])]
@@ -152,6 +266,10 @@ class PerformanceAnalysisPage(QWidget):
     def _selected_flight_id(self):
         view = self.tabs.currentWidget()
         return view.flight_id if isinstance(view, FlightView) else None
+
+    def _resize_tab_scroll_buttons(self):
+        for button in self.tabs.tabBar().findChildren(QToolButton):
+            button.setFixedSize(32, 32)
 
     def _selected_view(self):
         view = self.tabs.currentWidget()
@@ -173,7 +291,7 @@ class PerformanceAnalysisPage(QWidget):
         answer = QMessageBox.question(
             self,
             "Xóa chuyến bay",
-            f"Xóa Flight {view.flight_id} cùng toàn bộ mẫu và sự kiện khỏi file log?",
+            f"Xóa {_flight_title(view.summary)} cùng toàn bộ mẫu và sự kiện khỏi file log?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -231,6 +349,11 @@ class FlightView(QWidget):
             "padding: 9px; color: #dce8f7;"
         )
         layout.addWidget(self.summary_label)
+
+        self.mode_note = QLabel()
+        self.mode_note.setWordWrap(True)
+        self.mode_note.setStyleSheet("color: #9db0c9; font-size: 11px; padding: 2px 4px;")
+        layout.addWidget(self.mode_note)
 
         self.cards = {}
         card_specs = (
@@ -297,12 +420,31 @@ class FlightView(QWidget):
         end = f" · Kết thúc: {ended}" if ended else ""
         reason = summary.get("end_reason")
         reason_text = f" · {reason}" if reason else ""
+        algorithm = str(summary.get("algorithm") or "trajectory_tracking")
         self.summary_label.setText(
-            f"Flight {self.flight_id} · {summary.get('status', 'UNKNOWN')} · "
+            f"{_flight_title(summary)} · {summary.get('status', 'UNKNOWN')} · "
             f"Bắt đầu: {started}{end} · Thời lượng: {duration_text} · "
             f"Tuyến {float(summary.get('total_path_length_m') or 0.0):.1f} m, "
             f"{int(summary.get('segment_count') or 0)} segment{reason_text}"
         )
+        self.mode_note.setText(
+            "Sai lệch ngang đo tới đoạn waypoint đang hoạt động; tốc độ đặt "
+            "lấy từ cấu hình Mission."
+            if algorithm == "waypoints"
+            else "Sai lệch ngang và vận tốc đặt được ghi từ bộ điều khiển NCTEF."
+        )
+        self.error_chart.title = (
+            "Sai lệch ngang tới đoạn Waypoint hiện tại"
+            if algorithm == "waypoints"
+            else "Cross-Track Error theo thời gian"
+        )
+        self.velocity_chart.title = (
+            "Tốc độ đặt Mission và tốc độ thực tế"
+            if algorithm == "waypoints"
+            else "Desired Velocity và Actual Velocity"
+        )
+        self.velocity_chart.update()
+        self.error_chart.update()
         self._update_cards()
 
     def refresh_samples(self, force_reload=False):
@@ -552,7 +694,13 @@ class TimeSeriesChart(QWidget):
 def _tab_text(summary):
     status = str(summary.get("status") or "UNKNOWN")
     mark = "● " if status in ACTIVE_FLIGHT_STATUSES else ""
-    return f"{mark}Flight {int(summary['flight_id'])} · {status}"
+    return f"{mark}{_flight_title(summary)} · {status}"
+
+
+def _flight_title(summary):
+    algorithm = str(summary.get("algorithm") or "trajectory_tracking")
+    mode = "Waypoints" if algorithm == "waypoints" else "Bám quỹ đạo"
+    return f"Flight {int(summary['flight_id'])} ({mode})"
 
 
 def _format_timestamp(value):

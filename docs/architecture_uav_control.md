@@ -16,9 +16,11 @@ Polygonal Spiral nhiều segment hoàn thành trên PX4 SITL; Phase 6 Offboard �
 kiểm tra trong tích hợp Phase 7. Không có log hay số đo từng lượt được lưu trong
 repository.
 
-Phase 9 ghi log và phân tích đã được triển khai trong source: một file SQLite,
-ghi mẫu bằng queue và các tab lịch sử/live kèm metrics. Người dùng chưa xác
-nhận qua một phiên SITL tương tác, nên phase chưa được nghiệm thu.
+Phase 9 ghi log và phân tích đã được triển khai trong source cho cả Waypoints
+Mission và bám quỹ đạo: một file SQLite, ghi mẫu bằng queue, nhãn thuật toán,
+metrics dùng chung và điều khiển Pause/Resume/Stop · Hold cho Mission Waypoints.
+Người dùng chưa xác nhận qua một phiên SITL tương tác, nên phase chưa được
+nghiệm thu.
 
 Phần audit ghi nhận trạng thái nền trước khi sửa. Sơ đồ và bảng trạng thái được
 cập nhật theo các phase đã triển khai; Phase 5 được người dùng nghiệm thu.
@@ -48,7 +50,7 @@ flowchart LR
     TrackingBridge --> TrackingService[trajectory_tracking.TrackingService]
     TrackingService --> NCTEF[NonlinearCrossTrackController]
     TrackingBridge --> Coord[trajectory_planning.coordinate_transform]
-    Bridge --> Zigzag[coverage_path_planning]
+    Bridge --> WaypointSampler[coverage_path_planning.polygonal_spiral_waypoints]
     Bridge --> Arch[trajectory_planning.coverage.archimedean_spiral]
     Bridge --> Poly[trajectory_planning.coverage.polygonal_spiral]
     Bridge --> Stores[data JSON stores]
@@ -96,14 +98,17 @@ flowchart LR
 - `GUI.map_bridge.MapBridge` nhận polygon JSON và tham số qua các Qt slots,
   kiểm tra dữ liệu, gọi planner/store rồi phát các signal như
   `coverage_path_ready` và `trajectory_ready`.
-- Zigzag đi qua `coverage_path_planning.coverage_path` và
-  `coverage_path_planning.waypoint_store`.
+- Waypoints gọi cùng `create_inward_polygonal_spiral()` như continuous mode,
+  xác thực tuyến, rồi `coverage_path_planning.polygonal_spiral_waypoints`
+  lấy mẫu line/cung vào `coverage_path_planning.waypoint_store`.
 - Archimedean đi qua `trajectory_planning.coverage.archimedean_spiral` và
   `archimedean_spiral_store`.
 - Polygonal đi qua `trajectory_planning.coverage.polygonal_spiral` và
   `polygonal_spiral_store`.
-- `assets/map.js` vẽ polygonal segments từ đầu/cuối GPS của mỗi đoạn. Nó
-  không gửi tuyến Polygonal Spiral vào MissionPlan.
+- `assets/map.js` vẽ các segment analytic cùng các điểm waypoint đã lấy mẫu.
+  Mission và continuous tracking là hai cách thực thi riêng trên cùng hình học:
+  MissionPlan nhận danh sách GPS waypoint; NCTEF nhận line/cung analytic qua
+  `MapMissionBridge`.
 
 ### UAV, telemetry và Mission
 
@@ -117,8 +122,11 @@ flowchart LR
 - `mission.mission_service` đọc tuyến waypoint cuối cùng trong
   `data/waypoints.json`, xác thực rồi tạo `MissionPlan`. `DroneClient` xử
   lý create/upload/start/pause/resume trong asyncio loop.
-- Mission Mode là đường đi waypoint riêng. Nó không đọc các line segments
-  trong `polygonal_spiral_trajectories.json`.
+- Mission Mode đọc waypoint GPS trong `data/waypoints.json`; với tuyến mới,
+  các điểm được lấy mẫu từ line/cung trong
+  `polygonal_spiral_trajectories.json`. `DroneClient` upload MissionPlan và
+  PX4 tự theo thứ tự Mission. Continuous mode đọc analytic segments và gửi
+  vận tốc Offboard do NCTEF tính; nó không tạo MissionPlan.
 
 ## Dữ liệu quỹ đạo và frame tọa độ
 
@@ -246,6 +254,11 @@ File: `data/waypoints.json`, schema version 2:
 - Root có `schema_version` và `routes`.
 - Mỗi route lưu `area_ids`, metadata/ranges của từng area, algorithm,
   `spacing_m`, GPS `start_position` và danh sách `waypoints` GPS.
+- Tuyến mới có `algorithm = polygonal_spiral_waypoints`; `spacing_m` là khoảng
+  cách lấy mẫu waypoint. `camera_footprint_side_m` là cạnh vùng phủ hình vuông
+  và đồng thời là `coverage_spacing_m` cùng khoảng waypoint; bo góc bằng 0.
+  Metadata cũng ghi `camera_footprint_shape = square`, `path_length_m` và
+  `start_source`. Metadata khu vực giữ số lớp offset và khoảng waypoint tương ứng.
 - Mission load lấy `routes[-1]`; settings làm việc thêm `relative_altitude_m`
   và `speed_m_s` (mặc định 20 m và 5 m/s), fly-through và yaw. Các thiết lập
   này không ghi ngược vào waypoint JSON nguồn.
@@ -256,8 +269,8 @@ File: `data/waypoints.json`, schema version 2:
 ### Search areas
 
 `data/search_areas.json` dùng schema version 1 với `areas[]`; mỗi area có
-`id`, `name`, `coordinates[]` với `lat/lon`. Polygon là nguồn hình học để
-cả Zigzag, Archimedean và Polygonal planner gọi.
+`id`, `name`, `coordinates[]` với `lat/lon`. Polygon là nguồn hình học cho
+Waypoints, Archimedean và Polygonal planner.
 
 ## MAVSDK/runtime hiện có
 
@@ -308,7 +321,7 @@ dùng Python standard library; không có lý do audit để thêm dependency.
 | Connection/telemetry | QThread + asyncio loop, MAVSDK 4.0.6, N/E/D, `VehicleState`, System ID, timestamp/stale, source label; người dùng xác nhận SITL lifecycle | Line tracking đã nối GPS A/B vào local NED và được nghiệm thu cùng Phase 7 trên SITL |
 | Basic actions | Arm/disarm/takeoff/hold/RTL/land và mission actions; Phase 2 SITL được người dùng xác nhận | REAL mode chưa được hỗ trợ; interlock SITL là xác nhận của operator |
 | Coordinate frame | `trajectory_planning.coordinate_transform`: WGS84↔local NED, ENU↔NED, planner XY↔NED và explicit origin modes; Phase 7/8 đổi GPS endpoint sang local NED từ GPS/NED telemetry hiện tại; target AGL được chốt lúc Start rồi quy đổi sang local Down; người dùng xác nhận cả hai phase trên SITL | Log N/E/D và vận tốc N/E/D cùng đơn vị NED; đối chiếu actual/desired trong workflow SITL Phase 9 |
-| Mission waypoint | Load/validate/build/upload/start qua Mission API | Giữ riêng; không dùng làm abstraction cho continuous path |
+| Mission waypoint | `data/waypoints.json` chứa điểm lấy mẫu từ cùng Polygonal Spiral; Load/validate/build/upload/start qua Mission API | PX4 Mission và NCTEF/Offboard giữ hai cơ chế điều khiển riêng để so sánh trên cùng hình học |
 | Path following | Phase 5 NCTEF offline, Phase 7 bám AB và Phase 8 bám nhiều line segment được người dùng xác nhận; code hiện thêm NCTEF trên tangent cung, cùng độ lớn V_ref trên line/cung, chặng tiếp cận, NCTEF 10 Hz, endpoint debounce 2 mẫu, turn limit 150°, progress map, Pause/Resume/Stop | Cung bo/terminal line và Phase 9 logging chờ kiểm thử SITL; không thay luật NCTEF đã nghiệm thu trên line |
 | Offboard | `drone/offboard_service.py`: prestream, setpoint kết hợp, MAVSDK output 20 Hz, watchdog, cap 5.0 m/s cho tracker, safety gates và Stop/Hold; Offboard thủ công trong `DroneClient` giữ cap 1.0 m/s | PX4 có thể áp thêm giới hạn cấu hình riêng; kiểm thử Offboard độc lập/từng hướng không được ghi nhận riêng |
 | Tracking display/log | Phase 7/8 hiển thị tracking state; Phase 9 thêm `flight_logging/flight_database.py`, `flight_logger.py`, `performance_metrics.py`, `GUI/performance_analysis_page.py` và một SQLite store | SITL cần xác nhận RUNNING update, RTH-to-land lifecycle, metrics/charts, delete riêng và history recovery; Phase 9 chưa nghiệm thu |
@@ -339,7 +352,7 @@ nhiệm rõ.
 | 6 · Offboard | MAVSDK connection/async loop có; Offboard service đã triển khai | **Tích hợp được người dùng xác nhận trong nghiệm thu Phase 7 trên SITL:** `drone/offboard_service.py`; `DroneClient` prestream/start/stop/watchdog trong loop hiện có. Setpoint kết hợp giữ Local NED Down và điều khiển N/E; giới hạn service hiện là 5.0 m/s để hỗ trợ `V_ref`, còn lệnh Offboard thủ công giới hạn 1.0 m/s; SITL/Fresh/local health/Armed/In-air gates. Không có kết quả kiểm tra standalone riêng. |
 | 7 · Một đoạn thẳng | Phase 5 NCTEF, Phase 6 Offboard, Phase 4 coordinate conversion | **Hoàn thành theo xác nhận người dùng trên PX4 SITL:** `DroneClient` chuyển A/B GPS sang local NED, chạy NCTEF feedback 10 Hz, endpoint capture/Stop và kiểm tra hướng A→B; `TrackingTestBridge` dùng chung DroneClient; `TrackingTestPage`, `UavPage`, `main_window.py` nối giao diện/setup/telemetry; `tracking_test.html`/`.js` có tab Setup/UAV, trạng thái, controls, Q/P–Q/vệt bay. Unit/mock tests không được chạy lại trong lượt triển khai; người dùng xác nhận nghiệm thu SITL, nhưng log chi tiết không được lưu. |
 | 8 · Multi-segment | Phase 7 bám một line; route Polygonal Spiral có ordered segments trong JSON và adapter Phase 4 | **Luồng gốc hoàn thành theo xác nhận người dùng trên SITL.** Code hiện có cung analytic, `terminal_transition` và tự RTL sau endpoint cuối; ghi Flight `RETURNING` đến khi landing rồi `RTH_COMPLETED`. Các thay đổi bổ sung này chờ SITL. NCTEF 10 Hz, endpoint 1.5 m trong hai mẫu, turn limit 150°. MissionPlan vẫn riêng. |
-| 9 · Flight log/metrics | Route tracking NCTEF, MAVSDK telemetry, `GPSMap` navigation và SQLite-capable Python standard library | **Đã triển khai, chờ SITL:** `flight_logging/flight_database.py` sở hữu một DB `data/flight_logs.db`; `flight_logger.py` ghi queue/batch trên thread riêng; `performance_metrics.py` tính stats tăng dần; `GUI/performance_analysis_page.py` hiển thị tab/metrics/charts/delete. `drone/drone_client.py` ghi NED position, desired/actual NED velocity, speed, CTE, segment/progress/state và xử lý lifecycle RTH/landing. `GUI/main_window.py` gắn logger vào DroneClient hiện có. README ghi workflow; không tạo CSV per flight hoặc thay NCTEF. |
+| 9 · Flight log/metrics | Route tracking NCTEF, Waypoints Mission, MAVSDK telemetry, `GPSMap` navigation và SQLite-capable Python standard library | **Đã triển khai, chờ SITL:** `flight_logging/flight_database.py` sở hữu một DB `data/flight_logs.db` có `algorithm` và migrate DB cũ; `flight_logger.py` ghi queue/batch trên thread riêng; `performance_metrics.py` tính stats tăng dần. `drone/drone_client.py` ghi mẫu NED, speed, CTE, segment/progress/state cho NCTEF và Waypoints, ghi RTL/landing và Pause/Resume/Stop. `GUI/performance_analysis_page.py` hiển thị nhãn `Flight N (Waypoints)`/`Flight N (Bám quỹ đạo)`, metrics/charts/delete; map Mission có điều khiển Waypoints. README và interface doc ghi workflow. Chờ người dùng kiểm thử SITL; không tạo CSV per flight hoặc thay NCTEF. |
 | 10 · REAL readiness | Chưa có REAL-mode interlock/checklist | **Tạo/cập nhật** checklist trong `docs/` và README; chỉ làm sau khi SITL phases đạt acceptance. Không bật REAL mặc định và không tự takeoff. |
 
 ## Xác minh Phase 0 và giới hạn

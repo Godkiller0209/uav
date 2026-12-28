@@ -90,7 +90,37 @@ area ID, gọi adapter Phase 4 để xác thực trước khi hiển thị hoặ
 Trên map chính, toàn bộ quỹ đạo tham chiếu dùng Amber `#F59E0B` nét đứt; vệt
 GPS thực tế dùng Emerald `#10B981` nét liền; marker UAV dùng Cyan `#06B6D4`
 với vòng pulse 1.8 giây. Không có overlay riêng cho segment đang bám.
-MissionPlan waypoint vẫn là luồng riêng.
+
+### Chế độ Waypoints Mission dùng cùng hình học
+
+Trên trang Bản đồ, lựa chọn **Waypoints** dùng cùng planner Polygonal Spiral
+Offset với chế độ NCTEF. Người dùng nhập cạnh `n` của vùng phủ camera hình
+vuông; planner dùng `n` làm khoảng cách giữa các lớp offset và bộ lấy mẫu dùng
+`n` làm khoảng cách waypoint tối đa dọc tuyến. Waypoints không bo góc. Bộ lấy
+mẫu biến các đoạn line analytic thành GPS waypoint; các điểm được lưu
+trong `data/waypoints.json`. Hình học nguồn được lưu cùng area trong
+`data/polygonal_spiral_trajectories.json`, nên hai chế độ có cùng tuyến tham
+chiếu. PX4 Mission API nhận danh sách waypoint rồi tự thực hiện Mission; chế
+độ continuous vẫn dùng NCTEF 10 Hz và Offboard. Để hình học góc gấp trùng
+nhau, đặt bán kính bo `R = 0` ở chế độ continuous.
+
+Khi hoàn tất Waypoints Mission, đổi sang Polygonal Spiral chỉ sau khi telemetry
+Fresh xác nhận UAV Disarmed và Landed. Việc đổi thuật toán xóa tuyến Waypoints
+và vệt GPS khỏi map, xóa route khu vực hiện tại khỏi `data/waypoints.json` và
+xóa quỹ đạo analytic của khu vực đó khỏi `data/polygonal_spiral_trajectories.json`.
+Polygon tìm kiếm và flight log vẫn được giữ. Generate lại để tạo tuyến cho chế
+độ đang chọn; nếu muốn chạy Waypoints sau đó, Generate Waypoints lại.
+
+Tab Mission đổi panel theo lựa chọn ở tab Khu vực. Waypoints cho phép cấu hình
+độ cao AGL, tốc độ, ngưỡng cảnh báo khoảng cách waypoint đầu và hành động kết
+thúc. Người dùng chỉ cần Load rồi Start; Start tự Build/Create Plan/Validate/
+Upload, hỏi xác nhận, sau đó yêu cầu PX4 Arm, cất cánh và chạy Mission qua
+`UavPage`/`DroneClient` hiện có. UAV cần ở mặt đất, telemetry Fresh và SITL
+được xác nhận. Ngưỡng cách waypoint đầu chỉ phát cảnh báo để kiểm tra tuyến,
+không tự chặn Start. Polygonal Spiral tiếp tục hiển thị điều khiển NCTEF/
+Offboard. Tọa độ và thứ tự waypoint là rời rạc, nên sai số thực tế và
+đường bay PX4 có thể khác continuous mode, nhất là khi khoảng cách lấy mẫu
+lớn hoặc ở cung bo. Phần tích hợp mới chưa có kết quả nghiệm thu SITL.
 
 `DroneClient.start_route_tracking()` nhận GPS endpoints theo thứ tự đã kiểm tra,
 chiếu mỗi endpoint sang Local NED bằng GPS UAV và local position mới nhất lúc
@@ -141,13 +171,19 @@ và `circular_arc` chưa được nghiệm thu.
 
 ## Flight logging và Performance Analysis · Phase 9
 
-Mỗi lần bắt đầu bám Polygonal Spiral hợp lệ trên trang Bản đồ tạo một Flight ID
-mới trong `data/flight_logs.db`. SQLite chứa bảng `flights` (summary/status),
-`flight_samples` (mẫu theo timestamp UTC và elapsed time) và `flight_events`
-(Start, Pause/Resume, RTL và kết thúc). Samples giữ vị trí Local NED, desired
-và actual velocity NED, độ lớn speed, signed cross-track, segment, progress,
-controller state và mission state. Desired lấy từ output NCTEF; actual lấy từ
-PX4 telemetry. Chặng tiếp cận có `segment_index=NULL`, vì không thuộc các
+Mỗi lần bám Polygonal Spiral hoặc Waypoints Mission được bắt đầu hợp lệ trên
+trang Bản đồ tạo một Flight ID mới trong `data/flight_logs.db`. Bảng `flights`
+có `algorithm` để phân biệt `trajectory_tracking` và `waypoints`; khi mở DB cũ,
+ứng dụng tự thêm cột này và gán các flight cũ thành `trajectory_tracking`.
+SQLite còn có `flight_samples` (timestamp UTC/elapsed time) và `flight_events`
+(Start, Pause/Resume, RTL và kết thúc).
+
+Samples chung lưu vị trí Local NED, vận tốc đặt/thực tế, speed, cross-track,
+segment, progress, controller state và mission state. NCTEF lấy desired values
+từ output controller; Waypoints lấy tốc độ đặt từ Mission config, còn actual
+values đến từ PX4 telemetry. Với Waypoints, cross-track là khoảng cách có dấu
+tới đoạn tuyến hiện do PX4 thực hiện, waypoint hiện tại là `segment_index`.
+Chặng tiếp cận continuous route có `segment_index=NULL`, vì không thuộc các
 segment đã lưu trong route.
 
 `FlightLogger` nhận lệnh qua queue và ghi SQLite trên thread riêng, gom mẫu
@@ -163,19 +199,23 @@ transitions chỉ đếm thay đổi giữa các segment route; duration lấy e
 đến khi flight kết thúc. Time within tolerance dùng tỷ lệ khoảng thời gian có
 CTE hợp lệ nằm trong ±1.5 m. Nếu chưa có đủ mẫu, card hiển thị `N/A`.
 
-Trang `GUI/performance_analysis_page.py` có tab riêng từng Flight, metric cards,
-biểu đồ desired/actual speed và CTE với e=0/±1.5 m, tooltip, zoom và xóa Flight
-đã kết thúc. Xóa dùng SQLite foreign-key cascade cho đúng Flight, samples và
-events; Flight RUNNING/PAUSED/RETURNING bị chặn xóa. Khi app khởi động lại, các
+Trang `GUI/performance_analysis_page.py` có tab riêng từng Flight với nhãn
+`Flight N (Waypoints)` hoặc `Flight N (Bám quỹ đạo)`, metric cards, biểu đồ
+desired/actual speed và CTE với e=0/±1.5 m, tooltip, zoom và xóa Flight đã kết
+thúc. Với Waypoints, tên biểu đồ CTE ghi rõ sai lệch đo tới đoạn waypoint hiện
+tại. Xóa dùng SQLite foreign-key cascade cho đúng Flight, samples và events;
+Flight RUNNING/PAUSED/RETURNING/LANDING bị chặn xóa. Khi app khởi động lại, các
 record còn active được chuyển `INTERRUPTED` vì không thể khẳng định trạng thái
 landing sau khi process đã dừng.
 
 Khi operator yêu cầu RTL hoặc PX4 telemetry báo mode Return, flight chuyển
 `RETURNING` và log tiếp tục nhận actual NED telemetry đến khi `in_air=False`;
 chỉ khi đó mới kết thúc `RTH_COMPLETED`. Mất kết nối trước xác nhận landing
-kết thúc `INTERRUPTED`, không được xem như RTH thành công. Pause giữ flight ở
-`PAUSED`; Stop/Hold kết thúc `STOPPED`; hoàn tất toàn tuyến yêu cầu RTL và kết
-thúc `RTH_COMPLETED` khi telemetry xác nhận hạ cánh.
+kết thúc flight với trạng thái `INTERRUPTED`, không được xem như RTH thành công.
+Pause giữ flight ở
+`PAUSED`; Resume trả lại `RUNNING`; Stop Waypoints gọi Mission Pause rồi PX4
+Hold và kết thúc `STOPPED`. Hoàn tất Waypoints bằng RTL ghi trạng thái
+`RETURNING` đến khi telemetry xác nhận hạ cánh rồi kết thúc `RTH_COMPLETED`.
 
 **Tình trạng Phase 9:** source đã triển khai nhưng chưa có GUI/SITL acceptance
 run. Dùng workflow ở README để xác nhận cập nhật live, RTH đến landing, tách

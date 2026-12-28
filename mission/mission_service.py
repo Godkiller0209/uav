@@ -450,7 +450,7 @@ def _check_transit_segments(mission_definition, search_areas):
         if exits_polygon:
             warnings.append(
                 f"Đoạn nối Waypoint {index + 1} → Waypoint {index + 2} có thể "
-                f"đi ngoài polygon {area_name}; thuật toán Zigzag không bị thay đổi."
+                f"đi ngoài polygon {area_name}; danh sách waypoint nguồn không bị thay đổi."
             )
     return warnings
 
