@@ -203,19 +203,25 @@ class MapMissionBridge(QObject):
         except (OSError, TypeError, ValueError, KeyError) as error:
             return json.dumps({"is_valid": False, "error": str(error)})
 
-    @pyqtSlot(str, float, float, result=str)
+    @pyqtSlot(str, float, float, float, result=str)
     def request_start_route(self, area_id, reference_speed_m_s,
-                            cross_track_gain_per_m):
+                            cross_track_gain_per_m, target_altitude_agl_m):
         if self._drone_client is None:
             return "Trang UAV chưa khởi tạo MAVSDK DroneClient."
         try:
             speed = float(reference_speed_m_s)
             gain = float(cross_track_gain_per_m)
+            target_altitude = float(target_altitude_agl_m)
             if (not math.isfinite(speed)
                     or not 0.0 < speed <= MAX_HORIZONTAL_SPEED_M_S):
                 raise ValueError("V_ref phải lớn hơn 0 và không quá 5.0 m/s.")
             if not math.isfinite(gain) or gain < 0.0:
                 raise ValueError("k_e phải là số hữu hạn không âm.")
+            if (not math.isfinite(target_altitude)
+                    or not 1.0 <= target_altitude <= 100.0):
+                raise ValueError(
+                    "Độ cao bám quỹ đạo phải nằm trong khoảng 1–100 m AGL."
+                )
             trajectory, adapted = self._load_adapted_route(area_id)
             if (not adapted.segments
                     or adapted.segments[-1].kind != "terminal_transition"):
@@ -256,7 +262,7 @@ class MapMissionBridge(QObject):
             json.dumps(route_segments, allow_nan=False),
             speed,
             gain,
-            self._takeoff_altitude_m,
+            target_altitude,
         )
         return (
             f"Đã gửi yêu cầu bám {len(route_segments)} đoạn của "

@@ -86,7 +86,7 @@ Gazebo Sim hiện đại lấy vị trí địa lý từ `<spherical_coordinates
 
 **Đã triển khai trong code:** `trajectory_planning/trajectory_adapter.py` kiểm tra schema, frame/origin, GPS↔local XY, equations bậc nhất, thứ tự/độ dài/tangent/continuity và tạo `PathSegment` ngang NED trong bộ nhớ. `polygonal_spiral_store.load_area_trajectory()` đọc record theo area ID. `MapBridge` kiểm tra trước khi lưu và nạp; bản đồ nạp tuyến đã lưu khi chọn area, hiển thị đường quét màu đỏ và transition màu xanh. JSON nguồn cùng `uav_relative_geometry.equation` không bị đổi. Unit tests adapter/store/bridge đã được thêm.
 
-**Giới hạn có chủ ý:** PathSegment Phase 4 chỉ chứa hình học ngang. Down bằng 0 trong các vector displacement để biểu diễn đường ngang, không phải cao độ tuyệt đối. Khi tích hợp bám tuyến 3D ở phase sau, độ cao mục tiêu lấy từ ô `Độ cao Takeoff` trên trang UAV; Phase 4 không ghi độ cao vào JSON và không gửi tuyến qua MissionPlan/MAVSDK/Offboard.
+**Giới hạn có chủ ý:** PathSegment Phase 4 chỉ chứa hình học ngang. Down bằng 0 trong các vector displacement để biểu diễn đường ngang, không phải cao độ tuyệt đối. Phase 4 không ghi độ cao vào JSON và không gửi tuyến qua MissionPlan/MAVSDK/Offboard. Tích hợp bám tuyến 3D hiện dùng ô `Độ cao bám quỹ đạo AGL` riêng trong tab Mission.
 
 **Người dùng đã kiểm tra GUI và xác nhận Phase 4 ổn.** Các thao tác nghiệm thu thuộc phase này là tạo/xem tuyến Polygonal Spiral, kiểm tra equation và nạp lại tuyến theo area. Không cần Gazebo và không gửi tuyến lên PX4.
 
@@ -98,7 +98,7 @@ Gazebo Sim hiện đại lấy vị trí địa lý từ `<spherical_coordinates
 
 **Đã triển khai:** package Python độc lập `trajectory_tracking/` với models, hình học đường thẳng, controller NCTEF và service; trang **Bản đồ + Test thuật toán** nhận P/A/B từ map, gọi service qua bridge rồi vẽ kết quả. Controller dùng Local NED ngang (North/East), project lên đường thẳng vô hạn, từ chối đường zero-length và input không hợp lệ; không phụ thuộc Qt/MAVSDK. Công thức: `n=(-t_E,t_N)`, `e_ct=(P-A)·n`, `chi_path=atan2(t_E,t_N)`, `delta_chi=-atan(k_e·e_ct)`, `chi_d=wrap_pi(chi_path+delta_chi)`, `v_N=V_ref·cos(chi_d)`, `v_E=V_ref·sin(chi_d)`, `v_D=0`. Kiểm tra tổng vector tiếp tuyến/pháp tuyến bằng vận tốc mong muốn và tốc độ bằng `V_ref`.
 
-**Phạm vi hiện tại:** một đường tham chiếu và một lần tính controller. Chưa nối `PathSegment` polygonal nhiều đoạn, chưa có progress, giả lập chuyển động theo thời gian, feedback telemetry, Offboard hoặc lệnh bay. `v_D=0` là đầu ra NCTEF 2D; quy tắc độ cao Takeoff AGL được giữ cho phase tích hợp điều khiển dọc 3D sau này.
+**Phạm vi hiện tại:** một đường tham chiếu và một lần tính controller. Chưa nối `PathSegment` polygonal nhiều đoạn, chưa có progress, giả lập chuyển động theo thời gian, feedback telemetry, Offboard hoặc lệnh bay. `v_D=0` là đầu ra NCTEF 2D; ở luồng bay tích hợp, độ cao dọc được đặt riêng qua Mission.
 
 **Bạn kiểm thử:** mở GUI, chọn **Test NCTEF**, dùng **Load Example** hoặc chọn O/P/A/B, bấm **Run Algorithm**. Xác nhận bảng có Q, t/n, V_t·t, V_n·n, V_d theo `(x,y)=(East,North)` và góc hiệu chỉnh theo độ. Trên bản đồ chỉ có AB đỏ nét đứt, t xanh dương và n xanh lá đặt tại Q, V_d tím đặt tại UAV; không có mũi tên cho V_t/V_n. Đổi O để xác nhận Q đổi theo gốc nhưng vector components giữ nguyên. Xác nhận `|V_d|=V_ref`; tỷ lệ vẽ chỉ đổi chiều dài mũi tên. Kiểm tra A=B báo lỗi và đổi `V_ref`/`k_e` xóa kết quả cũ. Không cần Gazebo/PX4; không Arm/Takeoff.
 
@@ -164,7 +164,7 @@ UAV thật.
 
 **Đã triển khai:** lưu flight, telemetry samples và events trong SQLite `data/flight_logs.db`. Writer ghi theo batch trên thread riêng. Bảng `flights` có cột `algorithm`; database cũ được migrate khi mở ứng dụng và các flight cũ mặc định là `trajectory_tracking`. Trang Phân tích gắn nhãn `Flight N (Waypoints)` hoặc `Flight N (Bám quỹ đạo)` và dùng cùng cơ chế xem/xóa, metrics, biểu đồ cho hai kiểu bay.
 
-Waypoints Mission ghi GPS-projected cross-track error tới leg PX4 đang chạy, chỉ số waypoint, tiến độ, tốc độ Mission đặt và tốc độ thực tế từ telemetry. Pause/Resume dùng Mission API; Stop yêu cầu PX4 Pause rồi Hold và kết thúc flight log với `STOPPED`. RTL/land sau khi hoàn tất Mission tiếp tục được ghi cho tới khi telemetry xác nhận hạ cánh. Các nút điều khiển chỉ mở khi telemetry Fresh và xác nhận SITL còn hiệu lực.
+Waypoints Mission ghi GPS-projected cross-track error tới leg PX4 đang chạy, chỉ số waypoint, tiến độ, tốc độ Mission đặt (mặc định 2.5 m/s) và tốc độ thực tế từ telemetry. Panel Polygonal Spiral có độ cao nhiệm vụ AGL riêng, độc lập với độ cao Takeoff thủ công; V_ref mặc định 2.5 m/s. Thẻ Mission hiển thị target altitude theo thuật toán được chọn. Pause/Resume dùng Mission API; Stop yêu cầu PX4 Pause rồi Hold và kết thúc flight log với `STOPPED`. RTL/land sau khi hoàn tất Mission tiếp tục được ghi cho tới khi telemetry xác nhận hạ cánh. Các nút điều khiển chỉ mở khi telemetry Fresh và xác nhận SITL còn hiệu lực.
 
 **Bạn kiểm thử:** trên SITL, chạy một lượt Waypoints; xác nhận trang Phân tích có tab `Flight N (Waypoints)`, số liệu/biểu đồ cập nhật và trạng thái kết thúc đúng. Khi đang bay, thử Pause rồi Resume và kiểm tra trạng thái cùng vận tốc; thử Stop · Hold trên lượt riêng và xác nhận Mission dừng, PX4 giữ vị trí, flight thành `STOPPED`. Sau đó chạy một lượt bám quỹ đạo và xác nhận tab `Flight N (Bám quỹ đạo)` vẫn hoạt động. Xóa riêng từng flight rồi mở lại GUI để xác nhận lịch sử còn lại được giữ. Không thử UAV thật.
 
@@ -180,7 +180,7 @@ Waypoints Mission ghi GPS-projected cross-track error tới leg PX4 đang chạy
 
 **Đã làm:** tạo `trajectory_planning/trajectory_adapter.py` với `PathSegment` và validator cho Polygonal Spiral; thêm `load_area_trajectory()` vào store hiện có; `MapBridge` kiểm tra trước khi lưu và nạp tuyến theo area ID; bản đồ tự nạp tuyến đã lưu khi chọn area và tô đường quét đỏ/đường transition xanh. Equation `y=m*x+b`/`x=c` tiếp tục nằm trong `uav_relative_geometry.equation` của JSON hiện tại. Không sửa planner, không đổi đường dẫn store, không thêm Phase 5 controller hay lệnh bay.
 
-**Frame:** adapter kiểm tra GPS/local XY/UAV-relative, thứ tự, độ dài, tangent, equation và continuity. Đổi `X=East, Y=North` thành NED ngang `North=Y, East=X`; Down=0 biểu thị offset ngang, không phải độ cao UAV. JSON không lưu độ cao; khi thêm điều khiển dọc 3D, target AGL lấy từ `UavPage.takeoff_altitude` và đổi sang NED theo origin dọc đã chọn.
+**Frame:** adapter kiểm tra GPS/local XY/UAV-relative, thứ tự, độ dài, tangent, equation và continuity. Đổi `X=East, Y=North` thành NED ngang `North=Y, East=X`; Down=0 biểu thị offset ngang, không phải độ cao UAV. JSON không lưu độ cao; luồng bám 3D lấy target AGL từ cấu hình nhiệm vụ trên Mission và đổi sang NED theo origin dọc đã chọn.
 
 **Kiểm tra tự động:** `.venv/bin/python -m unittest discover -s tests -v` đạt 62 tests, gồm adapter hợp lệ/lỗi, sai area, equation hỏng, dữ liệu không hữu hạn, tuyến đứt, store load đúng area và bridge nạp tuyến. `git diff --check` đạt. Node.js không có trong môi trường nên chưa chạy JS parser. Người dùng sau đó xác nhận đã kiểm tra GUI và Phase 4 ổn.
 
@@ -191,7 +191,7 @@ Waypoints Mission ghi GPS-projected cross-track error tới leg PX4 đang chạy
 ## Quy ước dữ liệu cần giữ
 
 - GPS là latitude/longitude theo độ; mọi altitude phải ghi rõ loại tham chiếu. Local NED dùng mét: North/East/Down; Down dương hướng xuống, Up = -Down.
-- Độ cao mục tiêu khi bám Polygonal Spiral lấy từ ô `Độ cao Takeoff` trên trang UAV, đơn vị mét trên mặt đất; dùng cùng giá trị đã cấu hình để Takeoff. Đây không phải elevation của world hay altitude AMSL. Dùng `relative_altitude_m` làm phản hồi độ cao; khi đổi sang NED phải tính theo vertical origin và nhớ Down dương hướng xuống.
+- Độ cao mục tiêu khi bám Polygonal Spiral lấy từ ô `Độ cao bám quỹ đạo AGL` trong tab Mission; giá trị này độc lập với ô `Độ cao Takeoff` trên trang UAV, vốn dành cho Takeoff thủ công. Cả hai là độ cao trên mặt đất, không phải elevation của world hay altitude AMSL. Dùng `relative_altitude_m` làm phản hồi độ cao; khi đổi sang NED phải tính theo vertical origin và nhớ Down dương hướng xuống.
 - Không coi X của Spiral là North: planner hiện dùng X=East, Y=North. Đổi sang NED phải hoán đổi đúng thành phần ngang; không suy ra Down khi chưa có altitude reference/target.
 - Code hiện lưu Polygonal Spiral trong data/polygonal_spiral_trajectories.json; Archimedean trong data/trajectories.json; waypoint Mission lấy mẫu trong data/waypoints.json. Chi tiết schema nằm trong docs/architecture_uav_control.md.
 - Polygonal Spiral nhận polygon lồi, lưu line cùng tùy chọn circular fillet và terminal transition; Entry từ vị trí UAV là segment runtime, Return không thuộc planner tuyến tìm kiếm. Không thay thuật toán nền khi chỉ làm adapter/controller.

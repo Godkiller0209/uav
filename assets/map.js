@@ -404,7 +404,9 @@ function updateMissionControls() {
         missionRouteData && missionRouteData.is_valid
         && missionRouteData.has_center_terminal === true
     );
-    const inputs = ['mission-v-ref', 'mission-k-e'];
+    const inputs = [
+        'mission-tracking-altitude', 'mission-v-ref', 'mission-k-e'
+    ];
     inputs.forEach(id => { document.getElementById(id).disabled = routeLocked; });
     document.getElementById('mission-start-tracking').disabled =
         !(ready && routeReady && !fault && !routeLocked);
@@ -412,6 +414,7 @@ function updateMissionControls() {
     document.getElementById('mission-resume-tracking').disabled = !(state === 'PAUSED' && ready);
     document.getElementById('mission-stop-tracking').disabled =
         !['ACTIVE', 'PAUSED', 'STARTING', 'FAULT'].includes(state);
+    updateMissionTaskAltitudeDisplay();
 }
 
 function switchMapPanel(tab) {
@@ -433,6 +436,7 @@ function updateMissionRouteMode() {
     document.getElementById('mission-route-nctef').hidden = !isPolygonal;
     document.getElementById('mission-route-unavailable').hidden =
         isWaypoints || isPolygonal;
+    updateMissionTaskAltitudeDisplay();
     if (isWaypoints && missionBridge) {
         missionBridge.get_waypoint_workflow_state(stateJson => {
             try {
@@ -443,6 +447,17 @@ function updateMissionRouteMode() {
             }
         });
     }
+}
+
+function updateMissionTaskAltitudeDisplay() {
+    const isWaypoints =
+        document.getElementById('trajectory-algorithm').value === 'waypoints';
+    const inputId = isWaypoints
+        ? 'waypoint-mission-altitude'
+        : 'mission-tracking-altitude';
+    const altitude = Number(document.getElementById(inputId).value);
+    document.getElementById('mission-task-altitude').textContent =
+        Number.isFinite(altitude) ? `${altitude.toFixed(1)} m AGL` : '—';
 }
 
 function renderWaypointMissionWorkflow(state) {
@@ -1639,8 +1654,19 @@ document.getElementById('mission-start-tracking').addEventListener('click', () =
             || !missionRouteData || !missionRouteData.is_valid) return;
     const speed = Number(document.getElementById('mission-v-ref').value);
     const gain = Number(document.getElementById('mission-k-e').value);
+    const targetAltitude = Number(
+        document.getElementById('mission-tracking-altitude').value
+    );
+    if (!Number.isFinite(targetAltitude)
+            || targetAltitude < 1 || targetAltitude > 100) {
+        setMissionReadinessMessage(
+            'Độ cao bám quỹ đạo phải nằm trong khoảng 1–100 m AGL.', 'warning'
+        );
+        return;
+    }
     missionTrackedRouteData = missionRouteData;
-    missionBridge.request_start_route(selectedAreaId, speed, gain, response => {
+    missionBridge.request_start_route(
+        selectedAreaId, speed, gain, targetAltitude, response => {
         const message = String(response || 'Không nhận được phản hồi từ bridge Mission.');
         if (!message.startsWith('Đã gửi yêu cầu bám')) {
             missionTrackedRouteData = null;
@@ -1648,7 +1674,8 @@ document.getElementById('mission-start-tracking').addEventListener('click', () =
         } else {
             setMissionReadinessMessage('', 'info');
         }
-    });
+        }
+    );
 });
 
 document.getElementById('mission-pause-tracking').addEventListener('click', () => {
@@ -1806,10 +1833,9 @@ new QWebChannel(qt.webChannelTransport, channel => {
         }
     });
     missionBridge.takeoff_altitude_changed.connect(altitude => {
-        document.getElementById('mission-takeoff-target').textContent =
-            `${Number(altitude).toFixed(1)} m AGL`;
         if (!waypointAltitudeManuallySet) {
             setNumericInput('waypoint-mission-altitude', Number(altitude));
+            updateMissionTaskAltitudeDisplay();
         }
     });
     missionBridge.connection_changed.connect((connected, message) => {
@@ -1836,7 +1862,13 @@ new QWebChannel(qt.webChannelTransport, channel => {
         document.getElementById('waypoint-mission-status').textContent = message;
     });
     document.getElementById('waypoint-mission-altitude').addEventListener(
-        'input', () => { waypointAltitudeManuallySet = true; }
+        'input', () => {
+            waypointAltitudeManuallySet = true;
+            updateMissionTaskAltitudeDisplay();
+        }
+    );
+    document.getElementById('mission-tracking-altitude').addEventListener(
+        'input', updateMissionTaskAltitudeDisplay
     );
     [
         ['waypoint-load', 'load'],
@@ -1900,8 +1932,10 @@ new QWebChannel(qt.webChannelTransport, channel => {
         }
     });
     missionBridge.get_takeoff_altitude(altitude => {
-        document.getElementById('mission-takeoff-target').textContent =
-            `${Number(altitude).toFixed(1)} m AGL`;
+        if (!waypointAltitudeManuallySet) {
+            setNumericInput('waypoint-mission-altitude', Number(altitude));
+        }
+        updateMissionTaskAltitudeDisplay();
     });
     updateMissionRouteMode();
     switchMapPanel('area');

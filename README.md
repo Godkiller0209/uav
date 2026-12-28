@@ -246,8 +246,11 @@ Start Mission; Start tự Build actions, tạo MissionPlan, Validate và Upload
 trước khi hiện xác nhận chạy. Sau xác nhận, PX4 tự Arm, cất cánh và chạy
 Mission; UAV phải đang Landed, telemetry Fresh và SITL đã xác nhận. Ngưỡng
 khoảng cách waypoint đầu chỉ tạo cảnh báo để người vận hành kiểm tra, không
-chặn Start. Chế độ này không dùng NCTEF/Offboard. Polygonal Spiral giữ panel
-bám NCTEF hiện tại.
+chặn Start. Tốc độ waypoint mặc định là 2.5 m/s. Chế độ này không dùng
+NCTEF/Offboard. Polygonal Spiral có ô độ cao bám quỹ đạo AGL riêng và V_ref
+mặc định 2.5 m/s. Ô này không thay đổi độ cao Takeoff thủ công trên trang UAV.
+Thẻ **Độ cao thực hiện nhiệm vụ** phía trên hiển thị độ cao mục tiêu của thuật
+toán đang chọn; độ cao thực tế vẫn nằm ở Telemetry **Độ cao tương đối**.
 
 Sau khi Waypoints Mission kết thúc, chỉ đổi thuật toán khi telemetry Fresh
 xác nhận UAV **Disarmed · Landed**. Chọn **Xoắn ốc đa giác offset** sẽ xóa
@@ -371,8 +374,9 @@ theo từng lượt không được lưu trong repository.
    cũ vẫn xem trước được nhưng Start sẽ yêu cầu tạo lại.
    Kết nối PX4 SITL, đợi telemetry Fresh/local position OK rồi bật xác nhận SITL.
    Nếu PX4 báo lỗi preflight hoặc failsafe, không Arm/Takeoff.
-3. Arm và Takeoff thủ công từ tab Mission hoặc trang UAV. Độ cao mục tiêu bám
-   được lấy từ ô **Takeoff** trên trang UAV và chốt khi bắt đầu lượt.
+3. Arm và Takeoff thủ công từ tab Mission hoặc trang UAV; ô **Takeoff** chỉ
+   đặt độ cao cho lệnh cất cánh thủ công. Trước khi bám, đặt riêng **Độ cao bám
+   quỹ đạo AGL** trong panel Mission; giá trị này được chốt khi bắt đầu lượt.
 4. Đặt `V_ref` thấp, khoảng 0.3–0.5 m/s cho lần chạy đầu, rồi nhấn
    **Bắt đầu bám quỹ đạo**. UAV đi từ vị trí hiện tại tới đầu tuyến nếu cần,
    sau đó bám lần lượt các segment đã lưu. Chặng tiếp cận chỉ tồn tại trong

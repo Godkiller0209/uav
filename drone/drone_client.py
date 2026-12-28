@@ -1174,7 +1174,7 @@ class DroneClient(QThread):
             speed = _finite_command("V_ref", reference_speed_m_s)
             gain = _finite_command("k_e", cross_track_gain_per_m)
             target_altitude = _finite_command(
-                "Độ cao Takeoff", target_altitude_agl_m
+                "Độ cao thực hiện nhiệm vụ", target_altitude_agl_m
             )
             if not 0.0 < speed <= MAX_HORIZONTAL_SPEED_M_S:
                 raise ValueError(
@@ -1271,7 +1271,7 @@ class DroneClient(QThread):
             speed = _finite_command("V_ref", reference_speed_m_s)
             gain = _finite_command("k_e", cross_track_gain_per_m)
             target_altitude = _finite_command(
-                "Độ cao Takeoff", target_altitude_agl_m
+                "Độ cao thực hiện nhiệm vụ", target_altitude_agl_m
             )
             if not 0.0 < speed <= MAX_HORIZONTAL_SPEED_M_S:
                 raise ValueError(
@@ -1502,7 +1502,8 @@ class DroneClient(QThread):
                 + (f" sau chặng tiếp cận {approach_length:.1f} m"
                    if approach_length > 0.0 else "")
                 + f", tổng dài {total_tracking_length:.1f} m; "
-                f"V_ref={speed:.2f} m/s, cao độ mục tiêu {target_altitude:.1f} m AGL."
+                f"V_ref={speed:.2f} m/s, độ cao thực hiện nhiệm vụ "
+                f"{target_altitude:.1f} m AGL."
             )
 
         await self._run_operation("Line tracking Start", start)

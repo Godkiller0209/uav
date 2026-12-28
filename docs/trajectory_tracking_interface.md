@@ -156,8 +156,12 @@ yêu cầu PX4 RTL về Home. Flight chuyển `RETURNING` và tiếp tục ghi t
 dừng bám và giữ vị trí. Tuyến được sinh trước thay đổi hình học vẫn xem trước
 được nhưng cần tạo lại ở tab Khu vực trước khi Start.
 
-Độ cao mục tiêu vẫn lấy đúng giá trị `UavPage.takeoff_altitude` (AGL), được chốt
-khi Start. `V_ref` tối đa là 5.0 m/s; Offboard thủ công vẫn giới hạn 1.0 m/s.
+Độ cao mục tiêu bám quỹ đạo lấy từ ô **Độ cao bám quỹ đạo AGL** trong tab
+Mission, được chốt khi Start; giá trị độc lập với `UavPage.takeoff_altitude`,
+là ô độ cao dành cho Takeoff thủ công. `V_ref` mặc định 2.5 m/s và tối đa là
+5.0 m/s; Offboard thủ công vẫn giới hạn 1.0 m/s. Thẻ **Độ cao thực hiện nhiệm
+vụ** hiển thị target của thuật toán đang chọn; telemetry **Độ cao tương đối**
+hiển thị số đo hiện tại.
 PX4 có thể áp giới hạn vận tốc cấu hình riêng. Các safety gates Phase 6/7 giữ nguyên;
 không tự Arm/Takeoff, không bay khi Mission API đang chạy, và chỉ mở Offboard
 sau khi operator xác nhận PX4 SITL. Giao diện chính dùng lại `UavPage` và một
@@ -230,9 +234,10 @@ ngang với North=Y, East=X. Down bằng 0 ở đây chỉ biểu diễn offset 
 dùng GPS endpoint nguồn từ từng segment, rồi đổi sang local NED telemetry của
 phiên bay hiện tại trước khi điều khiển.
 
-Độ cao mục tiêu vẫn lấy đúng giá trị `UavPage.takeoff_altitude` (AGL), không
-thêm ô cấu hình riêng và không dùng elevation/AMSL của Gazebo làm độ cao
-Takeoff. MAVSDK Local NED có Down dương hướng xuống; Phase 7 đổi mục tiêu AGL
+Độ cao mục tiêu lấy từ ô **Độ cao bám quỹ đạo AGL** riêng trên Mission, không
+dùng ô `UavPage.takeoff_altitude` dành cho Takeoff thủ công và không dùng
+elevation/AMSL của Gazebo làm độ cao nhiệm vụ. MAVSDK Local NED có Down dương
+hướng xuống; Phase 7 đổi mục tiêu AGL
 sang local Down theo `Down_target = current_down + current_relative_altitude
 - target_altitude_agl`. Feedback độ cao thực tế lấy từ `relative_altitude_m`.
 NCTEF Phase 5 đặt `v_D=0` và không điều khiển độ cao. Phase 7 giữ độ cao bằng
