@@ -283,6 +283,7 @@ class UavPage(QWidget):
             ("Flight mode", "—"),
             ("GPS", "—"),
             ("Heading", "—"),
+            ("Preflight PX4", "Chưa xác nhận"),
             ("PX4 status gần nhất", "—"),
         )
         for index, (name, initial_value) in enumerate(fields):
@@ -851,6 +852,11 @@ class UavPage(QWidget):
         severity = snapshot.get("px4_status_severity")
         text = snapshot.get("px4_status_text")
         status_text = f"{severity}: {text}" if text else "—"
+        preflight = snapshot.get("px4_preflight_ok")
+        self.telemetry_labels["Preflight PX4"].setText(
+            "Đạt ở chế độ hiện tại" if preflight is True else
+            "Chưa đạt ở chế độ hiện tại" if preflight is False else "Chưa xác nhận"
+        )
         self.telemetry_labels["PX4 status gần nhất"].setText(status_text)
 
     @staticmethod

@@ -122,13 +122,11 @@ class FleetVehicleCard(QWidget):
                 f"background: transparent; color: {color}; font-weight: 700;"
             )
 
-        # Give PX4 faults priority on the card. The detail panel shows every reason.
+        # The detail panel shows all readiness reasons.
         warning = ""
-        if any(issue.startswith("PX4 ") for issue in issues):
-            warning = snapshot.get("px4_status_text") or "Lỗi PX4"
-        elif issues and (snapshot.get("connected") is True
+        if issues and (snapshot.get("connected") is True
                          or snapshot.get("connection_status") in {"ERROR", "IDENTITY_MISMATCH"}):
-            warning = issues[0]
+            warning = next((issue for issue in issues if issue.startswith("PX4 ")), issues[0])
         if self._warning_text != warning:
             self._warning_text = warning
             self._update_warning()

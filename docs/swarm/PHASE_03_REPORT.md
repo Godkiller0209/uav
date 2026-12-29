@@ -20,8 +20,9 @@ gửi MissionPlan, không Start Mission và không gửi lệnh Offboard.
   liền kề; từng cạnh gốc chỉ thuộc một nhóm. ID, tọa độ và thứ tự điểm được
   giữ nguyên. Đoạn tìm kiếm không tính khoảng tiếp cận hay RTL.
 - Mỗi UAV Waypoints đủ điều kiện phải kết nối, telemetry Fresh, System ID khớp,
-  có GPS hợp lệ, Global/Local/Home health đều OK và không có PX4 severity mức
-  ERROR trở lên. Sau khi chia, duyệt các hoán vị UAV–nhóm để giảm nhỏ nhất tổng
+  có GPS hợp lệ, Global/Local/Home health đều OK và preflight PX4 hiện tại đạt.
+  Trạng thái preflight lấy từ SYS_STATUS của đúng UAV, hết hạn sau 5 giây.
+  Cảnh báo gần nhất vẫn hiện ở mục telemetry và nhật ký. Sau khi chia, duyệt các hoán vị UAV–nhóm để giảm nhỏ nhất tổng
   khoảng cách từ GPS hiện tại đến waypoint đầu nhóm. Khi hòa, ưu tiên UAV ID
   theo thứ tự từ điển và nhóm theo thứ tự tuyến. Preview hiển thị riêng chiều
   dài tìm kiếm và khoảng cách tiếp cận.

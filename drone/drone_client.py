@@ -36,6 +36,9 @@ from trajectory_tracking.services.tracking_service import TrackingService
 DEFAULT_CONNECTION_URI = "udpin://0.0.0.0:14540"
 SYSTEM_DISCOVERY_TIMEOUT_S = 15.0
 TELEMETRY_STALE_TIMEOUT_S = 5.0
+PX4_PREFLIGHT_TIMEOUT_S = 5.0
+MAV_SYS_STATUS_PREARM_CHECK = 1 << 28
+MAV_COMP_ID_AUTOPILOT1 = 1
 REQUIRED_MAVSDK_VERSION = "4.0.6"
 MAX_MANUAL_TAKEOFF_ALTITUDE_M = 100.0
 MAX_MANUAL_OFFBOARD_SPEED_M_S = 1.0
@@ -91,6 +94,7 @@ class DroneClient(QThread):
         self._operation_busy = False
         self._latest = {"connected": False}
         self._last_navigation_at = None
+        self._last_preflight_at = None
         self._last_navigation_timestamp_utc = None
         self._disconnect_reported = False
         self._control_state_lock = Lock()
@@ -433,6 +437,7 @@ class DroneClient(QThread):
             self._last_mission_progress = None
             self._connected_at_monotonic = time.monotonic()
             self._last_navigation_at = None
+            self._last_preflight_at = None
             self._last_navigation_timestamp_utc = None
             self._latest = {
                 "connected": True,
@@ -452,6 +457,7 @@ class DroneClient(QThread):
             self._start_background_task(self._monitor_telemetry())
             self._start_background_task(self._monitor_connection())
             self._start_background_task(self._monitor_status_text())
+            self._start_background_task(self._monitor_preflight(drone, system_id))
             self._start_background_task(self._monitor_mission_progress())
         except Exception as error:
             self.connection_changed.emit(False, f"Kết nối thất bại: {error}")
@@ -695,6 +701,7 @@ class DroneClient(QThread):
         values.update({
             "connected": self._connected,
             "source_type": source_type,
+            "px4_preflight_ok": self._current_preflight(now),
             "timestamp_utc": self._last_navigation_timestamp_utc,
             "telemetry_age_s": age,
             "telemetry_stale": (
@@ -759,6 +766,50 @@ class DroneClient(QThread):
         if hasattr(value, "__await__"):
             return await value
         return value
+
+    async def _monitor_preflight(self, drone, system_id):
+        if system_id is None:
+            return
+        try:
+            from mavsdk.asyncio.plugins.mavlink_direct import MavlinkDirectAsync
+
+            direct = MavlinkDirectAsync(drone)
+            async for message in direct.subscribe_message("SYS_STATUS"):
+                if self._drone is not drone or not self._connected:
+                    break
+                self._apply_preflight_message(message, system_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if self._connected:
+                self.log_message.emit(
+                    f"{self.vehicle_label}: Không đọc được trạng thái preflight PX4: {error}"
+                )
+
+    def _apply_preflight_message(self, message, system_id):
+        if (message.system_id != system_id
+                or message.component_id != MAV_COMP_ID_AUTOPILOT1):
+            return
+        try:
+            flags = json.loads(message.fields_json)["onboard_control_sensors_health"]
+        except (KeyError, TypeError, json.JSONDecodeError):
+            return
+        if type(flags) is not int or not 0 <= flags <= 0xffffffff:
+            return
+
+        now = time.monotonic()
+        previous = self._current_preflight(now)
+        passed = bool(flags & MAV_SYS_STATUS_PREARM_CHECK)
+        self._last_preflight_at = now
+        self._latest["px4_preflight_ok"] = passed
+        if previous is not passed:
+            self._publish_latest(immediate=True)
+
+    def _current_preflight(self, now):
+        if (self._connected and self._last_preflight_at is not None
+                and now - self._last_preflight_at <= PX4_PREFLIGHT_TIMEOUT_S):
+            return self._latest.get("px4_preflight_ok")
+        return None
 
     async def _monitor_status_text(self):
         try:

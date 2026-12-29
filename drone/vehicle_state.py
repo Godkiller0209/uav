@@ -50,6 +50,7 @@ class VehicleState:
     home_absolute_altitude_m: float | None = None
     px4_status_text: str | None = None
     px4_status_severity: str | None = None
+    px4_preflight_ok: bool | None = None
     timestamp_utc: str | None = None
     telemetry_age_s: float | None = None
     telemetry_stale: bool = True

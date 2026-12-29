@@ -154,17 +154,22 @@ class WaypointPartitionTests(unittest.TestCase):
             "health_global_ok": True,
             "health_local_ok": True,
             "health_home_ok": True,
-            "px4_status_severity": "INFO",
+            "px4_preflight_ok": True,
+            "px4_status_severity": "CRITICAL",
+            "px4_status_text": "Preflight Fail: Yaw estimate error",
         }
         healthy = {**base, "vehicle_id": "uav-1"}
         unhealthy = {
             **base, "vehicle_id": "uav-2", "health_home_ok": False
         }
         error = {
-            **base, "vehicle_id": "uav-3", "px4_status_severity": "CRITICAL"
+            **base, "vehicle_id": "uav-3", "px4_preflight_ok": False,
+            "px4_status_severity": "INFO",
         }
+        unknown = {**base, "vehicle_id": "uav-4", "px4_preflight_ok": None}
+        failsafe = {**base, "vehicle_id": "uav-5", "px4_status_text": "Failsafe activated"}
 
-        eligible = waypoint_ready_fleet_vehicles([healthy, unhealthy, error])
+        eligible = waypoint_ready_fleet_vehicles([healthy, unhealthy, error, unknown, failsafe])
 
         self.assertEqual([item.vehicle_id for item in eligible], ["uav-1"])
 

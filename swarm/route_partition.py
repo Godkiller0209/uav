@@ -110,10 +110,21 @@ def waypoint_readiness_issues(state):
         ]
         if pending_health:
             issues.append("Health chưa đạt: " + ", ".join(pending_health) + ".")
-    severity = str(state.get("px4_status_severity") or "").upper()
-    if severity in {"ERROR", "CRITICAL", "ALERT", "EMERGENCY"}:
-        message = state.get("px4_status_text") or "Không có chi tiết"
-        issues.append(f"PX4 gần nhất ({severity}): {message}")
+        severity = str(state.get("px4_status_severity") or "").upper()
+        status_text = state.get("px4_status_text") or ""
+        critical = severity in {"ERROR", "CRITICAL", "ALERT", "EMERGENCY"}
+        preflight_warning = status_text.casefold().startswith("preflight")
+        preflight = state.get("px4_preflight_ok")
+        if preflight is False:
+            message = "PX4 chưa đạt preflight ở chế độ hiện tại."
+            if critical and preflight_warning:
+                message += f" Cảnh báo gần nhất: {status_text}"
+            issues.append(message)
+        elif preflight is not True:
+            issues.append("Chưa xác nhận preflight PX4.")
+        # PREARM_CHECK only attests to preflight in the current PX4 mode.
+        if critical and not preflight_warning:
+            issues.append(f"PX4 gần nhất ({severity}): {status_text or 'Không có chi tiết'}")
     return issues
 
 
