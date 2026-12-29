@@ -149,7 +149,7 @@ workflow Mission Waypoints và continuous tracking riêng. Chỉ kiểm thử v�
 
 1. Khởi chạy PX4/Gazebo bằng `make px4_sitl gz_x500`.
 2. Trong môi trường Python của dự án, chạy `python main.py`.
-3. Mở trang UAV. URI mặc định là `udpin://0.0.0.0:14540`; có thể sửa URI trong
+3. Mở trang Đội UAV → UAV 1. URI mặc định là `udpin://0.0.0.0:14540`; có thể sửa URI trong
    giao diện nếu PX4/MAVSDK đang dùng endpoint khác.
 4. Bấm **Connect**. Trang hiển thị GPS, độ cao, System ID, position/velocity
    local NED, pin, health và thời điểm nhận telemetry. Khi dữ liệu stale hoặc
@@ -200,7 +200,7 @@ Sau khi Gazebo/PX4 khởi động, mở `python main.py`, kết nối như thư�
 xác nhận GPS gần tọa độ khai báo. Người dùng đã xác nhận GPS/NED/Fresh và
 disconnect/reconnect thành công trên SITL. Nếu có cảnh báo Wayland/Qt nhưng GUI Gazebo
 không mở, server có thể vẫn chạy; kiểm tra PX4 tiếp tục qua bước kết nối.
-Trên trang UAV, nhãn `Nguồn vị trí` chỉ đổi
+Trên trang Đội UAV → UAV 1, nhãn `Nguồn vị trí` chỉ đổi
 sang `PX4_SITL` khi người vận hành bật xác nhận SITL; đây là khai báo rõ ràng,
 không phải nhận dạng tự động. Ngắt kết nối sẽ xóa xác nhận. Chạy kiểm tra offline
 bằng `python -m unittest tests.test_coordinate_transform -v`.
@@ -234,7 +234,7 @@ Mission; UAV phải đang Landed, telemetry Fresh và SITL đã xác nhận. Ng�
 khoảng cách waypoint đầu chỉ tạo cảnh báo để người vận hành kiểm tra, không
 chặn Start. Tốc độ waypoint mặc định là 2.5 m/s. Chế độ này không dùng
 NCTEF/Offboard. Polygonal Spiral có ô độ cao bám quỹ đạo AGL riêng và V_ref
-mặc định 2.5 m/s. Ô này không thay đổi độ cao Takeoff thủ công trên trang UAV.
+mặc định 2.5 m/s. Ô này không thay đổi độ cao Takeoff thủ công trên trang Đội UAV → UAV 1.
 Thẻ **Độ cao thực hiện nhiệm vụ** phía trên hiển thị độ cao mục tiêu của thuật
 toán đang chọn; độ cao thực tế vẫn nằm ở Telemetry **Độ cao tương đối**.
 
@@ -298,21 +298,21 @@ chiều: sửa ở tab nào thì ô bên kia cập nhật theo. `V_ref` phải n
 Trong tab **Setup**, NCTEF chạy offline: không cần kết nối, không dùng Mission
 API và không gửi lệnh MAVSDK/Offboard. NCTEF là controller ngang 2D với
 `v_D=0`. Tab **UAV** là workflow riêng để bám đoạn AB trên PX4 SITL; nó lấy
-mục tiêu độ cao AGL từ ô `Độ cao Takeoff` trên trang UAV.
+mục tiêu độ cao AGL từ ô `Độ cao Takeoff` trên trang Đội UAV → UAV 1.
 
 ### Bám một đoạn thẳng
 
 Trong trang **Bản đồ + Test thuật toán**, cột bên phải có hai tab **Setup** và
 **UAV**. Setup dùng để chọn gốc O, vẽ đoạn AB, xem phương trình và kiểm tra
 NCTEF offline. Điểm P chọn bằng tay chỉ dành cho phép tính offline. Tab UAV dùng
-cùng kết nối MAVSDK với trang UAV chính; không tạo kết nối thứ hai.
+cùng kết nối MAVSDK với mục UAV 1 trong trang Đội UAV; không tạo kết nối thứ hai.
 
 Các bước dưới đây mô tả luồng bám một đoạn trên PX4 SITL.
 
 1. Khởi động PX4 SITL/Gazebo. Trong tab **UAV**, kết nối, xác nhận PX4 SITL và
    đợi telemetry Fresh cùng local position health OK. Nếu PX4 hiện `Yaw estimate
    error` hoặc cảnh báo preflight/failsafe, đừng Arm/Takeoff.
-2. Arm và Takeoff thủ công ở trang **UAV** chính. Đặt độ cao Takeoff mong muốn
+2. Arm và Takeoff thủ công ở trang **Đội UAV → UAV 1**. Đặt độ cao Takeoff mong muốn
    rồi đợi UAV ổn định; tab test không tự Arm hoặc Takeoff.
 3. Trong tab **Setup**, chọn O rồi chọn A và B để tạo đoạn ngắn theo hướng bay
    mong muốn, sao cho B nằm phía trước UAV. Kiểm tra đường và phương trình. O
@@ -357,7 +357,7 @@ Người dùng đã xác nhận luồng bám toàn tuyến trên PX4 SITL.
    cũ vẫn xem trước được nhưng Start sẽ yêu cầu tạo lại.
    Kết nối PX4 SITL, đợi telemetry Fresh/local position OK rồi bật xác nhận SITL.
    Nếu PX4 báo lỗi preflight hoặc failsafe, không Arm/Takeoff.
-3. Arm và Takeoff thủ công từ tab Mission hoặc trang UAV; ô **Takeoff** chỉ
+3. Arm và Takeoff thủ công từ tab Mission hoặc trang Đội UAV → UAV 1; ô **Takeoff** chỉ
    đặt độ cao cho lệnh cất cánh thủ công. Trước khi bám, đặt riêng **Độ cao bám
    quỹ đạo AGL** trong panel Mission; giá trị này được chốt khi bắt đầu lượt.
 4. Đặt `V_ref` thấp, khoảng 0.3–0.5 m/s cho lần chạy đầu, rồi nhấn
@@ -501,7 +501,18 @@ source .venv/bin/activate
 python main.py
 ```
 
-Trong GUI, mở trang **UAV**, dùng URI mặc định `udpin://0.0.0.0:14540` và bấm
+Trang **Đội UAV** có danh sách các UAV ở bên trái. Chọn một UAV để xem
+kết nối, telemetry, cảnh báo và điều khiển thủ công của chiếc đó. Mỗi
+kết nối cần được xác nhận SITL riêng. Bản đồ theo dõi cả đội nằm ở trang
+**Bản đồ**.
+
+Sau khi tạo tuyến ở **Bản đồ → Khu vực**, tab **Mission** của từng UAV hiển
+thị nhóm được giao. Có thể chỉnh độ cao, tốc độ và các thông số theo phương
+thức bay cho từng UAV trong phiên hiện tại. Các nhóm này đang ở chế độ xem
+trước. Quy trình upload và chạy của hệ thống UAV đơn có tại
+**Đội UAV → UAV 1 → Mission → Mission đơn UAV 1**.
+
+Trong GUI, mở trang **Đội UAV → UAV 1**, dùng URI mặc định `udpin://0.0.0.0:14540` và bấm
 **Connect**. Đợi telemetry chuyển sang **Fresh**. Với world này, GPS dự kiến
 gần `21.0285, 105.8542`; trang cũng hiện độ cao tuyệt đối, độ cao tương đối và
 vị trí/vận tốc NED. Chỉ đánh dấu xác nhận **PX4 SITL + Gazebo** khi đúng là

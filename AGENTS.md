@@ -42,10 +42,15 @@
 - Kiểm tra đã chạy: .venv/bin/python compile thành công cho swarm/route_partition.py và GUI/map_bridge.py; git diff --check đạt; 8 test trong tests/test_waypoint_route_partition.py đạt. Chưa mở GUI.
 - Người dùng kiểm tra theo `docs/swarm/PHASE_03_REPORT.md`; chưa đánh dấu M3 nghiệm thu.
 
+### Giao diện Đội UAV hiện tại
+
+- Thanh điều hướng có một trang Đội UAV. Danh sách bên trái hiển thị trạng thái các UAV; bảng chi tiết bên phải có kết nối, giám sát, điều khiển thủ công, Mission và nhật ký. Theo dõi vị trí trên trang Bản đồ chính.
+- Tab Mission hiển thị phân công M3 và cho chỉnh thông số nháp riêng theo UAV trong phiên hiện tại. Quy trình Mission đơn hiện có nằm trong bảng UAV 1. Chưa triển khai executor nhiều UAV.
+
 ## Kiến trúc và baseline cần giữ
 
-- `main.py` mở `GUI.main_window.GPSMap`. GUI có `MapPage`, `UavPage`, `FleetPage`, `TrackingTestPage` và Performance page.
-- `UavPage` sở hữu client UAV 1; `FleetManager` dùng chung client đó và quản lý client riêng cho các UAV còn lại. `DroneClient` kế thừa `QThread`, chạy asyncio loop riêng và phát Qt signals. `MapBridge` nhận telemetry UAV 1, snapshot Fleet và route partition preview; `MapMissionBridge` vẫn dùng client UAV 1.
+- `main.py` mở `GUI.main_window.GPSMap`. GUI có `MapPage`, `FleetPage`, `TrackingTestPage` và Performance page. `UavPage` là bảng chi tiết của từng UAV bên trong `FleetPage`.
+- `FleetManager` sở hữu một client cho mỗi UAV. `FleetPage` dùng các client này cho từng bảng chi tiết; Bản đồ và Test NCTEF vẫn dùng chung bảng UAV 1. `DroneClient` kế thừa `QThread`, chạy asyncio loop riêng và phát Qt signals. `MapBridge` nhận telemetry UAV 1, snapshot Fleet và route partition preview; `MapMissionBridge` vẫn dùng client UAV 1.
 - `drone/vehicle_state.py::VehicleState` là schema snapshot hiện có: connection/source/System ID, GPS, altitude, local NED, velocity, battery, GPS/health, heading, mode và telemetry freshness. Dùng schema này cho từng client thay vì tạo schema telemetry trùng.
 - Route Polygonal Spiral analytic nằm trong `data/polygonal_spiral_trajectories.json`; Mission waypoints ở `data/waypoints.json`; khu vực ở `data/search_areas.json`; flight log đơn UAV hiện ở `data/flight_logs.db`.
 - Planner dùng local XY với **X=East, Y=North**. MAVSDK local position là **NED: North, East, Down**. Dùng `trajectory_planning/coordinate_transform.py`; không đổi dấu hoặc tráo trục tùy tiện.
@@ -59,7 +64,7 @@
 3. Giữ GUI mỏng. MAVSDK coroutine, coordinate transform và thuật toán điều khiển ở module riêng.
 4. Không tạo package rỗng/chức năng trùng; kiểm tra `requirements.txt` trước khi thêm dependency. Dùng đường dẫn dựa trên `__file__`.
 5. MAVSDK phải tiếp tục chạy trong worker loop hiện có; không block GUI và không tạo event loop thứ hai cho cùng client.
-6. Chỉ làm offline hoặc PX4 SITL/Gazebo. Không kết nối hay gửi lệnh UAV thật. Không tự kết nối, Arm hoặc Takeoff khi mở ứng dụng. M2 là giám sát read-only.
+6. Chỉ làm offline hoặc PX4 SITL/Gazebo. Không kết nối hay gửi lệnh UAV thật. Không tự kết nối, Arm hoặc Takeoff khi mở ứng dụng. Điều khiển thủ công từng UAV dùng xác nhận SITL, System ID khớp và telemetry Fresh.
 7. Không bỏ hoặc nới health, freshness, preflight, SITL confirmation và failsafe để làm kiểm thử qua.
 8. Không ghi credential hoặc tọa độ riêng lấy từ JSON runtime vào tài liệu/log/test cố định.
 

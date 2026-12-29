@@ -1,408 +1,271 @@
-"""Read-only fleet connection, telemetry, and map monitoring page."""
+"""Fleet overview and the detail panel for the selected UAV."""
 
 import json
-from pathlib import Path
+import math
 
-from PyQt5.QtCore import Qt, QUrl
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
-    QFormLayout,
-    QGroupBox,
-    QHBoxLayout,
-    QLabel,
-    QMessageBox,
-    QPushButton,
-    QScrollArea,
-    QVBoxLayout,
-    QWidget,
+    QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QStackedWidget,
+    QVBoxLayout, QWidget,
 )
-from PyQt5.QtWebEngineWidgets import QWebEngineView
 
 from swarm.route_partition import waypoint_readiness_issues
+from .uav_page import UavPage
 
 
-PROJECT_DIR = Path(__file__).resolve().parent.parent
+class FleetVehicleCard(QWidget):
+    """Show telemetry at a glance with a stable height for the vehicle list."""
 
+    def __init__(self, config):
+        super().__init__()
+        self.setObjectName("fleetVehicleCard")
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._color = config.marker_color
+        self._warning_text = ""
 
-class FleetPage(QWidget):
-    """Show one independent connection card and map marker per UAV."""
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 9, 10, 9)
+        layout.setSpacing(4)
+        title_row = QHBoxLayout()
+        title = self._label(config.label)
+        title.setStyleSheet(
+            f"background: transparent; color: {self._color};"
+            " font-size: 14px; font-weight: 700;"
+        )
+        title_row.addWidget(title, 1)
+        self.selection_label = self._label("Đang chọn")
+        self.selection_label.setStyleSheet(
+            "color: #edf4ff; background: #27415e; border-radius: 4px;"
+            "padding: 2px 5px; font-size: 11px; font-weight: 700;"
+        )
+        badge_policy = self.selection_label.sizePolicy()
+        badge_policy.setRetainSizeWhenHidden(True)
+        self.selection_label.setSizePolicy(badge_policy)
+        title_row.addWidget(self.selection_label)
+        layout.addLayout(title_row)
 
-    def __init__(self, fleet_manager, parent=None):
-        super().__init__(parent)
-        self.setObjectName("fleetPage")
-        self.fleet_manager = fleet_manager
-        self._states = {
-            state["vehicle_id"]: state
-            for state in fleet_manager.fleet_snapshot()
-        }
-        self._cards = {}
-        self._map_loaded = False
+        self.identity = self._label()
+        self.connection = self._label()
+        self.position = self._label()
+        self.altitude_battery = self._label()
+        self.flight = self._label()
+        self.readiness = self._label()
+        self.warning = self._label()
+        # Reserve space for one line so temporary errors cannot shift the list.
+        self.warning.setMinimumHeight(self.warning.fontMetrics().height())
+        self.warning.setStyleSheet("background: transparent; color: #ff8a80;")
+        for label in (
+            self.identity, self.connection, self.position, self.altitude_battery,
+            self.flight, self.readiness, self.warning,
+        ):
+            layout.addWidget(label)
+        self.set_selected(False)
 
+    @staticmethod
+    def _label(text=""):
+        label = QLabel(text)
+        label.setTextFormat(Qt.PlainText)
+        label.setStyleSheet("background: transparent; color: #d6e4f5;")
+        label.setMinimumHeight(label.fontMetrics().height())
+        return label
+
+    def set_selected(self, selected):
+        # Keep the badge's space fixed when switching cards.
+        self.selection_label.setVisible(selected)
+        background = "#182f4b" if selected else "#0e1d30"
+        outline = self._color if selected else "#29415f"
         self.setStyleSheet(
-            "QWidget#fleetPage { background: #0d1b2e; }"
-            "QGroupBox { border: 1px solid #29415f; border-radius: 8px; "
-            "margin-top: 10px; padding: 9px; font-weight: 700; }"
-            "QGroupBox::title { subcontrol-origin: margin; left: 10px; "
-            "padding: 0 5px; }"
-            "QPushButton { background: #1a2d48; border: 1px solid #385474; "
-            "border-radius: 6px; padding: 7px 10px; }"
-            "QPushButton:hover:enabled { background: #233b5d; }"
-            "QPushButton:disabled { color: #71839b; background: #142238; }"
-            "QLabel { color: #edf4ff; }"
+            f"QWidget#fleetVehicleCard {{ background: {background};"
+            f" border: 1px solid {outline}; border-left: 4px solid {self._color};"
+            " border-radius: 8px; }"
         )
-
-        root = QHBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(10)
-
-        self.map_view = QWebEngineView(self)
-        self.map_view.setObjectName("fleetMapView")
-        self.map_view.loadFinished.connect(self._on_map_loaded)
-        root.addWidget(self.map_view, 3)
-
-        side_panel = QWidget(self)
-        side_panel.setObjectName("fleetSidePanel")
-        side_panel.setStyleSheet(
-            "QWidget#fleetSidePanel { background: #11223a; "
-            "border: 1px solid #263d5c; border-radius: 9px; }"
-        )
-        side_layout = QVBoxLayout(side_panel)
-        side_layout.setContentsMargins(12, 12, 12, 12)
-        side_layout.setSpacing(8)
-
-        title = QLabel("Fleet · Giám sát đội UAV", side_panel)
-        title.setStyleSheet("font-size: 18px; font-weight: 700;")
-        side_layout.addWidget(title)
-        subtitle = QLabel(
-            "M2 · Kết nối và telemetry chỉ đọc · Không gửi lệnh bay",
-            side_panel,
-        )
-        subtitle.setStyleSheet("color: #9db0c9; font-size: 11px;")
-        side_layout.addWidget(subtitle)
-
-        self.summary_label = QLabel(side_panel)
-        self.summary_label.setWordWrap(True)
-        side_layout.addWidget(self.summary_label)
-
-        self.scroll_area = QScrollArea(side_panel)
-        self.scroll_area.setWidgetResizable(True)
-        self.scroll_area.setFrameShape(QScrollArea.NoFrame)
-        side_layout.addWidget(self.scroll_area, 1)
-
-        self._cards_host = QWidget()
-        cards_layout = QVBoxLayout(self._cards_host)
-        cards_layout.setContentsMargins(2, 2, 2, 8)
-        cards_layout.setSpacing(8)
-        for config in fleet_manager.configs:
-            card, fields = self._create_vehicle_card(config)
-            self._cards[config.vehicle_id] = fields
-            cards_layout.addWidget(card)
-        cards_layout.addStretch(1)
-        self.scroll_area.setWidget(self._cards_host)
-
-        root.addWidget(side_panel, 2)
-
-        fleet_manager.vehicle_state_changed.connect(self._on_vehicle_state)
-        self._refresh_all()
-        self.map_view.load(QUrl.fromLocalFile(
-            str(PROJECT_DIR / "assets" / "fleet_map.html")
-        ))
-
-    def _create_vehicle_card(self, config):
-        card = QGroupBox(config.label, self)
-        card.setStyleSheet(
-            "QGroupBox { border-left: 4px solid "
-            f"{config.marker_color}; }}"
-        )
-        layout = QVBoxLayout(card)
-
-        uri_label = QLabel(config.connection_uri, card)
-        uri_label.setTextFormat(Qt.PlainText)
-        uri_label.setStyleSheet("color: #9db0c9; font-size: 11px;")
-        layout.addWidget(uri_label)
-
-        status_label = QLabel("Chưa kết nối", card)
-        status_label.setWordWrap(True)
-        status_label.setTextFormat(Qt.PlainText)
-        layout.addWidget(status_label)
-
-        readiness_label = QLabel(card)
-        readiness_label.setWordWrap(True)
-        readiness_label.setTextFormat(Qt.PlainText)
-        layout.addWidget(readiness_label)
-
-        details = QFormLayout()
-        details.setLabelAlignment(Qt.AlignLeft)
-        value_labels = {}
-        for key, caption in (
-            ("system_id", "System ID"),
-            ("gps", "GPS"),
-            ("altitude", "Độ cao tương đối"),
-            ("velocity", "Vận tốc NED"),
-            ("heading", "Heading"),
-            ("battery", "Pin"),
-            ("flight", "Mode / trạng thái"),
-            ("health", "GPS / health"),
-            ("px4_status", "PX4 status gần nhất"),
-            ("freshness", "Freshness"),
-        ):
-            label = QLabel("—", card)
-            label.setTextFormat(Qt.PlainText)
-            label.setWordWrap(True)
-            label.setStyleSheet("font-weight: 400; color: #d4e0ef;")
-            details.addRow(caption + ":", label)
-            value_labels[key] = label
-        layout.addLayout(details)
-
-        actions = QHBoxLayout()
-        connect_button = QPushButton("Kết nối", card)
-        disconnect_button = QPushButton("Ngắt kết nối", card)
-        # Mouse clicks should not move focus into the scrolling panel. Keep
-        # Tab/Space navigation available for keyboard users.
-        for button in (connect_button, disconnect_button):
-            button.setFocusPolicy(Qt.TabFocus)
-        connect_button.clicked.connect(
-            lambda _checked=False, vehicle_id=config.vehicle_id:
-                self.fleet_manager.connect_vehicle(vehicle_id)
-        )
-        disconnect_button.clicked.connect(
-            lambda _checked=False, vehicle_id=config.vehicle_id:
-                self._request_disconnect(vehicle_id)
-        )
-        actions.addWidget(connect_button)
-        actions.addWidget(disconnect_button)
-        layout.addLayout(actions)
-
-        value_labels["status"] = status_label
-        value_labels["readiness"] = readiness_label
-        value_labels["card"] = card
-        value_labels["connect_button"] = connect_button
-        value_labels["disconnect_button"] = disconnect_button
-        return card, value_labels
-
-    def _request_disconnect(self, vehicle_id):
-        snapshot = self.fleet_manager.snapshot_for(vehicle_id)
-        if snapshot.get("in_air") is True:
-            answer = QMessageBox.warning(
-                self,
-                "UAV đang bay",
-                f"{snapshot.get('label', vehicle_id)} đang hoặc lần cuối được ghi "
-                "nhận đang bay. Ngắt MAVSDK sẽ dừng giám sát và có thể kết thúc "
-                "luồng điều khiển đang dùng chung client. Bạn có chắc muốn ngắt?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if answer != QMessageBox.Yes:
-                return
-        self.fleet_manager.disconnect_vehicle(vehicle_id)
 
     @staticmethod
-    def _number(value, digits=1, suffix=""):
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+    def _number(value, decimals=1):
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value)):
             return "—"
-        return f"{value:.{digits}f}{suffix}"
+        return f"{value:.{decimals}f}"
 
-    @staticmethod
-    def _vector(snapshot, north_key, east_key, down_key):
-        north = FleetPage._number(snapshot.get(north_key), suffix=" m/s")
-        east = FleetPage._number(snapshot.get(east_key), suffix=" m/s")
-        down = FleetPage._number(snapshot.get(down_key), suffix=" m/s")
-        if north == east == down == "—":
-            return "—"
-        return f"N {north} · E {east} · D {down}"
-
-    def _on_vehicle_state(self, vehicle_id, snapshot):
-        scrollbar = self.scroll_area.verticalScrollBar()
-        scroll_top = scrollbar.value()
-        anchor = next(
-            (fields["card"] for fields in self._cards.values()
-             if fields["card"].geometry().bottom() >= scroll_top),
-            None,
-        ) if scroll_top else None
-        anchor_top = anchor.y() if anchor is not None else 0
-        self._states[vehicle_id] = dict(snapshot)
-        self._update_card(vehicle_id)
-        self._update_summary()
-        if anchor is not None:
-            # Wrapped warnings can resize cards above the visible one.
-            self._cards_host.layout().activate()
-            scrollbar.setValue(scroll_top + anchor.y() - anchor_top)
-        self._update_map()
-
-    def _refresh_all(self):
-        for vehicle_id in self._states:
-            self._update_card(vehicle_id)
-        self._update_summary()
-        self._update_map()
-
-    def _update_card(self, vehicle_id):
-        fields = self._cards.get(vehicle_id)
-        snapshot = self._states.get(vehicle_id)
-        if fields is None or snapshot is None:
-            return
-
-        connection_status = snapshot.get("connection_status", "DISCONNECTED")
-        connected = snapshot.get("connected") is True
-        fresh = connected and snapshot.get("telemetry_stale") is False
-        identity = snapshot.get("identity_status", "WAITING")
-        expected_id = snapshot.get("expected_system_id")
+    def update_snapshot(self, snapshot, connection, issues):
         actual_id = snapshot.get("system_id")
+        expected_id = snapshot["expected_system_id"]
+        system = f"dự kiến {expected_id}" if actual_id is None else str(actual_id)
+        if actual_id is not None and actual_id != expected_id:
+            system += f" (dự kiến {expected_id})"
+        self.identity.setText(f"System ID {system}")
 
-        if connection_status == "IDENTITY_MISMATCH":
-            status_text = snapshot.get("connection_message", "System ID không khớp.")
-            status_color = "#ff7676"
-        elif connection_status == "ERROR":
-            status_text = snapshot.get("connection_message", "Kết nối lỗi.")
-            status_color = "#ff7676"
-        elif connection_status == "CONNECTING":
-            status_text = snapshot.get("connection_message", "Đang kết nối…")
-            status_color = "#fbbf24"
-        elif connection_status == "DISCONNECTING":
-            status_text = "Đang ngắt kết nối…"
-            status_color = "#fbbf24"
-        elif fresh and identity == "OK":
-            status_text = "Kết nối · Telemetry Fresh · System ID đúng"
-            status_color = "#67e8a5"
-        elif connected:
-            status_text = "Đã kết nối, đang chờ telemetry hoặc System ID"
-            status_color = "#fbbf24"
-        else:
-            status_text = snapshot.get("connection_message", "Chưa kết nối UAV.")
-            status_color = "#aab8ca"
-
-        fields["status"].setText(status_text)
-        status_style = f"color: {status_color}; font-weight: 700;"
-        if fields["status"].styleSheet() != status_style:
-            fields["status"].setStyleSheet(status_style)
-
-        issues = waypoint_readiness_issues(snapshot)
-        readiness = fields["readiness"]
-        readiness.setText(
-            "Chưa sẵn sàng nhận nhóm · " + " · ".join(issues)
-            if issues else "Sẵn sàng nhận nhóm"
-        )
-        readiness_style = (
-            "color: #ff7676; font-weight: 700;" if issues
-            else "color: #67e8a5; font-weight: 700;"
-        )
-        if readiness.styleSheet() != readiness_style:
-            readiness.setStyleSheet(readiness_style)
-
-        if actual_id is None:
-            system_id = f"chờ (dự kiến {expected_id})"
-        elif identity == "MISMATCH":
-            system_id = f"{actual_id} · sai, dự kiến {expected_id}"
-        else:
-            system_id = f"{actual_id} · đúng"
-        fields["system_id"].setText(system_id)
-
-        latitude = snapshot.get("lat")
-        longitude = snapshot.get("lon")
-        if isinstance(latitude, (int, float)) and isinstance(longitude, (int, float)):
-            fields["gps"].setText(f"{latitude:.7f}, {longitude:.7f}")
-        else:
-            fields["gps"].setText("—")
-
-        fields["altitude"].setText(
-            self._number(snapshot.get("relative_altitude_m"), suffix=" m AGL")
-        )
-        fields["velocity"].setText(self._vector(
-            snapshot, "velocity_north_m_s", "velocity_east_m_s",
-            "velocity_down_m_s"
-        ))
-        fields["heading"].setText(
-            self._number(snapshot.get("heading_deg"), suffix="°")
-        )
-        fields["battery"].setText(
-            self._number(snapshot.get("battery_percent"), suffix="%")
-        )
-
-        armed = snapshot.get("armed")
+        freshness = "Fresh" if snapshot.get("telemetry_stale") is False else "Stale"
+        if snapshot.get("connected") is not True and snapshot.get("telemetry_age_s") is None:
+            freshness = "Chưa có telemetry"
+        elif snapshot.get("connected") is not True:
+            freshness = "Stale"
+        self.connection.setText(f"{connection} · {freshness}")
+        lat = self._number(snapshot.get("lat"), 7)
+        lon = self._number(snapshot.get("lon"), 7)
+        self.position.setText(f"GPS {lat}, {lon}" if "—" not in (lat, lon) else "GPS —")
+        altitude = self._number(snapshot.get("relative_altitude_m"))
+        battery = self._number(snapshot.get("battery_percent"), 0)
+        altitude = f"{altitude} m AGL" if altitude != "—" else altitude
+        battery = f"{battery}%" if battery != "—" else battery
+        self.altitude_battery.setText(f"Cao {altitude} · Pin {battery}")
+        mode = snapshot.get("flight_mode") or "—"
         in_air = snapshot.get("in_air")
-        flight_mode = snapshot.get("flight_mode") or "—"
-        armed_text = "Armed" if armed is True else "Disarmed" if armed is False else "—"
-        air_text = "In Air" if in_air is True else "Landed" if in_air is False else "—"
-        fields["flight"].setText(f"{flight_mode} · {armed_text} · {air_text}")
-
-        health_parts = []
-        gps_fix = snapshot.get("gps_fix")
-        satellites = snapshot.get("gps_satellites")
-        if gps_fix:
-            health_parts.append(str(gps_fix))
-        if isinstance(satellites, int):
-            health_parts.append(f"{satellites} vệ tinh")
-        for caption, key in (
-            ("Global", "health_global_ok"),
-            ("Local", "health_local_ok"),
-            ("Home", "health_home_ok"),
-        ):
-            value = snapshot.get(key)
-            if value is not None:
-                health_parts.append(
-                    f"{caption} {'OK' if value else 'Chưa đạt'}"
-                )
-        fields["health"].setText(" · ".join(health_parts) if health_parts else "—")
-        px4_status = snapshot.get("px4_status_text")
-        px4_severity = snapshot.get("px4_status_severity")
-        if px4_status:
-            fields["px4_status"].setText(
-                f"{px4_severity}: {px4_status}" if px4_severity else str(px4_status)
+        flight_status = "Đang bay" if in_air is True else "Mặt đất" if in_air is False else "—"
+        self.flight.setText(f"Mode {mode} · {flight_status}")
+        readiness = "Chưa sẵn sàng nhận nhóm" if issues else "Sẵn sàng nhận nhóm"
+        if self.readiness.text() != readiness:
+            self.readiness.setText(readiness)
+            color = "#ff8a80" if issues else "#67e8a5"
+            self.readiness.setStyleSheet(
+                f"background: transparent; color: {color}; font-weight: 700;"
             )
-        else:
-            fields["px4_status"].setText("—")
 
-        age = snapshot.get("telemetry_age_s")
-        freshness = "Fresh" if fresh else (
-            "Stale" if connected or age is not None else "Chưa nhận"
-        )
-        if isinstance(age, (int, float)):
-            freshness += f" · {age:.1f} s"
-        fields["freshness"].setText(freshness)
-        button_states = {
-            "connect_button": connection_status in {"DISCONNECTED", "ERROR"}
-            and not connected,
-            "disconnect_button": connected
-            or connection_status in {"CONNECTING", "IDENTITY_MISMATCH"},
-        }
-        for name, enabled in button_states.items():
-            button = fields[name]
-            if not enabled and button.hasFocus():
-                # Otherwise Qt may focus another card and scroll it into view.
-                self.scroll_area.setFocus(Qt.OtherFocusReason)
-            button.setEnabled(enabled)
+        # Give PX4 faults priority on the card. The detail panel shows every reason.
+        warning = ""
+        if any(issue.startswith("PX4 ") for issue in issues):
+            warning = snapshot.get("px4_status_text") or "Lỗi PX4"
+        elif issues and (snapshot.get("connected") is True
+                         or snapshot.get("connection_status") in {"ERROR", "IDENTITY_MISMATCH"}):
+            warning = issues[0]
+        if self._warning_text != warning:
+            self._warning_text = warning
+            self._update_warning()
 
-    def _update_summary(self):
-        states = tuple(self._states.values())
-        total = len(states)
-        connected = sum(state.get("connected") is True for state in states)
-        fresh = sum(
-            state.get("connected") is True
-            and state.get("telemetry_stale") is False
-            and state.get("identity_status") == "OK"
-            for state in states
-        )
-        self.summary_label.setText(
-            f"{connected}/{total} kết nối · {fresh}/{total} telemetry Fresh "
-            "và System ID khớp"
-        )
-
-    def _on_map_loaded(self, success):
-        self._map_loaded = bool(success)
-        if self._map_loaded:
-            self._update_map()
-
-    def _update_map(self):
-        if not self._map_loaded:
-            return
-        states_json = json.dumps(
-            list(self._states.values()), ensure_ascii=False, allow_nan=False
-        )
-        self.map_view.page().runJavaScript(
-            f"if (window.setFleetStates) window.setFleetStates({states_json});"
-        )
+    def _update_warning(self):
+        self.warning.setText(self.warning.fontMetrics().elidedText(
+            self._warning_text, Qt.ElideRight, max(0, self.width() - 22)
+        ))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self._map_loaded:
-            self.map_view.page().runJavaScript(
-                "if (window.invalidateFleetMapSize) window.invalidateFleetMapSize();"
+        self._update_warning()
+
+
+class FleetPage(QWidget):
+    def __init__(self, fleet_manager, parent=None):
+        super().__init__(parent)
+        self.fleet_manager = fleet_manager
+        self._panels = {}
+        self._items = {}
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(12)
+        overview = QVBoxLayout()
+        title = QLabel("Đội UAV")
+        title.setStyleSheet("font-size: 20px; font-weight: 700;")
+        overview.addWidget(title)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        overview.addWidget(self.summary)
+        self.vehicle_list = QListWidget()
+        self.vehicle_list.setMinimumWidth(255)
+        self.vehicle_list.setMaximumWidth(285)
+        self.vehicle_list.setSpacing(4)
+        self.vehicle_list.setStyleSheet(
+            "QListWidget { background: #0b1728; border: 0; }"
+            "QListWidget::item:selected { background: transparent; }"
+        )
+        overview.addWidget(self.vehicle_list, 1)
+        root.addLayout(overview)
+
+        self.details = QStackedWidget()
+        root.addWidget(self.details, 1)
+        for config in fleet_manager.configs:
+            vehicle_id = config.vehicle_id
+            panel = UavPage(
+                config=config,
+                client=fleet_manager.client_for(vehicle_id),
+                single_uav_mission=vehicle_id == "uav-1",
             )
+            self._panels[vehicle_id] = panel
+            self.details.addWidget(panel)
+            item = QListWidgetItem()
+            card = FleetVehicleCard(config)
+            item.setSizeHint(card.sizeHint())
+            self.vehicle_list.addItem(item)
+            self.vehicle_list.setItemWidget(item, card)
+            self._items[vehicle_id] = (item, card)
+
+        self.vehicle_list.currentItemChanged.connect(self._select_vehicle)
+        self.vehicle_list.setCurrentRow(0)
+        fleet_manager.vehicle_state_changed.connect(self._update_vehicle)
+        fleet_manager.fleet_state_changed.connect(self._update_summary)
+        snapshots = fleet_manager.fleet_snapshot()
+        for snapshot in snapshots:
+            self._update_vehicle(snapshot["vehicle_id"], snapshot)
+        self._update_summary(snapshots)
+
+    def panel_for(self, vehicle_id):
+        return self._panels[vehicle_id]
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        snapshots = self.fleet_manager.fleet_snapshot()
+        for snapshot in snapshots:
+            self._update_vehicle(snapshot["vehicle_id"], snapshot)
+        self._update_summary(snapshots)
+
+    def _select_vehicle(self, current, previous):
+        for item, selected in ((previous, False), (current, True)):
+            if item is not None:
+                card = self.vehicle_list.itemWidget(item)
+                if card is not None:
+                    card.set_selected(selected)
+        if current is not None:
+            self.details.setCurrentIndex(self.vehicle_list.row(current))
+
+    def _update_vehicle(self, vehicle_id, snapshot):
+        if not self.isVisible():
+            return
+        issues = waypoint_readiness_issues(snapshot)
+        connected = snapshot.get("connected") is True
+        status = snapshot.get("connection_status")
+        if status == "CONNECTING":
+            caption = "Đang kết nối"
+        elif status == "DISCONNECTING":
+            caption = "Đang ngắt kết nối"
+        elif status in {"ERROR", "IDENTITY_MISMATCH"}:
+            caption = "Lỗi kết nối"
+        elif not connected:
+            caption = "Chưa kết nối"
+        else:
+            caption = "Đã kết nối"
+
+        item, card = self._items[vehicle_id]
+        card.update_snapshot(snapshot, caption, issues)
+        accessible_text = f"{snapshot['label']} · {caption} · {card.readiness.text()}"
+        if item.data(Qt.AccessibleTextRole) != accessible_text:
+            item.setData(Qt.AccessibleTextRole, accessible_text)
+        tooltip = "\n".join(issues)
+        if item.toolTip() != tooltip:
+            item.setToolTip(tooltip)
+
+        readiness = self.panel_for(vehicle_id).readiness_label
+        detail = (
+            "Chưa sẵn sàng nhận nhóm · " + " · ".join(issues)
+            if issues else "Sẵn sàng nhận nhóm"
+        )
+        if readiness.text() != detail:
+            readiness.setText(detail)
+            readiness.setStyleSheet(
+                "color: #ff8a80; font-weight: 700;" if issues
+                else "color: #67e8a5; font-weight: 700;"
+            )
+
+    def _update_summary(self, snapshots):
+        if not self.isVisible():
+            return
+        connected = sum(state.get("connected") is True for state in snapshots)
+        ready = sum(not waypoint_readiness_issues(state) for state in snapshots)
+        self.summary.setText(
+            f"{connected}/{len(snapshots)} kết nối · {ready} sẵn sàng nhận nhóm"
+        )
+
+    def update_route_partition(self, partition_json):
+        partition = json.loads(partition_json) or {}
+        groups = {group["vehicle_id"]: group for group in partition.get("partitions", [])}
+        for vehicle_id, panel in self._panels.items():
+            panel.show_assignment(partition, groups.get(vehicle_id))

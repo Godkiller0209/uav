@@ -57,10 +57,15 @@ class DroneClient(QThread):
     mission_state_changed = pyqtSignal(str)
     offboard_state_changed = pyqtSignal(str, str)
     line_tracking_state_changed = pyqtSignal(str)
+    GUI_TELEMETRY_INTERVAL_S = 0.1
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, vehicle_label="UAV 1", expected_system_id=None):
         super().__init__(parent)
+        self.vehicle_label = vehicle_label
+        self.expected_system_id = expected_system_id
         self._loop = None
+        self._gui_telemetry_timer = None
+        self._last_gui_telemetry_at = None
         self._stop_requested = False
         self._mavsdk = None
         self._drone = None
@@ -113,7 +118,7 @@ class DroneClient(QThread):
         if flight_logger is not None:
             flight_logger.set_error_handler(
                 lambda error: self.log_message.emit(
-                    f"UAV 1: FLIGHT LOG ERROR — {error}"
+                    f"{self.vehicle_label}: FLIGHT LOG ERROR — {error}"
                 )
             )
 
@@ -146,6 +151,10 @@ class DroneClient(QThread):
             loop.run_until_complete(
                 asyncio.gather(*pending, return_exceptions=True)
             )
+        if self._gui_telemetry_timer is not None:
+            self._gui_telemetry_timer.cancel()
+            self._gui_telemetry_timer = None
+        self._last_gui_telemetry_at = None
         loop.close()
         self._loop = None
 
@@ -191,6 +200,11 @@ class DroneClient(QThread):
             raise RuntimeError(
                 "Lệnh bị khóa. Hãy xác nhận kết nối hiện tại là PX4 SITL + Gazebo, "
                 "không phải UAV thật."
+            )
+        if (self.expected_system_id is not None
+                and self._latest.get("system_id") != self.expected_system_id):
+            raise RuntimeError(
+                f"Lệnh bị khóa: System ID không khớp cấu hình {self.vehicle_label}."
             )
 
     async def _require_live_telemetry(self):
@@ -300,7 +314,7 @@ class DroneClient(QThread):
                     )
                 except Exception as error:
                     self.log_message.emit(
-                        f"UAV 1: Không xác nhận được dừng Offboard khi đóng ứng dụng: {error}"
+                        f"{self.vehicle_label}: Không xác nhận được dừng Offboard khi đóng ứng dụng: {error}"
                     )
         self._stop_requested = True
         if self.isRunning():
@@ -386,7 +400,7 @@ class DroneClient(QThread):
                     system_id = int(await self._maybe_await(get_system_id()))
                 except Exception as error:
                     self.log_message.emit(
-                        f"UAV 1: Không đọc được System ID: {error}"
+                        f"{self.vehicle_label}: Không đọc được System ID: {error}"
                     )
 
             self._mavsdk = mavsdk
@@ -430,18 +444,18 @@ class DroneClient(QThread):
             self.connection_changed.emit(
                 True, f"Đã phát hiện autopilot qua {connection_uri}."
             )
-            self.log_message.emit("UAV 1: CONNECTED — autopilot đã được phát hiện.")
+            self.log_message.emit(f"{self.vehicle_label}: CONNECTED — autopilot đã được phát hiện.")
             self.log_message.emit(
-                f"UAV 1: MAVSDK {installed_version} native asyncio API."
+                f"{self.vehicle_label}: MAVSDK {installed_version} native asyncio API."
             )
-            self._publish_latest()
+            self._publish_latest(immediate=True)
             self._start_background_task(self._monitor_telemetry())
             self._start_background_task(self._monitor_connection())
             self._start_background_task(self._monitor_status_text())
             self._start_background_task(self._monitor_mission_progress())
         except Exception as error:
             self.connection_changed.emit(False, f"Kết nối thất bại: {error}")
-            self.log_message.emit(f"UAV 1: CONNECTION ERROR — {error}")
+            self.log_message.emit(f"{self.vehicle_label}: CONNECTION ERROR — {error}")
             self._connected = False
             if mavsdk is not None:
                 mavsdk.destroy()
@@ -484,7 +498,7 @@ class DroneClient(QThread):
             # Fallback cho MAVSDK không có combined stream. MAVSDK 4.0.6
             # hiện tại có API position_velocity_ned đã được kiểm tra.
             self.log_message.emit(
-                "UAV 1: MAVSDK không có position_velocity_ned; dùng velocity_ned."
+                f"{self.vehicle_label}: MAVSDK không có position_velocity_ned; dùng velocity_ned."
             )
             async for value in telemetry.subscribe_velocity_ned():
                 self._record_navigation_sample()
@@ -506,17 +520,17 @@ class DroneClient(QThread):
                 self._latest["armed"] = bool(value)
                 if bool(value) != was_armed:
                     state = "ARMED" if value else "DISARMED"
-                    self.log_message.emit(f"UAV 1: {state} — telemetry xác nhận.")
-                self._publish_latest()
+                    self.log_message.emit(f"{self.vehicle_label}: {state} — telemetry xác nhận.")
+                self._publish_latest(immediate=bool(value) != was_armed)
 
         async def stream_in_air():
             async for value in telemetry.subscribe_in_air():
                 was_in_air = self._latest.get("in_air")
                 self._latest["in_air"] = bool(value)
                 if bool(value) and not was_in_air:
-                    self.log_message.emit("UAV 1: TAKEOFF — telemetry xác nhận đang bay.")
+                    self.log_message.emit(f"{self.vehicle_label}: TAKEOFF — telemetry xác nhận đang bay.")
                 elif not bool(value) and was_in_air:
-                    self.log_message.emit("UAV 1: LANDED — telemetry xác nhận đã hạ cánh.")
+                    self.log_message.emit(f"{self.vehicle_label}: LANDED — telemetry xác nhận đã hạ cánh.")
                     if self._flight_status == "RETURNING":
                         if self._flight_algorithm == "waypoints":
                             self._record_waypoint_flight_sample(force=True)
@@ -541,7 +555,7 @@ class DroneClient(QThread):
                             "FAILED",
                             "UAV đã hạ cánh trước khi tuyến hoàn tất hoặc RTH được xác nhận.",
                         )
-                self._publish_latest()
+                self._publish_latest(immediate=bool(value) != was_in_air)
 
         async def stream_flight_mode():
             async for value in telemetry.subscribe_flight_mode():
@@ -549,7 +563,7 @@ class DroneClient(QThread):
                 previous = self._latest.get("flight_mode")
                 self._latest["flight_mode"] = mode
                 if mode != previous:
-                    self.log_message.emit(f"UAV 1: FLIGHT MODE {mode}.")
+                    self.log_message.emit(f"{self.vehicle_label}: FLIGHT MODE {mode}.")
                     if _is_return_flight_mode(mode):
                         self._mark_flight_returning(
                             "PX4 tự chuyển sang chế độ Return/RTH.",
@@ -563,9 +577,9 @@ class DroneClient(QThread):
                     if mode == "MISSION":
                         self.mission_state_changed.emit("Mission đang chạy.")
                         self.log_message.emit(
-                            "UAV 1: MISSION MODE CONFIRMED — telemetry báo PX4 MISSION."
+                            f"{self.vehicle_label}: MISSION MODE CONFIRMED — telemetry báo PX4 MISSION."
                         )
-                self._publish_latest()
+                self._publish_latest(immediate=mode != previous)
 
         async def stream_gps():
             async for value in telemetry.subscribe_gps_info():
@@ -577,12 +591,14 @@ class DroneClient(QThread):
 
         async def stream_health():
             async for value in telemetry.subscribe_health():
-                self._latest["health_global_ok"] = bool(
-                    value.is_global_position_ok
-                )
-                self._latest["health_home_ok"] = bool(value.is_home_position_ok)
-                self._latest["health_local_ok"] = bool(value.is_local_position_ok)
-                self._publish_latest()
+                flags = {
+                    "health_global_ok": bool(value.is_global_position_ok),
+                    "health_home_ok": bool(value.is_home_position_ok),
+                    "health_local_ok": bool(value.is_local_position_ok),
+                }
+                changed = any(self._latest.get(key) != flag for key, flag in flags.items())
+                self._latest.update(flags)
+                self._publish_latest(immediate=changed)
 
         async def stream_heading():
             async for value in telemetry.subscribe_heading():
@@ -616,7 +632,7 @@ class DroneClient(QThread):
                 task.cancel()
             raise
         except Exception as error:
-            self.log_message.emit(f"UAV 1: TELEMETRY ERROR — {error}")
+            self.log_message.emit(f"{self.vehicle_label}: TELEMETRY ERROR — {error}")
 
     async def _publish_position(self, value):
         self._latest.update({
@@ -690,7 +706,25 @@ class DroneClient(QThread):
         })
         return VehicleState.from_mapping(values).to_dict()
 
-    def _publish_latest(self):
+    def _publish_latest(self, *, immediate=False):
+        """Coalesce GUI snapshots while telemetry consumers in this worker run at source rate."""
+        now = time.monotonic()
+        previous = self._last_gui_telemetry_at
+        if (not immediate and self._loop is not None and previous is not None
+                and now - previous < self.GUI_TELEMETRY_INTERVAL_S):
+            if self._gui_telemetry_timer is None:
+                self._gui_telemetry_timer = self._loop.call_later(
+                    self.GUI_TELEMETRY_INTERVAL_S - (now - previous),
+                    self._emit_gui_telemetry,
+                )
+            return
+        self._emit_gui_telemetry()
+
+    def _emit_gui_telemetry(self):
+        if self._gui_telemetry_timer is not None:
+            self._gui_telemetry_timer.cancel()
+            self._gui_telemetry_timer = None
+        self._last_gui_telemetry_at = time.monotonic()
         self.telemetry_updated.emit(self._build_vehicle_state_snapshot())
 
     async def _monitor_connection(self):
@@ -732,14 +766,18 @@ class DroneClient(QThread):
                 severity = getattr(value.type, "name", str(value.type))
                 line = f"PX4 [{severity}]: {value.text}"
                 self.log_message.emit(line)
+                changed = (
+                    self._latest.get("px4_status_text") != value.text
+                    or self._latest.get("px4_status_severity") != severity
+                )
                 self._latest["px4_status_text"] = value.text
                 self._latest["px4_status_severity"] = severity
-                self._publish_latest()
+                self._publish_latest(immediate=changed)
         except asyncio.CancelledError:
             raise
         except Exception as error:
             if self._connected:
-                self.log_message.emit(f"UAV 1: Không đọc được PX4 status text: {error}")
+                self.log_message.emit(f"{self.vehicle_label}: Không đọc được PX4 status text: {error}")
 
     async def _monitor_mission_progress(self):
         while self._connected:
@@ -769,7 +807,7 @@ class DroneClient(QThread):
                         progress = (current, total)
                         if progress != self._last_mission_progress:
                             self.log_message.emit(
-                                f"UAV 1: MISSION PROGRESS {current}/{total} "
+                                f"{self.vehicle_label}: MISSION PROGRESS {current}/{total} "
                                 "— PX4 telemetry."
                             )
                             self._last_mission_progress = progress
@@ -779,7 +817,7 @@ class DroneClient(QThread):
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
-                    self.log_message.emit(f"UAV 1: MISSION PROGRESS ERROR — {error}")
+                    self.log_message.emit(f"{self.vehicle_label}: MISSION PROGRESS ERROR — {error}")
                     self.mission_state_changed.emit(
                         "Không đọc được tiến độ Mission; trạng thái cần kiểm tra trên PX4."
                     )
@@ -789,7 +827,7 @@ class DroneClient(QThread):
     async def _complete_mission(self):
         self._mission_running = False
         self._mission_paused = False
-        self.log_message.emit("UAV 1: MISSION COMPLETED — PX4 báo current == total.")
+        self.log_message.emit(f"{self.vehicle_label}: MISSION COMPLETED — PX4 báo current == total.")
         self.mission_state_changed.emit("Mission hoàn tất.")
         end_action = getattr(self, "_mission_end_action", "rtl")
 
@@ -817,19 +855,19 @@ class DroneClient(QThread):
             if end_action == "land":
                 await self._action.land()
                 self.log_message.emit(
-                    "UAV 1: LAND command được PX4 chấp nhận sau Mission."
+                    f"{self.vehicle_label}: LAND command được PX4 chấp nhận sau Mission."
                 )
                 await self._wait_until_landed()
             elif end_action == "hold":
                 await self._action.hold()
                 self.log_message.emit(
-                    "UAV 1: HOLD command được PX4 chấp nhận sau Mission."
+                    f"{self.vehicle_label}: HOLD command được PX4 chấp nhận sau Mission."
                 )
             else:
                 # Return-to-launch đã được cấu hình trong MissionPlan trước upload.
                 await self._wait_until_landed()
         except Exception as error:
-            self.log_message.emit(f"UAV 1: END ACTION ERROR — {error}")
+            self.log_message.emit(f"{self.vehicle_label}: END ACTION ERROR — {error}")
             self.mission_state_changed.emit(f"Hành động kết thúc thất bại: {error}")
 
     async def _wait_until_landed(self, timeout_s=900.0):
@@ -1035,7 +1073,7 @@ class DroneClient(QThread):
             result = await self._rtl_impl(reason)
         finally:
             self._operation_busy = False
-        self.log_message.emit(f"UAV 1: AUTO RTL — {result}")
+        self.log_message.emit(f"{self.vehicle_label}: AUTO RTL — {result}")
 
     async def _rtl_impl(
             self,
@@ -1740,7 +1778,7 @@ class DroneClient(QThread):
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            self.log_message.emit(f"UAV 1: LINE TRACKING STOPPED — {error}")
+            self.log_message.emit(f"{self.vehicle_label}: LINE TRACKING STOPPED — {error}")
             state = "FAILED"
             if self._offboard_service is not None and self._offboard_service.active:
                 try:
@@ -1924,7 +1962,7 @@ class DroneClient(QThread):
         self._flight_last_progress = 0.0
         self._flight_last_segment_index = None
         self.log_message.emit(
-            f"UAV 1: FLIGHT LOG STARTED — Flight {flight_id} ({algorithm})."
+            f"{self.vehicle_label}: FLIGHT LOG STARTED — Flight {flight_id} ({algorithm})."
         )
 
     async def _start_waypoint_flight_log(self, mission_definition):
@@ -2095,7 +2133,7 @@ class DroneClient(QThread):
         if self._flight_status != "RETURNING":
             self._set_active_flight_status("RETURNING", event_type, details)
             self.log_message.emit(
-                f"UAV 1: FLIGHT {self._active_flight_id} RETURNING — {details}"
+                f"{self.vehicle_label}: FLIGHT {self._active_flight_id} RETURNING — {details}"
             )
 
         session = self._line_tracking_session
@@ -2121,7 +2159,7 @@ class DroneClient(QThread):
                 flight_id, status, elapsed, reason
             )
         self.log_message.emit(
-            f"UAV 1: FLIGHT LOG FINISHED — Flight {flight_id} {status}."
+            f"{self.vehicle_label}: FLIGHT LOG FINISHED — Flight {flight_id} {status}."
         )
         self._active_flight_id = None
         self._flight_started_monotonic = None
@@ -2455,7 +2493,7 @@ class DroneClient(QThread):
                 )
             except Exception as error:
                 self.log_message.emit(
-                    f"UAV 1: Không dừng được line tracking khi đóng ứng dụng: {error}"
+                    f"{self.vehicle_label}: Không dừng được line tracking khi đóng ứng dụng: {error}"
                 )
         if self._offboard_service is not None:
             try:
@@ -2464,7 +2502,7 @@ class DroneClient(QThread):
                 )
             except Exception as error:
                 self.log_message.emit(
-                    f"UAV 1: OFFBOARD STOP khi đóng ứng dụng thất bại — {error}"
+                    f"{self.vehicle_label}: OFFBOARD STOP khi đóng ứng dụng thất bại — {error}"
                 )
         if self._active_flight_id is not None:
             self._finish_active_flight(
@@ -2490,7 +2528,7 @@ class DroneClient(QThread):
             )
         except Exception as error:
             self.log_message.emit(
-                f"UAV 1: Không dừng được line tracking an toàn: {error}"
+                f"{self.vehicle_label}: Không dừng được line tracking an toàn: {error}"
             )
 
     async def _stop_offboard_for_safety(self, reason):
@@ -2499,7 +2537,7 @@ class DroneClient(QThread):
             try:
                 await service.stop(reason)
             except Exception as error:
-                self.log_message.emit(f"UAV 1: OFFBOARD SAFETY STOP FAILED — {error}")
+                self.log_message.emit(f"{self.vehicle_label}: OFFBOARD SAFETY STOP FAILED — {error}")
 
     async def _upload_mission(self, mission_definition, signature):
         async def upload():
@@ -2615,7 +2653,7 @@ class DroneClient(QThread):
             if not state["armed"]:
                 await self._action.arm()
                 await self._wait_for_state("armed", True, 8.0)
-                self.log_message.emit("UAV 1: ARMED — telemetry xác nhận.")
+                self.log_message.emit(f"{self.vehicle_label}: ARMED — telemetry xác nhận.")
 
             self._mission_end_action = mission_definition["end_action"]
             await self._start_waypoint_flight_log(mission_definition)
@@ -2637,7 +2675,7 @@ class DroneClient(QThread):
             self._flight_last_progress = 0.0
             self.mission_state_changed.emit("PX4 đã chấp nhận Start Mission.")
             self.log_message.emit(
-                "UAV 1: MISSION START REQUEST ACCEPTED — đang chờ tiến độ PX4."
+                f"{self.vehicle_label}: MISSION START REQUEST ACCEPTED — đang chờ tiến độ PX4."
             )
             return (
                 "PX4 đã chấp nhận Start Mission. Với multicopter, PX4 thực hiện "
@@ -2713,21 +2751,21 @@ class DroneClient(QThread):
             except RuntimeError as error:
                 message = str(error)
                 self.log_message.emit(
-                    f"UAV 1: {name.upper()} BLOCKED — {message}"
+                    f"{self.vehicle_label}: {name.upper()} BLOCKED — {message}"
                 )
                 self.operation_finished.emit(name, False, message)
                 return
 
         self._operation_busy = True
-        self.log_message.emit(f"UAV 1: {name.upper()} — đang kiểm tra trạng thái.")
+        self.log_message.emit(f"{self.vehicle_label}: {name.upper()} — đang kiểm tra trạng thái.")
         try:
             result = await operation()
         except Exception as error:
             message = str(error)
-            self.log_message.emit(f"UAV 1: {name.upper()} FAILED — {message}")
+            self.log_message.emit(f"{self.vehicle_label}: {name.upper()} FAILED — {message}")
             self.operation_finished.emit(name, False, message)
         else:
-            self.log_message.emit(f"UAV 1: {name.upper()} — {result}")
+            self.log_message.emit(f"{self.vehicle_label}: {name.upper()} — {result}")
             self.operation_finished.emit(name, True, result)
         finally:
             self._operation_busy = False
@@ -2756,7 +2794,7 @@ class DroneClient(QThread):
                 )
             except Exception as error:
                 self.log_message.emit(
-                    f"UAV 1: Không dừng được line tracking khi mất kết nối: {error}"
+                    f"{self.vehicle_label}: Không dừng được line tracking khi mất kết nối: {error}"
                 )
         if self._active_flight_id is not None:
             self._finish_active_flight(
@@ -2770,7 +2808,7 @@ class DroneClient(QThread):
                 )
             except Exception as error:
                 self.log_message.emit(
-                    f"UAV 1: Không xác nhận được Offboard stop khi mất kết nối: {error}"
+                    f"{self.vehicle_label}: Không xác nhận được Offboard stop khi mất kết nối: {error}"
                 )
         self._connected = False
         self.set_sitl_control_authorized(False)
@@ -2779,12 +2817,12 @@ class DroneClient(QThread):
         self._mission_paused = False
         # Giữ mẫu nhận gần nhất nhưng đánh dấu disconnected/stale để UI không
         # biến dữ liệu cuối thành một phép đo mới hoặc xóa mất chẩn đoán hữu ích.
-        self._publish_latest()
+        self._publish_latest(immediate=True)
         self.connection_changed.emit(False, reason)
         self.mission_state_changed.emit(
             "Trạng thái Mission chưa rõ do mất kết nối; không tự động tiếp tục."
         )
-        self.log_message.emit(f"UAV 1: DISCONNECTED — {reason}")
+        self.log_message.emit(f"{self.vehicle_label}: DISCONNECTED — {reason}")
         current_task = asyncio.current_task()
         for task in tuple(self._tasks):
             if task is not current_task:

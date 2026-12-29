@@ -131,3 +131,14 @@ gửi MissionPlan, không Start Mission và không gửi lệnh Offboard.
 - Chưa có Task Ledger/Coordinator hoặc lệnh chạy nhiều UAV; đó là các mốc sau.
 - M3 mới tạo preview; M5 sẽ quyết định cách chuyển waypoint biên chung thành
   MissionPlan riêng cho từng UAV và cách PX4 xử lý điểm đầu nhóm.
+
+## Kiểm tra trang Đội UAV
+
+- Thanh điều hướng chỉ có một mục Đội UAV. Chọn từng UAV ở danh sách để
+  kiểm tra System ID, URI, telemetry, cảnh báo và nhật ký tương ứng.
+- Kết nối và xác nhận SITL riêng cho từng UAV. Kiểm tra nút điều khiển
+  chỉ mở cho UAV có xác nhận, System ID khớp và telemetry Fresh.
+- Generate tuyến từ Bản đồ và đối chiếu nhóm của từng UAV trong tab
+  Mission. Thay đổi cấu hình nháp của một UAV rồi chuyển qua lại giữa các
+  UAV để xác nhận các giá trị được giữ riêng trong phiên.
+- Quy trình Mission đơn của UAV 1 có trong Đội UAV → UAV 1 → Mission.

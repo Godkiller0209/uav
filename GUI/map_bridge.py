@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 import uuid
 
-from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
 
 from coverage_path_planning.coverage_path import create_multi_area_coverage_path
 from coverage_path_planning.waypoint_store import (
@@ -74,6 +74,10 @@ class MapBridge(QObject):
         self._mission_waypoints = []
         self._live_uav_telemetry = {"connected": False}
         self._live_fleet_telemetry = None
+        self._fleet_display_timer = QTimer(self)
+        self._fleet_display_timer.setSingleShot(True)
+        self._fleet_display_timer.setInterval(100)
+        self._fleet_display_timer.timeout.connect(self._publish_live_fleet_preview)
         self._route_partition = None
 
     def set_mission_route(self, waypoints):
@@ -111,6 +115,9 @@ class MapBridge(QObject):
             }, ensure_ascii=False)
 
         self.clear_mission_route()
+        if (self._route_partition
+                and self._route_partition.get("area_id") == str(area_id)):
+            self._publish_route_partition(None)
         message = (
             f"Đã xóa {removed_routes} tuyến Waypoints và "
             f"{'quỹ đạo tham chiếu' if removed_trajectory else 'không có quỹ đạo tham chiếu'} "
@@ -134,14 +141,27 @@ class MapBridge(QObject):
         )
 
     def set_live_fleet_telemetry(self, states):
-        """Publish all configured fleet states to the main map."""
+        """Keep the latest fleet state for planning and group map updates."""
         if not isinstance(states, (list, tuple)):
             raise ValueError("Telemetry Fleet phải là danh sách UAV.")
         self._live_fleet_telemetry = [
             dict(state) for state in states if isinstance(state, dict)
         ]
+        if not self._fleet_display_timer.isActive():
+            self._fleet_display_timer.start()
+
+    def _publish_live_fleet_preview(self):
+        # The fleet markers only need position and connection/identity state.
+        fields = (
+            "vehicle_id", "label", "marker_color", "lat", "lon",
+            "connected", "telemetry_stale", "identity_status",
+        )
+        display_states = [
+            {key: state.get(key) for key in fields}
+            for state in self._live_fleet_telemetry
+        ]
         self.live_fleet_telemetry_changed.emit(
-            json.dumps(self._live_fleet_telemetry, ensure_ascii=False)
+            json.dumps(display_states, ensure_ascii=False)
         )
 
     def _resolve_route_origin(self, offline_position_json):
@@ -343,6 +363,15 @@ class MapBridge(QObject):
         self.search_areas_saved.emit(
             json.dumps(areas_document, ensure_ascii=False)
         )
+        if self._route_partition and (
+            self._route_partition.get("area_id") not in {
+                area["id"] for area in areas_document["areas"]
+            }
+            or (removed_routes and self._route_partition.get("algorithm") == "waypoints")
+            or (removed_polygonal_trajectories
+                and self._route_partition.get("algorithm") == "polygonal_spiral")
+        ):
+            self._publish_route_partition(None)
         if removed_routes:
             archimedean_note = (
                 " Quỹ đạo Archimedean không còn khu vực tương ứng cũng đã bị xóa."
@@ -383,6 +412,8 @@ class MapBridge(QObject):
             return
 
         if removed_routes:
+            if self._route_partition and self._route_partition["algorithm"] == "waypoints":
+                self._publish_route_partition(None)
             self.status_changed.emit(
                 "Đã xóa tuyến waypoint cũ vì vị trí bắt đầu UAV thay đổi."
             )
@@ -446,6 +477,9 @@ class MapBridge(QObject):
             )
             return
         if cleared_count:
+            if (self._route_partition
+                    and self._route_partition["algorithm"] == "polygonal_spiral"):
+                self._publish_route_partition(None)
             self.status_changed.emit(
                 "Đã xóa quỹ đạo đa giác cũ vì vị trí bắt đầu UAV thay đổi."
             )

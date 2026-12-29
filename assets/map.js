@@ -38,10 +38,12 @@ let savedWaypointRoutePreview = null;
 let waypointRoutePreviewRequestId = 0;
 let liveUavMarker = null;
 const fleetUavMarkers = new Map();
+let fleetLegendKey = '';
 let routePartitionData = null;
 let displayedPolygonalSpiral = null;
-let liveTrackSegments = [];
-let liveTrackSessionActive = false;
+let activeLiveTrack = null;
+let activeLiveTrackPointCount = 0;
+let lastTrackPoint = null;
 let missionRouteData = null;
 let missionTrackedRouteData = null;
 let missionTrackingState = { state: 'IDLE', message: 'Chọn khu vực có tuyến Polygonal Spiral đã lưu.' };
@@ -51,6 +53,7 @@ let missionActionFeedback = null;
 const REFERENCE_TRAJECTORY_COLOR = '#F59E0B';
 const UNASSIGNED_ROUTE_COLOR = '#DC2626';
 const ACTUAL_UAV_TRACK_COLOR = '#10B981';
+const LIVE_TRACK_CHUNK_POINTS = 256;
 const EARTH_RADIUS_M = 6371000;
 
 const savedAreaLayer = L.layerGroup().addTo(map);
@@ -375,7 +378,7 @@ function updateMissionTelemetry(telemetry) {
     document.getElementById('mission-land').disabled = !(connected && fresh && authorized);
 
     updateMissionControls();
-    renderMissionTrackingState(missionTrackingState);
+    renderMissionReadinessStatus();
 }
 
 function setMissionReadinessMessage(message, severity) {
@@ -753,6 +756,7 @@ function isFreshFleetVehicle(state) {
 }
 
 function updateLiveFleet(states) {
+    const hadFreshOrigin = hasFreshRouteOrigin();
     liveFleetTelemetry = Array.isArray(states) ? states.slice() : [];
     const activeIds = new Set();
     liveFleetTelemetry.forEach(state => {
@@ -788,10 +792,11 @@ function updateLiveFleet(states) {
             }).addTo(fleetUavLayer);
             fleetUavMarkers.set(vehicleId, marker);
         } else {
-            marker.setLatLng([lat, lon]);
+            moveMarkerIfChanged(marker, lat, lon);
         }
-        marker.setOpacity(fresh ? 1 : 0.55);
-        marker.bindTooltip(
+        const opacity = fresh ? 1 : 0.55;
+        if (marker.options.opacity !== opacity) marker.setOpacity(opacity);
+        updateMarkerTooltip(marker,
             `${String(state.label || vehicleId)} · `
             + `${fresh ? 'Telemetry Fresh' : (state.telemetry_stale
                 ? 'Telemetry cũ' : 'System ID chưa xác thực')}`
@@ -808,12 +813,17 @@ function updateLiveFleet(states) {
         && typeof state.lat === 'number' && Number.isFinite(state.lat)
         && typeof state.lon === 'number' && Number.isFinite(state.lon)
     ));
-    updateStartPositionButton();
+    if (hadFreshOrigin !== hasFreshRouteOrigin()) updateStartPositionButton();
 }
 
 function renderFleetLegend(states) {
     const host = document.getElementById('fleet-legend-items');
     if (!host) return;
+    const key = JSON.stringify(states.map(state =>
+        [state.vehicle_id, state.label, state.marker_color]
+    ));
+    if (key === fleetLegendKey) return;
+    fleetLegendKey = key;
     host.replaceChildren();
     states.forEach(state => {
         const color = /^#[0-9a-f]{6}$/i.test(String(state.marker_color || ''))
@@ -1200,22 +1210,36 @@ function clearLiveUavMarker() {
     liveUavMarker = null;
 }
 
-function renderLiveTrack() {
-    liveTrackLayer.clearLayers();
-    liveTrackSegments.forEach(points => {
-        if (points.length < 2) return;
-        L.polyline(points, {
+function appendLiveTrackPoint(position) {
+    if (lastTrackPoint
+            && lastTrackPoint[0] === position[0] && lastTrackPoint[1] === position[1]) {
+        return;
+    }
+    if (!activeLiveTrack || activeLiveTrackPointCount >= LIVE_TRACK_CHUNK_POINTS) {
+        // Leaflet reprojects the changed line. Bound its size and keep every
+        // completed chunk on the map, sharing one endpoint with the next.
+        const points = lastTrackPoint ? [lastTrackPoint, position] : [position];
+        activeLiveTrack = L.polyline(points, {
             color: ACTUAL_UAV_TRACK_COLOR,
             weight: 2.6,
             opacity: 0.95
         }).bindTooltip('Đường bay UAV · GPS telemetry').addTo(liveTrackLayer);
-    });
+        activeLiveTrackPointCount = points.length;
+    } else {
+        activeLiveTrack.addLatLng(position);
+        activeLiveTrackPointCount += 1;
+    }
+    lastTrackPoint = position;
+}
+
+function resetLiveTrack() {
+    activeLiveTrack = null;
+    lastTrackPoint = null;
+    liveTrackLayer.clearLayers();
 }
 
 function clearLiveTrack() {
-    liveTrackSegments = hasValidLiveUavPosition(liveUavTelemetry) ? [[]] : [];
-    liveTrackSessionActive = hasValidLiveUavPosition(liveUavTelemetry);
-    liveTrackLayer.clearLayers();
+    resetLiveTrack();
     showMessage('Đã xóa đường bay UAV đang hiển thị. Telemetry mới sẽ được ghi tiếp.');
 }
 
@@ -1231,6 +1255,17 @@ function hasValidLiveUavPosition(telemetry) {
         && telemetry.lon >= -180
         && telemetry.lon <= 180
     );
+}
+
+function moveMarkerIfChanged(marker, lat, lon) {
+    const position = marker.getLatLng();
+    if (position.lat !== lat || position.lng !== lon) marker.setLatLng([lat, lon]);
+}
+
+function updateMarkerTooltip(marker, text) {
+    const tooltip = marker.getTooltip();
+    if (!tooltip) marker.bindTooltip(text);
+    else if (tooltip.getContent() !== text) marker.setTooltipContent(text);
 }
 
 function createUavLocationIcon(color = '#06B6D4') {
@@ -1257,11 +1292,11 @@ function renderOfflineUavPosition() {
 
     const position = [uavPosition.lat, uavPosition.lon];
     if (!uavMarker) {
-        uavMarker = L.marker(position, { icon: createUavLocationIcon() }).addTo(map);
+        uavMarker = L.marker(position, { icon: createUavLocationIcon() })
+            .bindTooltip('Điểm gốc giả lập (offline)').addTo(map);
     } else {
-        uavMarker.setLatLng(position);
+        moveMarkerIfChanged(uavMarker, position[0], position[1]);
     }
-    uavMarker.bindTooltip('Điểm gốc giả lập (offline)');
 }
 
 function updateStartPositionButton() {
@@ -1303,6 +1338,7 @@ function updateStartPositionButton() {
 
 function updateLiveUav(telemetry) {
     const hadLivePosition = hasValidLiveUavPosition(liveUavTelemetry);
+    const wasConnected = liveUavTelemetry.connected === true;
     liveUavTelemetry = telemetry && typeof telemetry === 'object'
         ? Object.assign({}, telemetry)
         : { connected: false };
@@ -1316,25 +1352,19 @@ function updateLiveUav(telemetry) {
         clearDisplayedRoute();
     }
 
-    updateStartPositionButton();
+    if (hadLivePosition !== hasLivePosition
+            || wasConnected !== (liveUavTelemetry.connected === true)) {
+        updateStartPositionButton();
+    }
     if (!hasLivePosition) {
-        liveTrackSessionActive = false;
-        clearLiveUavMarker();
+        activeLiveTrack = null;
+        lastTrackPoint = null;
+        if (liveUavMarker) clearLiveUavMarker();
         return;
     }
 
-    if (!liveTrackSessionActive) {
-        liveTrackSegments.push([]);
-        liveTrackSessionActive = true;
-    }
-
     const position = [liveUavTelemetry.lat, liveUavTelemetry.lon];
-    const activeSegment = liveTrackSegments[liveTrackSegments.length - 1];
-    const previous = activeSegment[activeSegment.length - 1];
-    if (!previous || previous[0] !== position[0] || previous[1] !== position[1]) {
-        activeSegment.push(position);
-        renderLiveTrack();
-    }
+    appendLiveTrackPoint(position);
 
     if (!liveUavMarker) {
         liveUavMarker = L.marker(position, {
@@ -1342,12 +1372,12 @@ function updateLiveUav(telemetry) {
             keyboard: false
         }).addTo(liveUavLayer);
     } else {
-        liveUavMarker.setLatLng(position);
+        moveMarkerIfChanged(liveUavMarker, position[0], position[1]);
     }
 
     const altitude = Number.isFinite(liveUavTelemetry.relative_altitude_m)
         ? `${liveUavTelemetry.relative_altitude_m.toFixed(1)} m` : '—';
-    liveUavMarker.bindTooltip(
+    updateMarkerTooltip(liveUavMarker,
         `UAV 1 · GPS Telemetry Fresh<br>${liveUavTelemetry.lat.toFixed(7)}, `
         + `${liveUavTelemetry.lon.toFixed(7)}<br>Độ cao tương đối: ${altitude}`
     );
@@ -1590,7 +1620,7 @@ document.getElementById('trajectory-algorithm').addEventListener('change', () =>
         missionRouteLayer.clearLayers();
         missionWaypointLayer.clearLayers();
         missionPreviewLayer.clearLayers();
-        liveTrackLayer.clearLayers();
+        resetLiveTrack();
         missionRouteData = null;
         missionTrackedRouteData = null;
         savedWaypointRoutePreview = null;
@@ -2056,9 +2086,7 @@ new QWebChannel(qt.webChannelTransport, channel => {
 
     missionBridge = channel.objects.missionBridge;
     missionBridge.telemetry_changed.connect(telemetryJson => {
-        const telemetry = JSON.parse(telemetryJson);
-        updateLiveUav(telemetry);
-        updateMissionTelemetry(telemetry);
+        updateMissionTelemetry(JSON.parse(telemetryJson));
     });
     missionBridge.tracking_state_changed.connect(stateJson => {
         renderMissionTrackingState(JSON.parse(stateJson));

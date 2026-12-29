@@ -114,7 +114,6 @@ class FleetManager(QObject):
         self.configs = validate_fleet_config(
             DEFAULT_FLEET_CONFIG if configs is None else configs
         )
-        self._client_factory = client_factory or DroneClient
         shared_clients = dict(shared_clients or {})
         configured_ids = {config.vehicle_id for config in self.configs}
         unexpected_shared_ids = set(shared_clients) - configured_ids
@@ -139,7 +138,13 @@ class FleetManager(QObject):
             self._connection_messages[vehicle_id] = "Chưa kết nối UAV."
             client = shared_clients.get(vehicle_id)
             if client is None:
-                client = self._client_factory(self)
+                client = (
+                    client_factory(self) if client_factory is not None
+                    else DroneClient(
+                        self, vehicle_label=config.label,
+                        expected_system_id=config.expected_system_id,
+                    )
+                )
                 self._owned_clients.append(client)
             relay = _ClientRelay(vehicle_id, self)
             client.telemetry_updated.connect(relay.receive_telemetry)
@@ -186,6 +191,10 @@ class FleetManager(QObject):
         if vehicle_id not in self._states:
             raise KeyError(f"Không có UAV với ID '{vehicle_id}'.")
         return dict(self._states[vehicle_id])
+
+    def client_for(self, vehicle_id):
+        """Return the existing worker for a configured vehicle."""
+        return self._clients[vehicle_id]
 
     def fleet_snapshot(self):
         return [self.snapshot_for(vehicle_id) for vehicle_id in self.vehicle_ids()]

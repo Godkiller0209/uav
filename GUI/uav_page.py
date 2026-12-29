@@ -24,6 +24,7 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSplitter,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -34,6 +35,7 @@ from drone.drone_client import (
     TELEMETRY_STALE_TIMEOUT_S,
     DroneClient,
 )
+from drone.offboard_service import MAX_HORIZONTAL_SPEED_M_S
 from mission.mission_service import (
     DEFAULT_ALTITUDE_M,
     DEFAULT_SPEED_M_S,
@@ -48,14 +50,22 @@ from mission.mission_service import (
 
 
 class UavPage(QWidget):
-    """Giao diện UAV 1; MAVSDK chạy nền qua DroneClient."""
+    """Bảng chi tiết của một UAV trong Đội UAV."""
 
     connection_state_changed = pyqtSignal(bool, str)
     telemetry_updated = pyqtSignal(dict)
     mission_workflow_changed = pyqtSignal(str)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, config=None, client=None,
+                 single_uav_mission=True):
         super().__init__(parent)
+        self.vehicle_label = config.label if config else "UAV 1"
+        self.expected_system_id = config.expected_system_id if config else None
+        self.default_connection_uri = (
+            config.connection_uri if config else DEFAULT_CONNECTION_URI
+        )
+        self._owns_client = client is None
+        self._single_uav_mission = single_uav_mission
         self.setObjectName("uavPage")
         self.setStyleSheet(
             "QWidget#uavPage { background: #0d1b2e; }"
@@ -75,6 +85,7 @@ class UavPage(QWidget):
 
         self._connected = False
         self._connecting = False
+        self._disconnecting = False
         self._sitl_control_confirmed = False
         self._telemetry_snapshot = {"connected": False}
         self._route_data = None
@@ -93,13 +104,15 @@ class UavPage(QWidget):
         self._mission_execution_paused = False
         self._mission_start_pending = False
         self._current_card = None
+        self._last_mission_workflow = None
 
         self._create_ui()
         self._connect_signals()
 
-        self.drone_client = DroneClient(self)
+        self.drone_client = client if client is not None else DroneClient(self)
         self._connect_drone_signals()
-        self.drone_client.start()
+        if self._owns_client:
+            self.drone_client.start()
         self._refresh_controls()
 
     def _create_ui(self):
@@ -107,26 +120,125 @@ class UavPage(QWidget):
         root.setContentsMargins(12, 10, 12, 12)
         root.setSpacing(8)
 
-        self.scroll_area = QScrollArea(self)
-        self.scroll_area.setWidgetResizable(True)
-        self.scroll_area.setFrameShape(QScrollArea.NoFrame)
-        root.addWidget(self.scroll_area)
-
-        content = QWidget()
-        content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(4, 4, 4, 8)
-        content_layout.setSpacing(10)
-        self.scroll_area.setWidget(content)
-
-        title = QLabel("UAV 1 · PX4 SITL")
+        title = QLabel(f"{self.vehicle_label} · PX4 SITL")
         title.setStyleSheet("font-size: 20px; font-weight: 700;")
-        content_layout.addWidget(title)
+        root.addWidget(title)
+        root.addWidget(self._create_connection_group())
 
-        content_layout.addWidget(self._create_connection_group())
-        content_layout.addWidget(self._create_telemetry_group())
-        content_layout.addWidget(self._create_manual_controls_group())
-        content_layout.addWidget(self._create_mission_group(), 1)
-        content_layout.addWidget(self._create_log_group())
+        self.readiness_label = QLabel("Chưa sẵn sàng nhận nhóm")
+        self.readiness_label.setTextFormat(Qt.PlainText)
+        self.readiness_label.setWordWrap(True)
+        root.addWidget(self.readiness_label)
+
+        tabs = QTabWidget()
+        tabs.addTab(self._scroll_panel(
+            self._create_telemetry_group(), self._create_manual_controls_group(),
+        ), "Giám sát và điều khiển")
+        mission_setup = self._create_assignment_setup_group()
+        if self._single_uav_mission:
+            mission_tabs = QTabWidget()
+            mission_tabs.addTab(self._scroll_panel(mission_setup), "Nhóm được giao")
+            mission_tabs.addTab(
+                self._scroll_panel(self._create_mission_group()), "Mission đơn UAV 1"
+            )
+            tabs.addTab(mission_tabs, "Mission")
+        else:
+            tabs.addTab(self._scroll_panel(mission_setup), "Mission")
+        tabs.addTab(self._scroll_panel(self._create_log_group()), "Nhật ký")
+        root.addWidget(tabs, 1)
+
+    @staticmethod
+    def _scroll_panel(*sections):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        for section in sections:
+            layout.addWidget(section)
+        layout.addStretch()
+        scroll.setWidget(content)
+        return scroll
+
+    def _create_assignment_setup_group(self):
+        group = QGroupBox("Cấu hình nhóm nhiệm vụ")
+        layout = QFormLayout(group)
+        self.assignment_summary = QLabel("Chưa có nhóm được giao. Tạo tuyến ở trang Bản đồ.")
+        self.assignment_summary.setTextFormat(Qt.PlainText)
+        self.assignment_summary.setWordWrap(True)
+        layout.addRow(self.assignment_summary)
+
+        self.assignment_method = QComboBox()
+        self.assignment_method.addItem("Waypoints", "waypoints")
+        self.assignment_method.addItem("Xoắn ốc đa giác offset", "polygonal_spiral")
+        layout.addRow("Cấu hình cho", self.assignment_method)
+        self.waypoint_group_settings = QWidget()
+        waypoint_form = QFormLayout(self.waypoint_group_settings)
+        waypoint_form.setContentsMargins(0, 0, 0, 0)
+        self.waypoint_group_altitude = self._make_spin_box(
+            1, MAX_RELATIVE_ALTITUDE_M, 3, 0.5
+        )
+        self.waypoint_group_speed = self._make_spin_box(
+            0.5, MAX_WAYPOINT_SPEED_M_S, DEFAULT_SPEED_M_S, 0.5
+        )
+        self.waypoint_group_end_action = QComboBox()
+        self.waypoint_group_end_action.addItem("RTL về Home", "rtl")
+        self.waypoint_group_end_action.addItem("Hạ cánh tại điểm cuối", "land")
+        self.waypoint_group_end_action.addItem("Giữ vị trí tại điểm cuối", "hold")
+        waypoint_form.addRow("Độ cao nhiệm vụ AGL (m)", self.waypoint_group_altitude)
+        waypoint_form.addRow("Tốc độ (m/s)", self.waypoint_group_speed)
+        waypoint_form.addRow("Khi hoàn tất", self.waypoint_group_end_action)
+        layout.addRow(self.waypoint_group_settings)
+
+        self.spiral_group_settings = QWidget()
+        spiral_form = QFormLayout(self.spiral_group_settings)
+        spiral_form.setContentsMargins(0, 0, 0, 0)
+        self.spiral_group_altitude = self._make_spin_box(1, 100, 3, 0.5)
+        self.spiral_group_speed = self._make_spin_box(
+            0.1, MAX_HORIZONTAL_SPEED_M_S, DEFAULT_SPEED_M_S, 0.1
+        )
+        self.spiral_group_gain = self._make_spin_box(0, 100, 0.3, 0.1)
+        spiral_form.addRow("Độ cao nhiệm vụ AGL (m)", self.spiral_group_altitude)
+        spiral_form.addRow("Vận tốc tham chiếu V_ref (m/s)", self.spiral_group_speed)
+        spiral_form.addRow("Hệ số k_e (m⁻¹)", self.spiral_group_gain)
+        layout.addRow(self.spiral_group_settings)
+        self.assignment_method.currentIndexChanged.connect(self._show_assignment_settings)
+        self._show_assignment_settings()
+
+        note = QLabel("Cấu hình nháp lưu trong phiên này. Các nhóm hiện ở chế độ xem trước.")
+        note.setWordWrap(True)
+        layout.addRow(note)
+        return group
+
+    def _show_assignment_settings(self):
+        waypoints = self.assignment_method.currentData() == "waypoints"
+        self.waypoint_group_settings.setVisible(waypoints)
+        self.spiral_group_settings.setVisible(not waypoints)
+
+    def show_assignment(self, partition, group):
+        algorithm = partition.get("algorithm")
+        if algorithm:
+            self.assignment_method.setCurrentIndex(self.assignment_method.findData(algorithm))
+        self.assignment_method.setEnabled(not bool(group))
+        if not group:
+            message = partition.get("assignment_error")
+            if not message:
+                message = (
+                    "UAV này chưa có nhóm được giao." if partition else
+                    "Chưa có nhóm được giao. Tạo tuyến ở trang Bản đồ."
+                )
+            self.assignment_summary.setText(message)
+            return
+        detail = (
+            f"Waypoint {group['start_waypoint_id']} → {group['end_waypoint_id']}"
+            if algorithm == "waypoints"
+            else f"{len(group['segments'])} đoạn · thẳng {group['straight_length_m']:.1f} m"
+        )
+        self.assignment_summary.setText(
+            f"{partition['area_name']} · Nhóm {group['group_index']} · {detail}\n"
+            f"Tuyến tìm kiếm {group['path_length_m']:.1f} m · "
+            f"Tiếp cận {group['approach_distance_m']:.1f} m"
+        )
 
     def _create_connection_group(self):
         group = QGroupBox("Kết nối UAV")
@@ -134,13 +246,14 @@ class UavPage(QWidget):
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Connection URI"))
-        self.connection_uri_input = QLineEdit(DEFAULT_CONNECTION_URI)
+        self.connection_uri_input = QLineEdit(self.default_connection_uri)
+        self.connection_uri_input.setReadOnly(not self._single_uav_mission)
         self.connection_uri_input.setToolTip(
             "URI mặc định cho PX4 SITL. Có thể thay bằng URI MAVLink khác."
         )
         row.addWidget(self.connection_uri_input, 1)
-        self.connect_button = QPushButton("Connect")
-        self.disconnect_button = QPushButton("Disconnect")
+        self.connect_button = QPushButton("Kết nối")
+        self.disconnect_button = QPushButton("Ngắt kết nối")
         row.addWidget(self.connect_button)
         row.addWidget(self.disconnect_button)
         layout.addLayout(row)
@@ -231,6 +344,10 @@ class UavPage(QWidget):
         explanation.setWordWrap(True)
         explanation.setStyleSheet("color: #9db0c9; font-size: 11px;")
         layout.addWidget(explanation)
+        self.manual_result_label = QLabel()
+        self.manual_result_label.setWordWrap(True)
+        self.manual_result_label.setTextFormat(Qt.PlainText)
+        layout.addWidget(self.manual_result_label)
         return group
 
     def _create_mission_group(self):
@@ -393,7 +510,7 @@ class UavPage(QWidget):
         self.disconnect_button.clicked.connect(self.drone_disconnect)
         self.arm_button.clicked.connect(self._call_connected(
             lambda: self._confirm_and_call(
-                "Arm UAV 1? Chỉ tiếp tục khi PX4 SITL/Gazebo đã sẵn sàng.",
+                f"Arm {self.vehicle_label}? Chỉ tiếp tục khi PX4 SITL/Gazebo đã sẵn sàng.",
                 self.drone_client.arm if hasattr(self, "drone_client") else None,
             )
         ))
@@ -406,7 +523,12 @@ class UavPage(QWidget):
         self.hold_button.clicked.connect(self._call_connected(self._hold))
         self.rtl_button.clicked.connect(self._call_connected(self._confirm_rtl))
         self.land_button.clicked.connect(self._call_connected(self._confirm_land))
+        self.sitl_control_checkbox.toggled.connect(
+            self._on_sitl_control_confirmation_changed
+        )
 
+        if not self._single_uav_mission:
+            return
         self.load_mission_button.clicked.connect(self._load_mission)
         self.build_actions_button.clicked.connect(self._build_actions)
         self.create_plan_button.clicked.connect(self._create_mission_plan)
@@ -416,9 +538,6 @@ class UavPage(QWidget):
         )
         self.execute_mission_button.clicked.connect(
             self._call_connected(self._confirm_execute_mission)
-        )
-        self.sitl_control_checkbox.toggled.connect(
-            self._on_sitl_control_confirmation_changed
         )
         self.apply_defaults_button.clicked.connect(self._apply_defaults_to_all)
         self.action_cards.currentItemChanged.connect(self._show_selected_card)
@@ -431,6 +550,8 @@ class UavPage(QWidget):
         self.drone_client.telemetry_updated.connect(self._on_telemetry_updated)
         self.drone_client.log_message.connect(self._append_log)
         self.drone_client.operation_finished.connect(self._on_operation_finished)
+        if not self._single_uav_mission:
+            return
         self.drone_client.mission_progress.connect(self._on_mission_progress)
         self.drone_client.mission_state_changed.connect(self._on_mission_state)
         self.pause_mission_button.clicked.connect(
@@ -444,7 +565,7 @@ class UavPage(QWidget):
         )
 
     def _connect_uav(self):
-        if self._connecting or self._connected:
+        if self._connecting or self._connected or self._disconnecting:
             return
         self._connecting = True
         self.connection_status_label.setText("Đang kết nối MAVSDK tới PX4 SITL…")
@@ -457,6 +578,8 @@ class UavPage(QWidget):
             return "UAV đã kết nối; dùng kết nối hiện tại."
         if self._connecting:
             return "Đang kết nối MAVSDK; hãy đợi trạng thái kết nối."
+        if self._disconnecting:
+            return "Đang ngắt kết nối; hãy đợi trước khi kết nối lại."
         self.connection_uri_input.setText(str(connection_uri or "").strip())
         self._connect_uav()
         return "Đã gửi yêu cầu kết nối qua MAVSDK worker hiện tại."
@@ -485,11 +608,13 @@ class UavPage(QWidget):
         return float(self.takeoff_altitude.value())
 
     def drone_disconnect(self):
+        if self._disconnecting:
+            return
         if self._connected and self._telemetry_snapshot.get("in_air"):
             answer = QMessageBox.warning(
                 self,
                 "UAV đang bay",
-                "Ngắt kết nối sẽ dừng telemetry từ ứng dụng. PX4 tiếp tục theo "
+                f"Ngắt kết nối {self.vehicle_label} sẽ dừng telemetry. PX4 tiếp tục theo "
                 "failsafe đã cấu hình; đây không phải lệnh dừng UAV. Bạn có chắc "
                 "muốn ngắt kết nối không?",
                 QMessageBox.Yes | QMessageBox.No,
@@ -497,6 +622,11 @@ class UavPage(QWidget):
             )
             if answer != QMessageBox.Yes:
                 return
+        if self.sitl_control_checkbox.isChecked():
+            self.sitl_control_checkbox.setChecked(False)
+        self._disconnecting = True
+        self.connection_status_label.setText("Đang ngắt kết nối…")
+        self._refresh_controls()
         self.drone_client.disconnect_drone()
 
     def _on_sitl_control_confirmation_changed(self, confirmed):
@@ -525,12 +655,12 @@ class UavPage(QWidget):
             return
         answer = QMessageBox.question(
             self,
-            "Xác nhận điều khiển UAV",
+            f"Xác nhận điều khiển {self.vehicle_label}",
             message,
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
-        if answer == QMessageBox.Yes and self._require_fresh_telemetry():
+        if answer == QMessageBox.Yes and self._require_sitl_control():
             callback()
 
     def _confirm_disarm(self):
@@ -545,12 +675,12 @@ class UavPage(QWidget):
         answer = QMessageBox.warning(
             self,
             "Xác nhận cất cánh SITL",
-            "Takeoff sẽ điều khiển PX4 SITL cất cánh ngay. Hãy xác nhận môi trường "
+            f"Takeoff sẽ điều khiển {self.vehicle_label} cất cánh ngay. Hãy xác nhận môi trường "
             "đang là PX4 SITL + Gazebo, không phải UAV thật.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
-        if answer == QMessageBox.Yes and self._require_fresh_telemetry():
+        if answer == QMessageBox.Yes and self._require_sitl_control():
             self.drone_client.takeoff(self.takeoff_altitude.value())
 
     def _hold(self):
@@ -584,6 +714,8 @@ class UavPage(QWidget):
     def _on_connection_changed(self, connected, message):
         self._connected = bool(connected)
         self._connecting = bool(not connected and message.startswith("Đang kết nối"))
+        if not self._connecting:
+            self._disconnecting = False
         self.connection_status_label.setText(
             f"{'Connected' if connected else 'Disconnected'} · {message}"
         )
@@ -598,9 +730,10 @@ class UavPage(QWidget):
                 self._on_sitl_control_confirmation_changed(False)
             self._mission_uploaded = False
             self._uploaded_signature = None
-            self.mission_upload_status_label.setText(
-                "Upload: trạng thái không còn xác định sau khi ngắt kết nối"
-            )
+            if self._single_uav_mission:
+                self.mission_upload_status_label.setText(
+                    "Upload: trạng thái không còn xác định sau khi ngắt kết nối"
+                )
             snapshot = dict(self._telemetry_snapshot)
             snapshot["connected"] = False
             snapshot["telemetry_stale"] = True
@@ -617,6 +750,10 @@ class UavPage(QWidget):
 
     def _on_telemetry_updated(self, snapshot):
         self._telemetry_snapshot = dict(snapshot)
+        if (self.expected_system_id is not None
+                and snapshot.get("system_id") != self.expected_system_id
+                and self.sitl_control_checkbox.isChecked()):
+            self.sitl_control_checkbox.setChecked(False)
         telemetry_fresh = (
             snapshot.get("connected") is True
             and snapshot.get("telemetry_stale") is False
@@ -639,7 +776,15 @@ class UavPage(QWidget):
                     )
                 self._emit_mission_workflow_state()
         self.telemetry_updated.emit(dict(snapshot))
+        if self.isVisible():
+            self._render_telemetry(snapshot)
+        self._refresh_controls()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._render_telemetry(self._telemetry_snapshot)
+
+    def _render_telemetry(self, snapshot):
         if snapshot.get("lat") is not None and snapshot.get("lon") is not None:
             position = f"{snapshot['lat']:.7f}, {snapshot['lon']:.7f}"
         else:
@@ -707,10 +852,6 @@ class UavPage(QWidget):
         text = snapshot.get("px4_status_text")
         status_text = f"{severity}: {text}" if text else "—"
         self.telemetry_labels["PX4 status gần nhất"].setText(status_text)
-        if severity in {"CRITICAL", "ALERT", "EMERGENCY"} and text:
-            self.connection_status_label.setText(f"PX4 {severity}: {text}")
-            self.connection_status_label.setStyleSheet("color: #ff8a80;")
-        self._refresh_controls()
 
     @staticmethod
     def _format_number(value, unit):
@@ -758,6 +899,9 @@ class UavPage(QWidget):
         age = self._telemetry_snapshot.get("telemetry_age_s")
         return (
             self._connected
+            and not self._disconnecting
+            and (self.expected_system_id is None
+                 or self._telemetry_snapshot.get("system_id") == self.expected_system_id)
             and not self._telemetry_snapshot.get("telemetry_stale", True)
             and age is not None
             and age <= TELEMETRY_STALE_TIMEOUT_S
@@ -779,8 +923,19 @@ class UavPage(QWidget):
     def _on_operation_finished(self, name, success, message):
         if name == "Worker":
             self._connecting = False
+            self._disconnecting = False
             self.connection_status_label.setText(message)
             self._refresh_controls()
+            return
+        if name in {"Arm", "Disarm", "Takeoff", "Hold", "RTL", "Land"}:
+            self.manual_result_label.setText(f"{name} · {message}")
+            self.manual_result_label.setStyleSheet(
+                "color: #67e8a5;" if success else "color: #ff8a80;"
+            )
+        if not self._single_uav_mission:
+            self._append_log(message)
+            if not success:
+                QMessageBox.warning(self, f"{self.vehicle_label} · {name} thất bại", message)
             return
         if name == "Create MissionPlan":
             signature_is_current = (
@@ -1571,13 +1726,18 @@ class UavPage(QWidget):
         connected = self._connected
         telemetry_ready = self._has_fresh_telemetry()
         control_ready = telemetry_ready and self._sitl_control_confirmed
-        self.connect_button.setEnabled(not connected and not self._connecting)
-        self.disconnect_button.setEnabled(connected)
-        self.sitl_control_checkbox.setEnabled(connected)
+        self.connect_button.setEnabled(
+            not connected and not self._connecting and not self._disconnecting
+        )
+        self.disconnect_button.setEnabled(connected and not self._disconnecting)
+        self.connection_uri_input.setEnabled(self.connect_button.isEnabled())
+        self.sitl_control_checkbox.setEnabled(telemetry_ready)
         for button in (
                 self.arm_button, self.disarm_button, self.takeoff_button,
                 self.hold_button, self.rtl_button, self.land_button):
             button.setEnabled(control_ready)
+        if not self._single_uav_mission:
+            return
         self.pause_mission_button.setEnabled(
             control_ready and self._mission_execution_active
             and not self._mission_execution_paused
@@ -1680,9 +1840,10 @@ class UavPage(QWidget):
         }
 
     def _emit_mission_workflow_state(self):
-        self.mission_workflow_changed.emit(
-            json.dumps(self.mission_workflow_snapshot(), ensure_ascii=False)
-        )
+        state = self.mission_workflow_snapshot()
+        if state != self._last_mission_workflow:
+            self._last_mission_workflow = state
+            self.mission_workflow_changed.emit(json.dumps(state, ensure_ascii=False))
 
     def apply_map_mission_settings(
             self, altitude_m, speed_m_s, start_distance_m, end_action):
@@ -1702,7 +1863,7 @@ class UavPage(QWidget):
         self._refresh_controls()
 
     def closeEvent(self, event):
-        if self.drone_client.isRunning():
+        if self._owns_client and self.drone_client.isRunning():
             if self._connected and self._telemetry_snapshot.get("in_air"):
                 answer = QMessageBox.warning(
                     self,
