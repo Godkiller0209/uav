@@ -1,5 +1,6 @@
 """Metric route partitioning and fleet-origin helpers for M3 previews."""
 
+from copy import deepcopy
 from dataclasses import dataclass
 from itertools import combinations, permutations
 import math
@@ -278,11 +279,16 @@ def _waypoint_partition_is_better(candidate, best):
 
 def _assign_waypoint_groups(points, group_ranges, vehicles):
     """Find the minimum-total-approach bijection with deterministic ties."""
-    starts = [points[start] for start, _ in group_ranges]
+    return _assign_groups_by_approach(
+        [points[start] for start, _ in group_ranges], vehicles
+    )
+
+
+def _assign_groups_by_approach(starts, vehicles):
     best_groups = None
     best_total = None
     tolerance = 1e-9
-    for group_order in permutations(range(len(group_ranges))):
+    for group_order in permutations(range(len(starts))):
         distances = tuple(
             _gps_distance_m(
                 {"lat": vehicle.lat, "lon": vehicle.lon}, starts[group_index]
@@ -296,7 +302,7 @@ def _assign_waypoint_groups(points, group_ranges, vehicles):
             best_total = total
             best_groups = group_order
 
-    assigned = [None] * len(group_ranges)
+    assigned = [None] * len(starts)
     for vehicle, group_index in zip(vehicles, best_groups):
         approach = _gps_distance_m(
             {"lat": vehicle.lat, "lon": vehicle.lon}, starts[group_index]
@@ -324,7 +330,7 @@ def _waypoint_id(point, index):
 
 
 def partition_polygonal_spiral(trajectory, vehicles):
-    """Split line/arc analytic segments by cumulative geometric length."""
+    """Balance straight distance and assign whole analytic arcs to groups."""
     if not isinstance(trajectory, dict):
         raise ValueError("Quỹ đạo Polygonal Spiral không hợp lệ.")
     segments = trajectory.get("segments")
@@ -349,72 +355,114 @@ def partition_polygonal_spiral(trajectory, vehicles):
             raise ValueError(f"Segment {index} phải có chiều dài dương.")
         start = _segment_point(segment.get("start"), origin, f"Segment {index} start")
         end = _segment_point(segment.get("end"), origin, f"Segment {index} end")
-        if previous_xy is not None and math.dist(previous_xy, start["xy"]) > 0.05:
+        if previous_xy is not None and math.dist(previous_xy, start["xy"]) > _EPSILON_M:
             raise ValueError(f"Quỹ đạo bị đứt tại segment {index}.")
         geometry_kind = segment.get("type")
-        if geometry_kind == "circular_arc":
-            parameterization = _arc_parameterization(segment, index)
-        else:
-            parameterization = None
+        is_arc = geometry_kind == "circular_arc"
+        if is_arc:
+            _arc_parameterization(segment, index)
+        straight_length = 0.0 if is_arc else math.dist(start["xy"], end["xy"])
+        if not is_arc and straight_length <= _EPSILON_M:
+            raise ValueError(f"Đoạn thẳng {index} có hai đầu trùng nhau.")
         normalized_segments.append({
             "source": segment,
             "start": start,
             "end": end,
             "length_m": length,
-            "arc": parameterization,
+            "straight_length_m": straight_length,
         })
         total_length += length
         previous_xy = end["xy"]
     if total_length <= _EPSILON_M:
         raise ValueError("Quỹ đạo Polygonal Spiral có tổng chiều dài bằng 0.")
 
-    vehicle_list = _normalize_vehicles(vehicles)
-    result = _empty_partition_result(
-        "polygonal_spiral", total_length, vehicle_list
+    vehicle_list = sorted(
+        _normalize_waypoint_vehicles(vehicles), key=lambda vehicle: vehicle.vehicle_id
     )
-    if not vehicle_list:
+    result = _empty_partition_result("polygonal_spiral", total_length, vehicle_list)
+    straight_total = sum(segment["straight_length_m"] for segment in normalized_segments)
+    result.update({
+        "partition_method": "equal_straight_length_then_minimum_approach",
+        "total_straight_length_m": straight_total,
+    })
+    count = len(vehicle_list)
+    if not count:
+        result["assignment_error"] = "Không có UAV đủ điều kiện nhận quỹ đạo."
+        return result
+    if count > 3:
+        result["assignment_error"] = "Phân công quỹ đạo này hỗ trợ tối đa 3 UAV."
+        return result
+    if count > 1 and straight_total <= _EPSILON_M:
+        result["assignment_error"] = "Tuyến không có đoạn thẳng để chia cho nhiều UAV."
         return result
 
-    count = len(vehicle_list)
-    for part_index, vehicle in enumerate(vehicle_list):
-        part_start = total_length * part_index / count
-        part_end = total_length * (part_index + 1) / count
-        fragments = []
+    groups = _split_spiral_groups(normalized_segments, straight_total, count, origin)
+    starts = [group[0]["start"] for group in groups]
+    assignments, total_approach = _assign_groups_by_approach(starts, vehicle_list)
+    result["total_approach_distance_m"] = total_approach
+    path_cursor = 0.0
+    for index, fragments in enumerate(groups):
+        vehicle, approach = assignments[index]
         display_points = []
-        segment_cursor = 0.0
-        for normalized in normalized_segments:
-            segment_end = segment_cursor + normalized["length_m"]
-            overlap_start = max(segment_cursor, part_start)
-            overlap_end = min(segment_end, part_end)
-            if overlap_end - overlap_start > _EPSILON_M:
-                first_fraction = (
-                    overlap_start - segment_cursor
-                ) / normalized["length_m"]
-                second_fraction = (
-                    overlap_end - segment_cursor
-                ) / normalized["length_m"]
-                fragment = _segment_fragment(
-                    normalized, first_fraction, second_fraction, origin
-                )
-                fragments.append(fragment)
-                for point in _sample_fragment(fragment, origin):
-                    _append_distinct(display_points, point)
-            segment_cursor = segment_end
-
-        if len(display_points) < 2 or not fragments:
-            raise ValueError(
-                f"Không thể tạo phần tuyến liên tục cho {vehicle.vehicle_id}."
-            )
+        for fragment in fragments:
+            for point in _sample_fragment(fragment, origin):
+                _append_distinct(display_points, point)
+        path_length = sum(fragment["length_m"] for fragment in fragments)
         result["partitions"].append({
             **_vehicle_data(vehicle),
-            "partition_index": part_index + 1,
-            "start_distance_m": part_start,
-            "end_distance_m": part_end,
-            "path_length_m": part_end - part_start,
+            "group_index": index + 1,
+            "partition_index": index + 1,
+            "start": fragments[0]["start"],
+            "end": fragments[-1]["end"],
+            "start_distance_m": path_cursor,
+            "end_distance_m": path_cursor + path_length,
+            "path_length_m": path_length,
+            "straight_length_m": sum(
+                math.dist(
+                    _segment_point(fragment["start"], origin, "Đầu đoạn")["xy"],
+                    _segment_point(fragment["end"], origin, "Cuối đoạn")["xy"],
+                )
+                for fragment in fragments
+                if fragment["type"] != "circular_arc"
+            ),
+            "approach_start": {"lat": vehicle.lat, "lon": vehicle.lon},
+            "approach_distance_m": approach,
             "points": display_points,
             "segments": fragments,
         })
+        path_cursor += path_length
     return result
+
+
+def _split_spiral_groups(segments, straight_total, count, origin):
+    cuts = [straight_total * index / count for index in range(1, count)]
+    # Keep the comparison tolerance smaller than the gap between cut targets.
+    tolerance = min(_EPSILON_M, straight_total / count / 4)
+    groups = [[]]
+    cursor = 0.0
+    cut_index = 0
+    for segment in segments:
+        length = segment["straight_length_m"]
+        if length == 0.0:
+            groups[-1].append(deepcopy(segment["source"]))
+            continue
+
+        end = cursor + length
+        start_fraction = 0.0
+        while cut_index < len(cuts) and cuts[cut_index] <= end + tolerance:
+            cut = cuts[cut_index]
+            fraction = 1.0 if abs(end - cut) <= tolerance else (cut - cursor) / length
+            groups[-1].append(_line_fragment(segment, start_fraction, fraction, origin))
+            # Close the group before processing the next segment, including arcs.
+            groups.append([])
+            start_fraction = fraction
+            cut_index += 1
+        if start_fraction < 1.0:
+            groups[-1].append(_line_fragment(segment, start_fraction, 1.0, origin))
+        cursor = end
+    if len(groups) != count or any(not group for group in groups):
+        raise ValueError("Không thể tạo đủ nhóm quỹ đạo liên tiếp.")
+    return groups
 
 
 def _empty_partition_result(algorithm, total_length, vehicles):
@@ -425,27 +473,6 @@ def _empty_partition_result(algorithm, total_length, vehicles):
         "vehicle_ids": [vehicle.vehicle_id for vehicle in vehicles],
         "partitions": [],
     }
-
-
-def _normalize_vehicles(vehicles):
-    normalized = []
-    for vehicle in vehicles:
-        if isinstance(vehicle, FleetVehicle):
-            normalized.append(vehicle)
-        elif isinstance(vehicle, dict):
-            normalized.append(FleetVehicle(
-                vehicle_id=str(vehicle["vehicle_id"]),
-                label=str(vehicle["label"]),
-                marker_color=str(vehicle["marker_color"]),
-                lat=0.0,
-                lon=0.0,
-            ))
-        else:
-            raise ValueError("Cấu hình UAV phân công không hợp lệ.")
-    ids = [vehicle.vehicle_id for vehicle in normalized]
-    if len(set(ids)) != len(ids):
-        raise ValueError("Danh sách UAV phân công có vehicle_id bị trùng.")
-    return tuple(normalized)
 
 
 def _normalize_waypoint_vehicles(vehicles):
@@ -582,73 +609,41 @@ def _arc_parameterization(segment, index):
     }
 
 
-def _segment_fragment(segment, first_fraction, second_fraction, origin):
+def _line_fragment(segment, first_fraction, second_fraction, origin):
     source = segment["source"]
+    if first_fraction == 0.0 and second_fraction == 1.0:
+        return deepcopy(source)
     start_xy = segment["start"]["xy"]
     end_xy = segment["end"]["xy"]
-    arc = segment["arc"]
-    first = _segment_xy_at(start_xy, end_xy, arc, first_fraction)
-    second = _segment_xy_at(start_xy, end_xy, arc, second_fraction)
-    start = _unproject_point(first, (
-        origin["lat"], origin["lon"], math.cos(math.radians(origin["lat"]))
-    ))
-    end = _unproject_point(second, (
-        origin["lat"], origin["lon"], math.cos(math.radians(origin["lat"]))
-    ))
+    first = _interpolate_xy(start_xy, end_xy, first_fraction)
+    second = _interpolate_xy(start_xy, end_xy, second_fraction)
+    frame = (origin["lat"], origin["lon"], math.cos(math.radians(origin["lat"])))
+    start = (deepcopy(source["start"]) if first_fraction == 0.0
+             else _unproject_point(first, frame))
+    end = (deepcopy(source["end"]) if second_fraction == 1.0
+           else _unproject_point(second, frame))
     start.update({"x_m": first[0], "y_m": first[1]})
     end.update({"x_m": second[0], "y_m": second[1]})
-
-    if arc is None:
-        dx = second[0] - first[0]
-        dy = second[1] - first[1]
-        geometry = {
-            "kind": "line",
-            "parameterization": {
-                "origin_xy_m": [first[0], first[1]],
-                "direction_xy_m": [dx, dy],
-                "t_start": 0.0,
-                "t_end": 1.0,
-            },
-        }
-    else:
-        geometry = {
-            "kind": "circular_arc",
-            "center": _unproject_point(arc["center_xy_m"], (
-                origin["lat"], origin["lon"],
-                math.cos(math.radians(origin["lat"])),
-            )),
-            "radius_m": arc["radius_m"],
-            "theta_start_rad": (
-                arc["theta_start_rad"]
-                + arc["theta_sweep_rad"] * first_fraction
-            ),
-            "theta_sweep_rad": (
-                arc["theta_sweep_rad"]
-                * (second_fraction - first_fraction)
-            ),
-            "parameterization": {
-                "center_xy_m": list(arc["center_xy_m"]),
-                "radius_m": arc["radius_m"],
-                "theta_start_rad": (
-                    arc["theta_start_rad"]
-                    + arc["theta_sweep_rad"] * first_fraction
-                ),
-                "theta_sweep_rad": (
-                    arc["theta_sweep_rad"]
-                    * (second_fraction - first_fraction)
-                ),
-                "t_start": 0.0,
-                "t_end": 1.0,
-            },
-        }
+    dx, dy = second[0] - first[0], second[1] - first[1]
+    length = math.hypot(dx, dy)
     fragment = {
+        "index": source.get("index"),
         "source_segment_index": source.get("index"),
         "type": source.get("type", "boundary_scan"),
         "layer_index": source.get("layer_index"),
         "start": start,
         "end": end,
-        "length_m": segment["length_m"] * (second_fraction - first_fraction),
-        "geometry": geometry,
+        "length_m": length,
+        "tangent_xy": [dx / length, dy / length],
+        "geometry": {
+            "kind": "line",
+            "parameterization": {
+                "origin_xy_m": list(first),
+                "direction_xy_m": [dx, dy],
+                "t_start": 0.0,
+                "t_end": 1.0,
+            },
+        },
     }
     return fragment
 
@@ -673,17 +668,8 @@ def _sample_fragment(fragment, origin):
         point = _unproject_point(xy, projected_origin)
         point.update({"x_m": xy[0], "y_m": xy[1]})
         points.append(point)
+    points[0], points[-1] = fragment["start"], fragment["end"]
     return points
-
-
-def _segment_xy_at(start_xy, end_xy, arc, fraction):
-    if arc is None:
-        return _interpolate_xy(start_xy, end_xy, fraction)
-    theta = arc["theta_start_rad"] + arc["theta_sweep_rad"] * fraction
-    center = arc["center_xy_m"]
-    radius = arc["radius_m"]
-    return (center[0] + radius * math.cos(theta),
-            center[1] + radius * math.sin(theta))
 
 
 def _append_distinct(points, point):

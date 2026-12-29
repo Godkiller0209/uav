@@ -214,18 +214,21 @@ class MapBridge(QObject):
                 + f"{partition['total_approach_distance_m']:.1f} m. "
                 + "Preview chưa gửi nhiệm vụ lên PX4."
             )
-        if not parts:
+        if partition.get("assignment_error"):
             return (
-                origin_note
-                + " Chưa có UAV Fresh để phân công; chỉ hiển thị tuyến chung."
+                origin_note + " " + partition["assignment_error"]
+                + " Chỉ hiển thị tuyến chung."
             )
         details = ", ".join(
-            f"{part['label']} {part['path_length_m']:.1f} m"
+            f"nhóm {part['group_index']} → {part['label']}: "
+            f"đoạn thẳng {part['straight_length_m']:.1f} m, "
+            f"tổng tuyến {part['path_length_m']:.1f} m, "
+            f"tiếp cận {part['approach_distance_m']:.1f} m"
             for part in parts
         )
         return (
             origin_note
-            + f" Chia đều {partition['total_path_length_m']:.1f} m theo chiều dài: "
+            + f" Chia theo {partition['total_straight_length_m']:.1f} m đoạn thẳng: "
             f"{details}. Đây là preview, chưa gửi nhiệm vụ lên PX4."
         )
 
@@ -809,7 +812,8 @@ class MapBridge(QObject):
             trajectory["route_version"] = route_version
             adapt_polygonal_spiral(trajectory, expected_area_id=area["id"])
             partition = partition_polygonal_spiral(
-                trajectory, active_vehicles
+                trajectory,
+                waypoint_ready_fleet_vehicles(self._live_fleet_telemetry or []),
             )
             partition.update({
                 "area_id": area["id"],

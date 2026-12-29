@@ -39,6 +39,7 @@ let waypointRoutePreviewRequestId = 0;
 let liveUavMarker = null;
 const fleetUavMarkers = new Map();
 let routePartitionData = null;
+let displayedPolygonalSpiral = null;
 let liveTrackSegments = [];
 let liveTrackSessionActive = false;
 let missionRouteData = null;
@@ -48,7 +49,7 @@ let missionTelemetry = { connected: false, telemetry_stale: true };
 let missionActionFeedback = null;
 
 const REFERENCE_TRAJECTORY_COLOR = '#F59E0B';
-const UNASSIGNED_WAYPOINT_COLOR = '#DC2626';
+const UNASSIGNED_ROUTE_COLOR = '#DC2626';
 const ACTUAL_UAV_TRACK_COLOR = '#10B981';
 const EARTH_RADIUS_M = 6371000;
 
@@ -164,7 +165,7 @@ function loadMissionRoutePreview() {
             route = { is_valid: false, error: 'Không đọc được tuyến đã lưu.' };
         }
         missionRouteData = route.is_valid ? route : null;
-        if (missionRouteData) {
+        if (missionRouteData && !displayedPolygonalSpiral) {
             missionRouteData.segments.forEach(segment => {
                 L.polyline(
                     pathSegmentLatLngs(segment, missionRouteData.local_frame_origin),
@@ -638,6 +639,7 @@ function clearDisplayedRoute() {
     polygonalSpiralLayer.clearLayers();
     assignedRouteLayer.clearLayers();
     routePartitionData = null;
+    displayedPolygonalSpiral = null;
     clearAssignmentLegend();
     routeStartPosition = null;
     routeStartSource = null;
@@ -645,10 +647,19 @@ function clearDisplayedRoute() {
 
 function renderRoutePartition(partition) {
     const isWaypoints = partition?.algorithm === 'waypoints';
+    const isPolygonalSpiral = partition?.algorithm === 'polygonal_spiral';
     if (isWaypoints && (
         document.getElementById('trajectory-algorithm').value !== 'waypoints'
         || !waypointPreviewMatchesCurrentSettings(savedWaypointRoutePreview)
         || partition.route_version !== savedWaypointRoutePreview.route_version
+    )) {
+        return;
+    }
+    if (isPolygonalSpiral && (
+        document.getElementById('trajectory-algorithm').value !== 'polygonal_spiral'
+        || !displayedPolygonalSpiral
+        || partition.area_id !== displayedPolygonalSpiral.area_id
+        || partition.route_version !== displayedPolygonalSpiral.route_version
     )) {
         return;
     }
@@ -663,26 +674,35 @@ function renderRoutePartition(partition) {
     const visibleParts = routePartitionData.partitions.filter(partitionPart =>
         Array.isArray(partitionPart.points) && partitionPart.points.length >= 2
     );
+    const hasAssignments = !partition.assignment_error
+        && visibleParts.length > 0
+        && visibleParts.length === partition.partitions.length;
     if (isWaypoints) {
         routeLayer.clearLayers();
         missionRouteLayer.clearLayers();
-        if (partition.assignment_error || !visibleParts.length
-                || visibleParts.length !== partition.partitions.length) {
+        if (!hasAssignments) {
             renderUnassignedWaypointLine(savedWaypointRoutePreview.waypoints);
             return;
         }
     }
+    if (isPolygonalSpiral) {
+        missionPreviewLayer.clearLayers();
+        if (!hasAssignments) {
+            renderUnassignedPolygonalSpiral(displayedPolygonalSpiral);
+            return;
+        }
+        polygonalSpiralLayer.clearLayers();
+    }
     visibleParts.forEach((part, index) => {
         const color = /^#[0-9a-f]{6}$/i.test(String(part.marker_color || ''))
             ? part.marker_color : '#64748B';
-        const previewPoints = isWaypoints
-            ? [part.approach_start, ...part.points] : part.points;
+        const previewPoints = [part.approach_start, ...part.points];
         const points = previewPoints.map(point => [Number(point.lat), Number(point.lon)]);
         L.polyline(points, {
             color,
             weight: 4,
             opacity: 0.95,
-            ...(isWaypoints ? { dashArray: '8, 7' } : {}),
+            dashArray: '8, 7',
             lineCap: 'round',
             lineJoin: 'round'
         }).bindTooltip(
@@ -692,9 +712,10 @@ function renderRoutePartition(partition) {
                 ? `<br>${String(part.start_waypoint_id)} → `
                     + `${String(part.end_waypoint_id)}`
                     + `<br>Tiếp cận ${Number(part.approach_distance_m).toFixed(1)} m`
-                : '')
+                : `<br>Đoạn thẳng ${Number(part.straight_length_m).toFixed(1)} m`
+                    + `<br>Tiếp cận ${Number(part.approach_distance_m).toFixed(1)} m`)
         ).addTo(assignedRouteLayer);
-        addAssignmentLegendItem(`Tuyến ${part.label}`, color, isWaypoints);
+        addAssignmentLegendItem(`Tuyến ${part.label}`, color, true);
     });
 
 }
@@ -852,12 +873,12 @@ function waypointPreviewMatchesCurrentSettings(route) {
 
 function renderUnassignedWaypointLine(waypoints) {
     L.polyline(waypoints.map(point => [Number(point.lat), Number(point.lon)]), {
-        color: UNASSIGNED_WAYPOINT_COLOR,
+        color: UNASSIGNED_ROUTE_COLOR,
         weight: 3,
         opacity: 0.9,
         dashArray: '8, 7'
     }).addTo(routeLayer);
-    addAssignmentLegendItem('Waypoints chưa phân công', UNASSIGNED_WAYPOINT_COLOR, true);
+    addAssignmentLegendItem('Waypoints chưa phân công', UNASSIGNED_ROUTE_COLOR, true);
 }
 
 function renderWaypointRoutePreview(route = savedWaypointRoutePreview) {
@@ -1022,26 +1043,12 @@ function renderPolygonalSpiral(trajectory) {
         spiralLayer.clearLayers();
     }
     polygonalSpiralLayer.clearLayers();
+    missionPreviewLayer.clearLayers();
+    displayedPolygonalSpiral = trajectory;
     assignedRouteLayer.clearLayers();
     routePartitionData = null;
     clearAssignmentLegend();
-
-    trajectory.segments.forEach(segment => {
-        const tooltipText = formatUavRelativeEquation(segment);
-        const segmentName = segment.type === 'terminal_transition'
-            ? 'Đường vào trọng tâm'
-            : segment.type === 'circular_arc'
-                ? 'Cung bo góc'
-            : segment.type === 'transition'
-                ? 'Đường chuyển lớp' : 'Đường quét cạnh';
-        L.polyline(pathSegmentLatLngs(segment, trajectory.local_frame_origin), {
-            color: REFERENCE_TRAJECTORY_COLOR,
-            weight: 2.5,
-            opacity: 0.95,
-            dashArray: '8, 7'
-        }).bindTooltip(`${segmentName}<br>${tooltipText}`, { sticky: true })
-            .addTo(polygonalSpiralLayer);
-    });
+    renderUnassignedPolygonalSpiral(trajectory);
 
     const transitionCount = trajectory.segments.filter(
         segment => segment.type === 'transition'
@@ -1065,6 +1072,28 @@ function renderPolygonalSpiral(trajectory) {
         + `R yêu cầu ${Number(trajectory.smoothing_radius_m || 0).toFixed(1)} m; `
         + `${skippedSmoothing} góc không bo do giới hạn hình học.`
     );
+}
+
+function renderUnassignedPolygonalSpiral(trajectory) {
+    polygonalSpiralLayer.clearLayers();
+    addAssignmentLegendItem('Quỹ đạo chưa phân công', UNASSIGNED_ROUTE_COLOR, true);
+    trajectory.segments.forEach(segment => {
+        const segmentName = segment.type === 'terminal_transition'
+            ? 'Đường vào trọng tâm'
+            : segment.type === 'circular_arc'
+                ? 'Cung bo góc'
+                : segment.type === 'transition'
+                    ? 'Đường chuyển lớp' : 'Đường quét cạnh';
+        L.polyline(pathSegmentLatLngs(segment, trajectory.local_frame_origin), {
+            color: UNASSIGNED_ROUTE_COLOR,
+            weight: 2.5,
+            opacity: 0.95,
+            dashArray: '8, 7'
+        }).bindTooltip(
+            `${segmentName}<br>${formatUavRelativeEquation(segment)}`,
+            { sticky: true }
+        ).addTo(polygonalSpiralLayer);
+    });
 }
 
 function pathSegmentLatLngs(segment, localFrameOrigin) {

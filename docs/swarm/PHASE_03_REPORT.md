@@ -28,11 +28,11 @@ gửi MissionPlan, không Start Mission và không gửi lệnh Offboard.
 - Nếu không có UAV đủ điều kiện hoặc không đủ cạnh dài dương để tạo K nhóm,
   tuyến Waypoints chung vẫn hiển thị nhưng không phát ra bất kỳ phân công một
   phần nào. Trường assignment_error nêu rõ lý do.
-- Polygonal Spiral được chia theo tổng `length_m` analytic của các đoạn line
-  và cung tròn. Fragment giữ loại hình học, chiều dài, thứ tự và tham số line/
-  arc; cung chỉ được lấy mẫu GPS để vẽ preview. Hai UAV kề nhau dùng chung
-  điểm biên để không hở đường. Cách chia Polygonal Spiral không đổi trong lần
-  cập nhật Mission Waypoints này.
+- Polygonal Spiral chia tại các mốc đều theo tổng chiều dài đoạn thẳng.
+  Cung được giữ nguyên phương trình và miền tham số. Nếu mốc trùng đầu cung,
+  toàn bộ cung thuộc nhóm sau. Mỗi UAV đủ điều kiện nhận một nhóm theo
+  phương án có tổng khoảng cách tiếp cận nhỏ nhất. Preview hiển thị riêng
+  chiều dài đoạn thẳng, tổng tuyến gồm các cung và khoảng cách tiếp cận.
 - `GUI/main_window.py` đẩy snapshot `FleetManager` sang `MapBridge`. Map chính
   hiển thị các marker đang kết nối; UAV 1 tiếp tục dùng marker cyan hiện có,
   UAV còn lại dùng màu cấu hình riêng. Generate vẽ route từng UAV cùng màu
@@ -93,9 +93,10 @@ gửi MissionPlan, không Start Mission và không gửi lệnh Offboard.
    nhất thiết phải bằng nhau tuyệt đối. Tooltip có waypoint đầu/cuối và khoảng
    cách tiếp cận.
 5. Chuyển sang **Xoắn ốc đa giác offset**, nhập spacing/bán kính bo và bấm
-   **Generate**. Kiểm tra route từng UAV vẫn theo đúng thứ tự tuyến; phần line
-   và cung được vẽ liên tục, màu khớp UAV. Tooltip hiển thị chiều dài từng
-   phần.
+   **Generate**. Kiểm tra màu đổi tại đúng ranh giới đã chia. Tooltip hiển thị
+   chiều dài đoạn thẳng, tổng tuyến và khoảng cách tiếp cận. So sánh chiều dài
+   đoạn thẳng giữa các nhóm. Tổng tuyến có thể khác nhau do số cung và độ dài
+   cung khác nhau.
 6. Thử kết nối lần lượt một, hai và ba UAV. Khi có một UAV Fresh, gốc phải
    trùng vị trí của nó; với hai UAV, gốc phải ở trung điểm metric; với ba,
    gốc phải ở trọng tâm metric. Dòng trạng thái Generate nêu ID UAV dùng làm

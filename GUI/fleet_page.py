@@ -277,8 +277,8 @@ class FleetPage(QWidget):
         issues = waypoint_readiness_issues(snapshot)
         readiness = fields["readiness"]
         readiness.setText(
-            "Chưa sẵn sàng nhận nhóm Waypoints · " + " · ".join(issues)
-            if issues else "Sẵn sàng nhận nhóm Waypoints"
+            "Chưa sẵn sàng nhận nhóm · " + " · ".join(issues)
+            if issues else "Sẵn sàng nhận nhóm"
         )
         readiness_style = (
             "color: #ff7676; font-weight: 700;" if issues
