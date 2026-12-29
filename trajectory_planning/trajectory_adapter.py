@@ -420,7 +420,8 @@ def adapt_polygonal_spiral(trajectory, expected_area_id=None):
     )
 
     start_source = trajectory.get("start_source")
-    if start_source is not None and start_source not in {"telemetry", "manual"}:
+    if start_source is not None and start_source not in {
+            "telemetry", "manual", "fleet_centroid"}:
         raise ValueError("start_source của quỹ đạo không được hỗ trợ.")
 
     return AdaptedPolygonalSpiral(

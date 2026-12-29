@@ -26,42 +26,30 @@ luồng Mission cũ được giữ lại để tiếp tục dùng.
 - Kết quả Spiral gồm GPS và XY theo local frame (có ghi gốc frame), spacing,
   bán kính ban đầu, hệ số tăng bán kính, chiều dài, Coverage Ratio ước lượng,
   vi phạm biên theo phép clip, số discontinuity và chỉ số đổi hướng/độ cong.
-- `DroneClient` dùng MAVSDK 4.0.6 trong QThread/event loop riêng. Phase 1 chuẩn
-  hóa telemetry thành `VehicleState`: GPS, local position và velocity N/E/D,
-  System ID, timestamp UTC, tuổi dữ liệu và nhãn nguồn vị trí. UI đánh dấu
-  stale và khóa các nút điều khiển khi chưa nhận mẫu mới hoặc telemetry quá 5 giây.
-- Phase 2 lệnh cơ bản/safety được người dùng xác nhận thành công trên SITL.
-- Phase 1 và Phase 3 được người dùng xác nhận hoàn thành trên SITL: GPS gần
-  origin, NED/Fresh, disconnect stale/source reset, reconnect và 11 coordinate
-  tests đạt.
-- Phase 5 hoàn thành theo xác nhận của người dùng: NCTEF offline cho một
-  đường thẳng, có trang **Bản đồ + Test thuật toán**. Trang không dùng telemetry
-  và không gửi lệnh tới PX4. Bám nhiều đoạn được bổ sung và nghiệm thu ở Phase 8.
-- Phase 6 Offboard được nghiệm thu trong luồng bám tích hợp Phase 7 theo xác nhận
-  người dùng; không có xác nhận riêng cho lượt thử Offboard độc lập.
-- Phase 7 **hoàn thành theo xác nhận người dùng trên PX4 SITL**: NCTEF dùng
-  telemetry thật để bám một đoạn AB. Chi tiết từng phép đo SITL không được ghi lại.
-- Phase 8 **hoàn thành theo xác nhận người dùng trên PX4 SITL**: tab Mission trên
-  bản đồ chính bám toàn tuyến Polygonal Spiral nhiều segment, có chặng tiếp cận,
-  Pause/Resume/Stop. Kết quả xác nhận trước đây dùng Hold sau tuyến; code hiện
-  chuyển sang RTL tự động, phần đổi này chưa được kiểm tra trên SITL.
-- Bổ sung hiện tại cho tuyến Polygonal Spiral: cung quét lớp offset cuối dừng
-  trước khi khép kín, sau đó có segment bậc nhất vào trọng tâm lớp cuối. Code đã
-  triển khai; phần bổ sung này cần được kiểm tra lại trên PX4 SITL.
+- `DroneClient` dùng MAVSDK 4.0.6 trong QThread/event loop riêng. `VehicleState`
+  chuẩn hóa GPS, local position/velocity NED, System ID, nguồn và freshness.
+  Telemetry stale khóa các nút điều khiển.
+- GUI hỗ trợ Waypoint Mission và continuous Polygonal Spiral tracking. Mission
+  dùng MAVSDK Mission API; tracking dùng NCTEF/Offboard. Hai executor dùng cùng
+  hình học tham chiếu nhưng không dùng chung luồng điều khiển.
+- Polygonal Spiral lưu line/arc analytic, có transition vào trọng tâm lớp cuối,
+  tiếp cận tuyến và kết thúc bằng RTL. Flight logging lưu samples/events cho cả
+  Waypoints và continuous tracking trong `data/flight_logs.db`; trang Phân tích
+  hiển thị các flight theo phương thức bay.
 - Planner Polygonal Spiral có tùy chọn bo góc analytic bằng cung tròn. Bán
   kính GUI mặc định 1 m; planner giảm bán kính ở đoạn ngắn để giữ ít nhất một
   nửa mỗi đoạn thẳng. JSON lưu phương trình tham số; bản đồ lấy mẫu cung chỉ
   để vẽ. Tracker bám cung theo tiếp tuyến và giữ độ lớn vận tốc đặt bằng V_ref
-  trên cả đoạn thẳng lẫn đoạn cong. Cần tạo lại tuyến cũ để nhận cung; thay đổi
-  này chưa được xác nhận trên SITL.
-- Phase 9 ghi samples/events của cả Waypoints Mission và bám quỹ đạo vào SQLite
-  `data/flight_logs.db`; trang Phân tích gắn nhãn từng kiểu bay và hiển thị
-  metrics tương ứng. Waypoints có Pause/Resume/Stop · Hold. Code đã triển khai;
-  chưa được xác nhận bằng lượt SITL Phase 9.
-- PX4 từng báo `Yaw estimate error`; kiểm tra trạng thái preflight hiện tại và
-  không Arm/Takeoff nếu cảnh báo còn.
-- Chưa triển khai profile độ cao theo tuyến, Cascaded PID, Backstepping hay
-  điều phối nhiều UAV. Xuất CSV chưa thuộc phạm vi Phase 9 hiện tại.
+  trên cả đoạn thẳng lẫn đoạn cong. Tạo lại tuyến cũ để nhận cung mới.
+- Trước mỗi lượt PX4 SITL, kiểm tra preflight và failsafe; không Arm/Takeoff
+  khi PX4 đang báo lỗi nghiêm trọng.
+- Hệ thống đa UAV: M0–M2 đã hoàn thành theo xác nhận người dùng. M3 đã có
+  preview chia tuyến theo chiều dài và đang chờ kiểm tra GUI. Xem
+  [roadmap đa UAV](docs/swarm/multi_uav_roadmap.md),
+  [báo cáo M0](docs/swarm/PHASE_00_PROJECT_ANALYSIS.md) và
+  [báo cáo M1](docs/swarm/PHASE_01_REPORT.md),
+  [báo cáo M2](docs/swarm/PHASE_02_REPORT.md),
+  [báo cáo M3](docs/swarm/PHASE_03_REPORT.md).
 
 ## Phương pháp Archimedean Spiral
 
@@ -156,9 +144,8 @@ Tắt môi trường ảo bằng `deactivate`. Trên Windows PowerShell, bật b
 
 ## Kết nối PX4 SITL, xem telemetry và điều khiển cơ bản
 
-Kết nối/telemetry thuộc Phase 1. Các action thủ công thuộc Phase 2; Phase 2
-được người dùng xác nhận thành công trên SITL. Chưa có điều khiển bám quỹ đạo
-hay Offboard. Chỉ kiểm thử với SITL:
+Trang UAV hiển thị telemetry và cung cấp điều khiển thủ công; trang Bản đồ có
+workflow Mission Waypoints và continuous tracking riêng. Chỉ kiểm thử với SITL:
 
 1. Khởi chạy PX4/Gazebo bằng `make px4_sitl gz_x500`.
 2. Trong môi trường Python của dự án, chạy `python main.py`.
@@ -177,11 +164,10 @@ hay Offboard. Chỉ kiểm thử với SITL:
    xác nhận UAV đang bay; RTL cần Home. Ngắt kết nối khi đang bay yêu cầu xác nhận
    riêng. Telemetry stale khóa action cả ở GUI lẫn DroneClient.
 
-Các điều kiện safety có mock tests; người dùng đã xác nhận các action Phase 2
-trên SITL. GUI chưa hỗ trợ điều khiển UAV thật. Người dùng cũng đã xác nhận
-Phase 1 connect/disconnect/reconnect và telemetry stale trên SITL.
+Các điều kiện safety có mock tests. GUI chỉ dùng để điều khiển PX4 SITL/Gazebo,
+không điều khiển UAV thật.
 
-## Phase 3: home SITL và hệ tọa độ
+## Home SITL và hệ tọa độ
 
 `trajectory_planning/coordinate_transform.py` cung cấp các phép đổi:
 
@@ -277,8 +263,7 @@ một đoạn riêng để không nối liền qua khoảng mất tín hiệu.
 
 ## Dùng trang Bản đồ + Test thuật toán
 
-Phase 5 thêm trang kiểm thử NCTEF offline trong thanh điều hướng bên trái.
-Trang nhận vị trí theo local NED ngang (North/East, mét), chạy controller
+Trang **Test NCTEF** nhận vị trí theo local NED ngang (North/East, mét), chạy controller
 Python và vẽ hình học/vector lên bản đồ. Cần Internet để tải nền OpenStreetMap.
 
 1. Chạy GUI bằng `.venv/bin/python main.py` hoặc lệnh trong phần bắt đầu nhanh.
@@ -315,15 +300,14 @@ API và không gửi lệnh MAVSDK/Offboard. NCTEF là controller ngang 2D với
 `v_D=0`. Tab **UAV** là workflow riêng để bám đoạn AB trên PX4 SITL; nó lấy
 mục tiêu độ cao AGL từ ô `Độ cao Takeoff` trên trang UAV.
 
-### Bám một đoạn thẳng · Phase 7 hoàn thành trên SITL
+### Bám một đoạn thẳng
 
 Trong trang **Bản đồ + Test thuật toán**, cột bên phải có hai tab **Setup** và
 **UAV**. Setup dùng để chọn gốc O, vẽ đoạn AB, xem phương trình và kiểm tra
 NCTEF offline. Điểm P chọn bằng tay chỉ dành cho phép tính offline. Tab UAV dùng
 cùng kết nối MAVSDK với trang UAV chính; không tạo kết nối thứ hai.
 
-Các bước dưới đây là quy trình có thể dùng để lặp lại kiểm tra; người dùng đã
-xác nhận Phase 7 hoàn thành trên PX4 SITL. Log chi tiết từng bước không được lưu.
+Các bước dưới đây mô tả luồng bám một đoạn trên PX4 SITL.
 
 1. Khởi động PX4 SITL/Gazebo. Trong tab **UAV**, kết nối, xác nhận PX4 SITL và
    đợi telemetry Fresh cùng local position health OK. Nếu PX4 hiện `Yaw estimate
@@ -354,16 +338,15 @@ hiển thị marker UAV thật, điểm chiếu Q, sai số P–Q và vệt bay.
 
 Chỉ thử với PX4 SITL, không dùng UAV thật. Nếu có preflight/failsafe hoặc Stop
 không xác nhận Hold, không Start lại cho tới khi đã kiểm tra trạng thái PX4.
-Phase 7 đã được người dùng xác nhận hoàn thành; Phase 6 được kiểm tra trong tích
-hợp đó, nhưng lượt Offboard độc lập không được ghi nhận riêng.
+Luồng Offboard được sử dụng bên trong chức năng bám đoạn thẳng; không cần mở
+một lượt Offboard độc lập để kiểm tra chức năng này.
 
-### Bám toàn tuyến Polygonal Spiral · Phase 8 hoàn thành trên SITL
+### Bám toàn tuyến Polygonal Spiral
 
 Trang **Bản đồ** có tab **Khu vực** để tạo/lưu quỹ đạo và tab **Mission** để
 nạp, xem trước và bám các segment Polygonal Spiral của khu vực đang chọn. Đây
 là luồng Offboard riêng; nó không biến tuyến thành `MissionPlan` waypoint.
-Người dùng xác nhận đã kiểm thử Phase 8 trên PX4 SITL và phase đạt; log riêng
-theo từng lượt không được lưu trong repository.
+Người dùng đã xác nhận luồng bám toàn tuyến trên PX4 SITL.
 
 1. Khởi động PX4 SITL/Gazebo theo phần bắt đầu nhanh. Mở GUI, vào **Bản đồ** và
    chọn khu vực có Polygonal Spiral đã lưu. Nếu chưa có tuyến, tạo và lưu tuyến
@@ -402,7 +385,7 @@ lại tuyến ở tab **Khu vực**, kiểm tra số cung bo góc trong thông b
 nhưng nên bắt đầu thấp. Kiểm tra cảnh báo PX4 và trạng thái failsafe trước mỗi
 lượt bay.
 
-### Ghi log và phân tích hiệu suất · Phase 9 đang chờ kiểm thử SITL
+### Ghi log và phân tích hiệu suất
 
 Mỗi lượt **Bắt đầu bám quỹ đạo** hoặc **Start Mission** Waypoints được PX4 chấp
 nhận sẽ tạo Flight ID riêng. Metadata flight, samples telemetry và events nằm
@@ -438,11 +421,6 @@ các đoạn tuyến đã lưu, không tính chặng tiếp cận. Time within t
 lệ thời gian dựa trên các khoảng mẫu có CTE hợp lệ trong ±1.5 m. Trước khi có
 mẫu hợp lệ, GUI hiển thị `N/A`.
 
-Phase 9 đã được triển khai trong source nhưng **chưa nghiệm thu**. Cần xác nhận
-trên SITL rằng cả hai kiểu bay được gắn nhãn đúng, mẫu/metrics cập nhật,
-Pause/Resume/Stop Waypoints hoạt động, RTL được ghi tới lúc hạ cánh, xóa riêng
-flight và khôi phục lịch sử sau khởi động lại đều hoạt động như mô tả.
-
 ## Kiểm tra
 
 Chạy toàn bộ unit tests (không cần PX4/Gazebo):
@@ -454,21 +432,15 @@ python -m unittest discover -s tests -v
 Test bao gồm hình học Archimedean/Polygonal Spiral, đồng bộ lưu trữ khu vực,
 đổi hệ tọa độ WGS84/ENU/NED, MAVSDK action interlock, telemetry lifecycle và
 NCTEF (cardinal headings, projection/sign, giới hạn đầu vào, vector
-decomposition). Kết quả và tổng số test gần nhất được ghi trong báo cáo Phase 5
-của `AGENTS.md`; unit tests offline không thay thế kiểm tra SITL.
+decomposition). Unit tests offline không thay thế kiểm tra SITL.
 
-## Hướng nghiên cứu sau
+## Roadmap tiếp theo
 
-- Đánh giá planner trên polygon thực và cải tiến bao phủ vùng biên/góc.
-- Chọn chiến lược connector an toàn hoặc trajectory kiểu offset thích nghi.
-- Mở rộng từ kiểm thử NCTEF trên một đường sang progress và bám nhiều segment
-  Polygonal Spiral; xem
-  [`docs/trajectory_tracking_interface.md`](docs/trajectory_tracking_interface.md).
-- So sánh Cascaded PID và Backstepping trong module control riêng.
-- Nghiên cứu Offboard để gửi setpoint liên tục; Mission API chỉ giữ làm luồng
-  waypoint dự phòng/đối chứng.
-- Sau đó mới triển khai phân vùng, phối hợp, phát hiện lỗi và phân phối lại
-  nhiệm vụ cho nhiều UAV.
+Giai đoạn hiện tại là phát triển hệ thống UAV bầy đàn theo các mốc M0–M9.
+M0–M2 đã được nghiệm thu; M3 preview shared route đã triển khai và chờ kiểm tra
+GUI. Xem
+[`docs/swarm/multi_uav_roadmap.md`](docs/swarm/multi_uav_roadmap.md) và
+[`docs/swarm/PHASE_03_REPORT.md`](docs/swarm/PHASE_03_REPORT.md).
 
 Không khẳng định GUI, PX4 hoặc điều khiển bay đã được kiểm chứng chỉ từ việc
 code tồn tại. Bản đồ Leaflet/MapTiler cần Internet; không đưa API key vào log
@@ -514,7 +486,7 @@ Terminal đang chạy phiên đó.
 
 ```bash
 cd /home/god/uav_code
-bash scripts/start_sitl_ho_guom.sh /home/god/PX4-Autopilot
+bash scripts/start_sitl_swarm_ho_guom.sh /home/god/PX4-Autopilot
 ```
 
 Đường dẫn `/home/god/PX4-Autopilot` là checkout trên máy phát triển hiện tại;
@@ -538,7 +510,7 @@ UAV.
 
 Trong ảnh SITL gần nhất PX4 báo `Preflight Fail: Yaw estimate error`. Khi còn
 cảnh báo preflight nghiêm trọng, không bấm **Arm** hoặc **Takeoff**. Để kiểm tra
-Phase 3 chỉ cần xem GPS, NED, health và telemetry Fresh; không cần cho UAV bay.
+Kiểm tra GPS, NED, health và telemetry Fresh không cần cho UAV bay.
 
 Khi kết thúc, bấm **Disconnect** trong GUI rồi nhấn **Ctrl+C** ở Terminal 1 để
 dừng PX4/Gazebo. Đóng GUI bằng nút đóng cửa sổ hoặc **Ctrl+C** ở Terminal 2.

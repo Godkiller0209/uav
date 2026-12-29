@@ -1,0 +1,132 @@
+# M3 — Tuyến chung và preview chia phần cho UAV
+
+**Trạng thái:** Đã triển khai phần tính tâm đội, chia tuyến và hiển thị preview.
+Chưa được người dùng kiểm tra GUI; chưa đánh dấu M3 nghiệm thu. M3 hiện không
+gửi MissionPlan, không Start Mission và không gửi lệnh Offboard.
+
+## Đã làm
+
+- `swarm/route_partition.py` lọc các UAV đang kết nối, telemetry Fresh, có GPS
+  hợp lệ và `identity_status == OK`. Tâm đội được tính trong mặt phẳng metric
+  equirectangular: một UAV cho chính vị trí UAV đó; hai/ba UAV cho trung bình
+  các vị trí theo mét rồi đổi lại WGS84. UAV stale hoặc System ID mismatch
+  không tham gia tính tâm hay phân công.
+- Khi không có UAV đủ điều kiện, Generate dùng điểm gốc offline đã chọn. Nếu
+  không có cả GPS Fresh lẫn điểm offline, GUI nhận thông báo lỗi rõ ràng.
+- Mission Waypoints chỉ được chia tại waypoint gốc. Bộ chia chọn K - 1
+  ranh giới nội bộ để giảm nhỏ nhất độ lệch chiều dài nhóm lớn nhất so với
+  L/K; nếu hòa thì chọn tổng độ lệch nhỏ hơn, rồi chọn bộ chỉ số ranh giới
+  nhỏ hơn từ trái sang phải. Waypoint ranh giới được giữ trong cả hai nhóm
+  liền kề; từng cạnh gốc chỉ thuộc một nhóm. ID, tọa độ và thứ tự điểm được
+  giữ nguyên. Đoạn tìm kiếm không tính khoảng tiếp cận hay RTL.
+- Mỗi UAV Waypoints đủ điều kiện phải kết nối, telemetry Fresh, System ID khớp,
+  có GPS hợp lệ, Global/Local/Home health đều OK và không có PX4 severity mức
+  ERROR trở lên. Sau khi chia, duyệt các hoán vị UAV–nhóm để giảm nhỏ nhất tổng
+  khoảng cách từ GPS hiện tại đến waypoint đầu nhóm. Khi hòa, ưu tiên UAV ID
+  theo thứ tự từ điển và nhóm theo thứ tự tuyến. Preview hiển thị riêng chiều
+  dài tìm kiếm và khoảng cách tiếp cận.
+- Nếu không có UAV đủ điều kiện hoặc không đủ cạnh dài dương để tạo K nhóm,
+  tuyến Waypoints chung vẫn hiển thị nhưng không phát ra bất kỳ phân công một
+  phần nào. Trường assignment_error nêu rõ lý do.
+- Polygonal Spiral được chia theo tổng `length_m` analytic của các đoạn line
+  và cung tròn. Fragment giữ loại hình học, chiều dài, thứ tự và tham số line/
+  arc; cung chỉ được lấy mẫu GPS để vẽ preview. Hai UAV kề nhau dùng chung
+  điểm biên để không hở đường. Cách chia Polygonal Spiral không đổi trong lần
+  cập nhật Mission Waypoints này.
+- `GUI/main_window.py` đẩy snapshot `FleetManager` sang `MapBridge`. Map chính
+  hiển thị các marker đang kết nối; UAV 1 tiếp tục dùng marker cyan hiện có,
+  UAV còn lại dùng màu cấu hình riêng. Generate vẽ route từng UAV cùng màu
+  marker, thêm tooltip chiều dài và legend. Với Waypoints, tooltip còn có
+  waypoint đầu/cuối và khoảng cách tiếp cận. Checkbox **Đường được chia theo
+  màu UAV** bật/tắt các đoạn preview.
+- Tâm đội và ID UAV dùng làm gốc được lưu như metadata khi planner tạo route.
+  Bộ chia không thay đổi hình học tuyến gốc; dữ liệu phân công chỉ phát qua
+  signal trong phiên GUI và chưa trở thành nhiệm vụ điều khiển.
+- Mỗi lần Generate tạo `route_id` theo khu vực/thuật toán và `route_version`
+  mới; partition chứa area ID, frame WGS84/local XY, thứ tự phần, vị trí bắt
+  đầu/kết thúc theo chiều dài tích lũy và chiều dài của phần đó.
+
+## File đã sửa/tạo
+
+- Tạo `swarm/__init__.py`, `swarm/route_partition.py`.
+- Sửa `GUI/map_bridge.py`, `GUI/main_window.py`,
+  `trajectory_planning/trajectory_adapter.py`, `assets/map.js`,
+  `assets/map.html`, `AGENTS.md`, `README.md`,
+  `docs/architecture_uav_control.md`, `docs/swarm/multi_uav_roadmap.md`
+  và tạo `tests/test_waypoint_route_partition.py`.
+
+## Kiểm tra đã chạy
+
+- .venv/bin/python -m py_compile swarm/route_partition.py GUI/map_bridge.py,
+  git diff --check và .venv/bin/python -m unittest
+  tests.test_waypoint_route_partition -v đều đạt. 8 unit tests bao phủ ranh
+  giới waypoint, cạnh dùng đúng một lần, cân bằng/tie-break, ghép UAV theo
+  khoảng cách, readiness và lỗi all-or-nothing.
+- Chưa mở GUI. Chưa thực hiện SITL; M3 preview không cần cho UAV bay.
+
+## Bạn kiểm tra trên GUI
+
+1. Mở terminal thứ nhất và khởi động swarm SITL:
+
+   ```bash
+   cd /home/god/uav_code
+   bash scripts/start_sitl_swarm_ho_guom.sh /home/god/PX4-Autopilot
+   ```
+
+2. Mở terminal thứ hai và chạy GUI:
+
+   ```bash
+   cd /home/god/uav_code
+   source .venv/bin/activate
+   python main.py
+   ```
+
+3. Mở trang **Đội UAV**, kết
+   nối 1, 2 hoặc 3 UAV. Xác nhận marker UAV 2/3 xuất hiện trên bản đồ chính
+   với màu khác nhau; các UAV phải báo telemetry Fresh và System ID đúng mới
+   được tính vào tâm/phân công.
+4. Mở **Bản đồ → Khu vực**, chọn Waypoints, chọn một polygon, nhập footprint,
+   rồi bấm **Generate**. Kiểm tra có đúng K đoạn màu UAV và mỗi đoạn chỉ bắt
+   đầu/kết thúc tại waypoint gốc. Hai đoạn kề nhau phải cùng hiện waypoint
+   ranh giới; tổng chiều dài các nhóm phải bằng tuyến gốc và mỗi cạnh chỉ được
+   tính một lần. Các chiều dài được cân bằng theo tiêu chí minimax, nên không
+   nhất thiết phải bằng nhau tuyệt đối. Tooltip có waypoint đầu/cuối và khoảng
+   cách tiếp cận.
+5. Chuyển sang **Xoắn ốc đa giác offset**, nhập spacing/bán kính bo và bấm
+   **Generate**. Kiểm tra route từng UAV vẫn theo đúng thứ tự tuyến; phần line
+   và cung được vẽ liên tục, màu khớp UAV. Tooltip hiển thị chiều dài từng
+   phần.
+6. Thử kết nối lần lượt một, hai và ba UAV. Khi có một UAV Fresh, gốc phải
+   trùng vị trí của nó; với hai UAV, gốc phải ở trung điểm metric; với ba,
+   gốc phải ở trọng tâm metric. Dòng trạng thái Generate nêu ID UAV dùng làm
+   gốc và chiều dài mỗi phần.
+7. Ngắt một UAV hoặc tạo trạng thái health không đạt rồi Generate lại. UAV đó
+   không nhận nhóm. Nếu số UAV đủ điều kiện không đủ để chia hợp lệ, tuyến gốc
+   vẫn hiển thị nhưng không có đoạn phân công nào; thông báo phải nêu lý do.
+   Kết nối lại/khôi phục health rồi Generate để thấy nó tham gia lại. Bấm
+   checkbox **Đường được chia theo màu UAV** để ẩn/hiện các đường phân công.
+8. Chỉ kiểm tra preview. Chưa bấm Load/Start Mission và không Arm/Takeoff.
+
+## Tiêu chí đạt
+
+- Bản đồ chính phản ánh marker các UAV đang kết nối; màu marker và route
+  assignment tương ứng nhau.
+- Gốc route dùng centroid ngang metric từ đúng roster Fresh/System ID hợp lệ;
+  một UAV tương đương vị trí của chính UAV đó.
+- Tổng chiều dài của các phần khớp chiều dài route chia; các phần được giữ thứ
+  tự, không có khoảng trống, và xử lý được line lẫn circular arc.
+- Waypoints có đúng K nhóm khi đủ điều kiện; đầu/cuối nhóm đều là waypoint
+  gốc, waypoint biên được dùng chung, từng cạnh được tính đúng một lần, chia
+  theo minimax/tie-break và gán UAV tối ưu tổng khoảng tiếp cận.
+- Khi K = 0 hoặc không đủ cạnh dài dương, preview không có phân công một
+  phần và UI nêu lý do.
+- Thay roster bằng disconnect/reconnect rồi Generate lại sẽ cập nhật tâm và
+  phân công. Route preview không kích hoạt PX4.
+
+## Còn thiếu
+
+- GUI chưa được mở và kiểm thử tương tác trong lượt triển khai này. Cần người
+  dùng chạy checklist trên để xác nhận M3.
+- Chưa có Task Ledger/Coordinator hoặc lệnh chạy nhiều UAV; đó là các mốc sau.
+- M3 mới tạo preview; M5 sẽ quyết định cách chuyển waypoint biên chung thành
+  MissionPlan riêng cho từng UAV và cách PX4 xử lý điểm đầu nhóm.

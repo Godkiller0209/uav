@@ -16,6 +16,8 @@ from .map_page import MapPage
 from .performance_analysis_page import PerformanceAnalysisPage
 from .tracking_test_page import TrackingTestPage
 from .uav_page import UavPage
+from .fleet_page import FleetPage
+from drone.fleet_manager import FleetManager
 
 
 class GPSMap(QWidget):
@@ -44,6 +46,16 @@ class GPSMap(QWidget):
         self.bridge = self.map_page.bridge
         self.tracking_test_page = TrackingTestPage(self)
         self.uav_page = UavPage(self)
+        self.fleet_manager = FleetManager(
+            shared_clients={"uav-1": self.uav_page.drone_client}, parent=self
+        )
+        self.fleet_manager.fleet_state_changed.connect(
+            self._publish_live_fleet_to_map
+        )
+        self.bridge.set_live_fleet_telemetry(
+            self.fleet_manager.fleet_snapshot()
+        )
+        self.fleet_page = FleetPage(self.fleet_manager, self)
         self.uav_page.drone_client.set_flight_logger(self.flight_logger)
         self.performance_page = PerformanceAnalysisPage(self.flight_logger, self)
         self.tracking_test_page.set_uav_page(self.uav_page)
@@ -62,6 +74,7 @@ class GPSMap(QWidget):
         self.pages.setObjectName("pages")
         self.pages.addWidget(self.map_page)
         self.pages.addWidget(self.uav_page)
+        self.pages.addWidget(self.fleet_page)
         self.pages.addWidget(self.performance_page)
         self.pages.addWidget(self.tracking_test_page)
 
@@ -121,6 +134,7 @@ class GPSMap(QWidget):
 
         self.map_nav_button = self._make_nav_button("📍\nBản đồ", sidebar)
         self.uav_nav_button = self._make_nav_button("🚁\nUAV", sidebar)
+        self.fleet_nav_button = self._make_nav_button("👥\nĐội UAV", sidebar)
         self.performance_nav_button = self._make_nav_button(
             "📊\nPhân tích", sidebar
         )
@@ -129,6 +143,7 @@ class GPSMap(QWidget):
         )
         layout.addWidget(self.map_nav_button)
         layout.addWidget(self.uav_nav_button)
+        layout.addWidget(self.fleet_nav_button)
         layout.addWidget(self.performance_nav_button)
 
         for label in (
@@ -169,6 +184,7 @@ class GPSMap(QWidget):
     def _connect_navigation(self):
         self.map_nav_button.clicked.connect(self.show_map_page)
         self.uav_nav_button.clicked.connect(self.show_uav_page)
+        self.fleet_nav_button.clicked.connect(self.show_fleet_page)
         self.tracking_test_nav_button.clicked.connect(
             self.show_tracking_test_page
         )
@@ -178,6 +194,7 @@ class GPSMap(QWidget):
         self.pages.setCurrentWidget(self.map_page)
         self.map_nav_button.setChecked(True)
         self.uav_nav_button.setChecked(False)
+        self.fleet_nav_button.setChecked(False)
         self.tracking_test_nav_button.setChecked(False)
         self.performance_nav_button.setChecked(False)
         QTimer.singleShot(
@@ -191,6 +208,7 @@ class GPSMap(QWidget):
         self.pages.setCurrentWidget(self.uav_page)
         self.map_nav_button.setChecked(False)
         self.uav_nav_button.setChecked(True)
+        self.fleet_nav_button.setChecked(False)
         self.tracking_test_nav_button.setChecked(False)
         self.performance_nav_button.setChecked(False)
 
@@ -200,6 +218,7 @@ class GPSMap(QWidget):
         self.uav_nav_button.setChecked(False)
         self.tracking_test_nav_button.setChecked(True)
         self.performance_nav_button.setChecked(False)
+        self.fleet_nav_button.setChecked(False)
         QTimer.singleShot(
             100,
             lambda: self.tracking_test_page.map_view.page().runJavaScript(
@@ -213,7 +232,22 @@ class GPSMap(QWidget):
         self.uav_nav_button.setChecked(False)
         self.tracking_test_nav_button.setChecked(False)
         self.performance_nav_button.setChecked(True)
+        self.fleet_nav_button.setChecked(False)
         self.performance_page.refresh()
+
+    def show_fleet_page(self):
+        self.pages.setCurrentWidget(self.fleet_page)
+        self.map_nav_button.setChecked(False)
+        self.uav_nav_button.setChecked(False)
+        self.fleet_nav_button.setChecked(True)
+        self.tracking_test_nav_button.setChecked(False)
+        self.performance_nav_button.setChecked(False)
+        QTimer.singleShot(
+            100,
+            lambda: self.fleet_page.map_view.page().runJavaScript(
+                "if (window.invalidateFleetMapSize) window.invalidateFleetMapSize();"
+            ),
+        )
 
     def _update_connection_header(self, connected, message):
         self.connection_status.setText(
@@ -228,22 +262,36 @@ class GPSMap(QWidget):
     def _publish_live_telemetry_to_map(self, snapshot):
         self.bridge.set_live_uav_telemetry(snapshot)
 
+    def _publish_live_fleet_to_map(self, snapshots):
+        self.bridge.set_live_fleet_telemetry(snapshots)
+
     def closeEvent(self, event):
+        airborne = list(
+            self.fleet_manager.connected_airborne_labels(exclude_vehicle_ids={"uav-1"})
+        )
+        telemetry = self.uav_page._telemetry_snapshot
+        if telemetry.get("in_air") is True:
+            airborne.insert(
+                0,
+                "UAV 1" if telemetry.get("connected") else
+                "UAV 1 (lần cuối ghi nhận đang bay)",
+            )
+        if airborne:
+            answer = QMessageBox.warning(
+                self,
+                "UAV đang bay",
+                "Telemetry đang hoặc lần cuối ghi nhận các UAV này đang bay: "
+                + ", ".join(airborne)
+                + ". Đóng ứng dụng sẽ ngắt kênh giám sát; PX4 sẽ tự xử lý theo "
+                "failsafe đã cấu hình. Bạn có chắc muốn đóng không?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                event.ignore()
+                return
         if self.uav_page.drone_client.isRunning():
-            telemetry = self.uav_page._telemetry_snapshot
-            if (telemetry.get("connected")
-                    and telemetry.get("in_air") is True):
-                answer = QMessageBox.warning(
-                    self,
-                    "UAV đang bay",
-                    "Đóng ứng dụng sẽ ngắt kênh telemetry; PX4 sẽ tự xử lý theo failsafe "
-                    "đã cấu hình. Bạn có chắc muốn đóng không?",
-                    QMessageBox.Yes | QMessageBox.No,
-                    QMessageBox.No,
-                )
-                if answer != QMessageBox.Yes:
-                    event.ignore()
-                    return
             self.uav_page.drone_client.stop_worker()
+        self.fleet_manager.shutdown()
         self.flight_logger.close()
         event.accept()

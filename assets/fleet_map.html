@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Bản đồ đội UAV</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <style>
+        html, body, #fleet-map {
+            width: 100%; height: 100%; margin: 0; overflow: hidden;
+            background: #d8e2ec;
+        }
+        .fleet-marker {
+            display: flex; align-items: center; justify-content: center;
+            min-width: 32px; height: 32px; padding: 0 5px;
+            border: 2px solid #fff; border-radius: 18px; color: #fff;
+            box-shadow: 0 1px 6px #1119; font: 700 11px "Segoe UI", Arial;
+            white-space: nowrap;
+        }
+        .fleet-marker.stale { filter: grayscale(1); opacity: .65; }
+        .fleet-legend {
+            position: absolute; z-index: 1000; left: 12px; bottom: 12px;
+            display: grid; gap: 5px; padding: 8px 10px;
+            border: 1px solid #64748b; border-radius: 7px;
+            color: #102033; background: #fffffff0;
+            font: 12px "Segoe UI", Arial;
+        }
+    </style>
+</head>
+<body>
+    <div id="fleet-map" aria-label="Bản đồ vị trí đội UAV"></div>
+    <div class="fleet-legend">
+        <strong>Vị trí telemetry từng UAV</strong>
+        <span>Marker xám: telemetry stale hoặc đã ngắt kết nối</span>
+    </div>
+    <script src="fleet_map.js"></script>
+</body>
+</html>

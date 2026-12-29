@@ -55,7 +55,14 @@ flowchart LR
     Bridge --> Poly[trajectory_planning.coverage.polygonal_spiral]
     Bridge --> Stores[data JSON stores]
     Window --> UavPage[GUI.uav_page.UavPage]
+    Window --> FleetPage[GUI.fleet_page.FleetPage]
+    Window --> Fleet[FleetManager: drone.fleet_manager]
     UavPage --> Drone[drone.drone_client.DroneClient]
+    FleetPage --> Fleet
+    Fleet -->|independent vehicle states| Drone
+    Fleet -->|fleet snapshots| Bridge
+    Bridge --> Partitioner[swarm.route_partition]
+    Partitioner -->|per-UAV preview fragments| Web
     Drone --> TrackingService
     Drone -->|queued samples and lifecycle events| FlightLogger
     Drone --> OffboardService[drone.offboard_service.OffboardService]
@@ -77,10 +84,10 @@ flowchart LR
 
 - `main.py` tạo `QApplication`, tạo `GUI.main_window.GPSMap`, rồi chạy Qt
   event loop.
-- `GPSMap` tạo `MapPage`, `UavPage`, `TrackingTestPage` và
-  `PerformanceAnalysisPage`, giữ chúng trong `QStackedWidget`, và chuyển trang
-  bằng thanh điều hướng. Một `FlightLogger` dùng chung được gắn vào cùng
-  `DroneClient` đang dùng cho map/UAV.
+- `GPSMap` tạo `MapPage`, `UavPage`, `TrackingTestPage`,
+  `PerformanceAnalysisPage`, `FleetPage` và `FleetManager`, giữ chúng trong
+  `QStackedWidget`, và chuyển trang bằng thanh điều hướng. Một `FlightLogger`
+  dùng chung được gắn vào cùng `DroneClient` đang dùng cho map/UAV.
 - `MapPage` nạp `assets/map.html` vào `QWebEngineView`; `QWebChannel` đăng
   ký `MapBridge` thành object `mapBridge` cho JavaScript.
 - `MapMissionBridge` là object `missionBridge` của cùng QWebChannel; nó đọc
@@ -97,7 +104,11 @@ flowchart LR
 
 - `GUI.map_bridge.MapBridge` nhận polygon JSON và tham số qua các Qt slots,
   kiểm tra dữ liệu, gọi planner/store rồi phát các signal như
-  `coverage_path_ready` và `trajectory_ready`.
+  `coverage_path_ready` và `trajectory_ready`. M3 còn nhận snapshot của
+  `FleetManager`, chọn tâm GPS của UAV Fresh có System ID hợp lệ, gọi
+  `swarm.route_partition` và phát route partitions riêng cho map preview. Mỗi
+  Generate gắn `route_id`/`route_version`, area ID, frame và khoảng chiều dài
+  tích lũy vào metadata; preview chưa phải task điều khiển.
 - Waypoints gọi cùng `create_inward_polygonal_spiral()` như continuous mode,
   xác thực tuyến, rồi `coverage_path_planning.polygonal_spiral_waypoints`
   lấy mẫu line/cung vào `coverage_path_planning.waypoint_store`.
@@ -203,10 +214,10 @@ ID từ store hiện tại, kiểm tra các biểu diễn GPS/local XY/UAV-relat
 phương trình, trọng tâm cuối, biên bắt đầu của đoạn vào tâm, rồi tạo
 `PathSegment` chỉ trong bộ nhớ. Đổi planner XY sang NED ngang theo
 `North=y`, `East=x`; `Down=0` biểu thị offset ngang, không phải
-cao độ tuyệt đối. Khi tích hợp điều khiển dọc 3D ở phase sau, target altitude
-lấy từ ô `Độ cao Takeoff` trên trang UAV (AGL); NED dọc phải được tính theo
-origin đang dùng. Store vẫn là
-`data/polygonal_spiral_trajectories.json`; planner và schema JSON không đổi.
+cao độ tuyệt đối. Target altitude được chọn riêng trong Mission theo chế độ
+Waypoint hoặc continuous. Store vẫn là
+`data/polygonal_spiral_trajectories.json`; M3 chỉ bổ sung metadata route/origin,
+không đổi phương trình line/arc.
 
 Trong local frame của polygon, công thức là phép chiếu equirectangular nhỏ:
 
@@ -217,25 +228,24 @@ R = 6,371,000 m
 ```
 
 `_project_polygon()` dùng mean lat/lon làm `(lat0, lon0)`; `_unproject_point()`
-làm phép ngược. `uav_relative_frame` có origin GPS bằng vị trí UAV được chọn
-khi tạo tuyến, `x_axis="east"`, `y_axis="north"`, `units="m"`. Vì vậy
+làm phép ngược. `uav_relative_frame` có origin GPS bằng vị trí được chọn khi
+tạo tuyến (M3 dùng tâm metric của các UAV Fresh/System ID đúng hoặc điểm
+offline), `x_axis="east"`, `y_axis="north"`, `units="m"`. Vì vậy
 `uav_relative_geometry` lưu `x=East`, `y=North`; đường đứng lưu `x=c`, đường
 khác lưu `y=m*x+b`, còn cung tròn dùng phương trình tham số analytic. Đây vẫn
 là EN/local XY, chưa phải NED.
 
 Để đưa một điểm ngang sang vector NED, thành phần North/East phải đổi thứ tự:
 `N=y_m`, `E=x_m`. JSON không có altitude origin, altitude datum, `z/down`,
-target altitude, thời gian, vận tốc hoặc gia tốc. Độ cao tham chiếu cho
-controller được người dùng xác định là giá trị Takeoff AGL trên trang UAV;
-không thể suy ra Down chỉ từ trajectory JSON và cần đổi theo altitude origin
-đang dùng.
+target altitude, thời gian, vận tốc hoặc gia tốc. Độ cao thực hiện nhiệm vụ
+được chọn riêng ở tab Mission; không thể suy ra Down chỉ từ trajectory JSON và
+cần đổi theo vertical origin đang dùng.
 
-Trajectory ghi `discontinuity_count=0` và segments liên tiếp theo endpoints;
-đây là tuyến các đoạn thẳng, không phải cung/fillet. `smoothed=False` được
-ghi rõ. Tầng trong cuối đi hết một vòng và quay về điểm đầu của chính tầng
-đó. Vị trí UAV được dùng để chọn đỉnh gần nhất ở layer offset đầu tiên và
-làm origin cho phương trình tương đối; schema hiện không có segment Entry
-riêng từ vị trí UAV tới `start_point`.
+Trajectory ghi segments liên tiếp theo endpoints; tùy bán kính R, tuyến có
+line và circular arc analytic. Lớp offset cuối có terminal transition vào
+trọng tâm lớp đó. Vị trí được chọn làm origin để chọn đỉnh gần nhất ở layer
+offset đầu tiên và ghi phương trình tương đối; chặng Entry từ vị trí UAV tới
+`start_point` được tạo trong runtime, không nằm trong tuyến tìm kiếm gốc.
 
 ### Archimedean Spiral
 
@@ -257,8 +267,10 @@ File: `data/waypoints.json`, schema version 2:
 - Tuyến mới có `algorithm = polygonal_spiral_waypoints`; `spacing_m` là khoảng
   cách lấy mẫu waypoint. `camera_footprint_side_m` là cạnh vùng phủ hình vuông
   và đồng thời là `coverage_spacing_m` cùng khoảng waypoint; bo góc bằng 0.
-  Metadata cũng ghi `camera_footprint_shape = square`, `path_length_m` và
-  `start_source`. Metadata khu vực giữ số lớp offset và khoảng waypoint tương ứng.
+  Metadata cũng ghi `camera_footprint_shape = square`, `path_length_m`,
+  `start_source`, `origin_vehicle_ids`, `route_id`, `route_version` và frame.
+  Với Waypoints, `path_length_m` là tổng polyline giữa các waypoint. Metadata
+  khu vực giữ số lớp offset và khoảng waypoint tương ứng.
 - Mission load lấy `routes[-1]`; settings làm việc thêm `relative_altitude_m`
   và `speed_m_s` (mặc định 20 m và 5 m/s), fly-through và yaw. Các thiết lập
   này không ghi ngược vào waypoint JSON nguồn.
@@ -325,7 +337,7 @@ dùng Python standard library; không có lý do audit để thêm dependency.
 | Path following | Phase 5 NCTEF offline, Phase 7 bám AB và Phase 8 bám nhiều line segment được người dùng xác nhận; code hiện thêm NCTEF trên tangent cung, cùng độ lớn V_ref trên line/cung, chặng tiếp cận, NCTEF 10 Hz, endpoint debounce 2 mẫu, turn limit 150°, progress map, Pause/Resume/Stop | Cung bo/terminal line và Phase 9 logging chờ kiểm thử SITL; không thay luật NCTEF đã nghiệm thu trên line |
 | Offboard | `drone/offboard_service.py`: prestream, setpoint kết hợp, MAVSDK output 20 Hz, watchdog, cap 5.0 m/s cho tracker, safety gates và Stop/Hold; Offboard thủ công trong `DroneClient` giữ cap 1.0 m/s | PX4 có thể áp thêm giới hạn cấu hình riêng; kiểm thử Offboard độc lập/từng hướng không được ghi nhận riêng |
 | Tracking display/log | Phase 7/8 hiển thị tracking state; Phase 9 thêm `flight_logging/flight_database.py`, `flight_logger.py`, `performance_metrics.py`, `GUI/performance_analysis_page.py` và một SQLite store | SITL cần xác nhận RUNNING update, RTH-to-land lifecycle, metrics/charts, delete riêng và history recovery; Phase 9 chưa nghiệm thu |
-| Multi-UAV | Chưa có | Ngoài các phase hiện tại của kế hoạch |
+| Multi-UAV | M0–M2 đã hoàn thành theo xác nhận người dùng; M3 có FleetManager snapshot bridge, tâm GPS đội và route preview chia theo chiều dài | Chờ người dùng kiểm tra M3 trên GUI; Task Ledger, upload nhiệm vụ và điều khiển nhiều UAV thuộc M4–M6. Roadmap và checklist ở [`docs/swarm/multi_uav_roadmap.md`](swarm/multi_uav_roadmap.md), [`docs/swarm/PHASE_03_REPORT.md`](swarm/PHASE_03_REPORT.md) |
 
 Mô hình hiện tại dùng một `DroneClient` và một UAV; không có
 `PositionProvider`, application coordinator hay flight safety manager độc lập.
@@ -334,6 +346,12 @@ continuous tracking. Tài liệu `docs/trajectory_tracking_interface.md` mô t�
 NCTEF hình học trên một line; Phase 8 tái sử dụng controller đó theo từng
 segment. Reference theo thời gian (position/velocity/acceleration), smoothing
 qua góc và CSV export chưa được triển khai.
+
+## Roadmap đa UAV và hiện trạng M0–M3
+
+Thiết kế đa UAV được ghi riêng trong [`docs/swarm/multi_uav_roadmap.md`](swarm/multi_uav_roadmap.md), theo các mốc M0–M9. M0–M2 đã được người dùng xác nhận hoàn thành. M3 đã có FleetManager snapshot bridge, route partitioner và preview trên map chính; chờ người dùng kiểm tra GUI. Chưa có Task Ledger/Coordinator, chưa upload nhiệm vụ cho nhiều UAV và chưa điều khiển bầy đàn. `DroneClient`, Mission và Offboard vẫn là các luồng độc lập theo client hiện tại.
+
+M1 đã thêm `scripts/start_sitl_swarm_ho_guom.sh` và `simulation/configs/sitl_swarm_ho_guom.env`; người dùng đã nghiệm thu launcher và ba telemetry endpoints. M2 thêm `drone/fleet_manager.py` cùng trang Đội UAV; M3 thêm `swarm/route_partition.py`, tâm đội và chia preview theo chiều dài. Waypoint Mission và NCTEF/Offboard vẫn là hai executor riêng; các mốc sau mới làm coordinator/execution. M3 chưa được kiểm tra thủ công trên GUI. Phase 9 đơn UAV vẫn chờ SITL.
 
 ## Danh sách file dự kiến theo phase
 

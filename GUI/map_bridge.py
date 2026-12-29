@@ -36,6 +36,13 @@ from trajectory_planning.coverage.polygonal_spiral_store import (
     sync_areas as sync_polygonal_spiral_areas,
 )
 from trajectory_planning.trajectory_adapter import adapt_polygonal_spiral
+from swarm.route_partition import (
+    fleet_centroid_gps,
+    fresh_fleet_vehicles,
+    partition_polygonal_spiral,
+    partition_waypoints,
+    waypoint_ready_fleet_vehicles,
+)
 
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -59,11 +66,15 @@ class MapBridge(QObject):
     trajectory_ready = pyqtSignal(str)
     mission_route_changed = pyqtSignal(str)
     live_uav_telemetry_changed = pyqtSignal(str)
+    live_fleet_telemetry_changed = pyqtSignal(str)
+    route_partition_ready = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._mission_waypoints = []
         self._live_uav_telemetry = {"connected": False}
+        self._live_fleet_telemetry = None
+        self._route_partition = None
 
     def set_mission_route(self, waypoints):
         """Tampilkan route Mission tanpa menulis atau mengubah data sumber."""
@@ -122,6 +133,102 @@ class MapBridge(QObject):
             json.dumps(self._live_uav_telemetry, ensure_ascii=False)
         )
 
+    def set_live_fleet_telemetry(self, states):
+        """Publish all configured fleet states to the main map."""
+        if not isinstance(states, (list, tuple)):
+            raise ValueError("Telemetry Fleet phải là danh sách UAV.")
+        self._live_fleet_telemetry = [
+            dict(state) for state in states if isinstance(state, dict)
+        ]
+        self.live_fleet_telemetry_changed.emit(
+            json.dumps(self._live_fleet_telemetry, ensure_ascii=False)
+        )
+
+    def _resolve_route_origin(self, offline_position_json):
+        """Use the fresh fleet centroid, then retain legacy offline fallback."""
+        vehicles = ()
+        if self._live_fleet_telemetry is not None:
+            vehicles = fresh_fleet_vehicles(self._live_fleet_telemetry)
+        if vehicles:
+            return fleet_centroid_gps(vehicles), "fleet_centroid", vehicles
+
+        # MapBridge can still be used without GPSMap/FleetManager by existing
+        # integrations and offline bridge callers.
+        if (self._live_fleet_telemetry is None
+                and self._has_fresh_live_position(self._live_uav_telemetry)):
+            position = {
+                "lat": float(self._live_uav_telemetry["lat"]),
+                "lon": float(self._live_uav_telemetry["lon"]),
+            }
+            self._validate_gps_point(position, "GPS Telemetry UAV")
+            return position, "telemetry", vehicles
+
+        start_position = json.loads(offline_position_json)
+        if start_position is None:
+            raise ValueError(
+                "Chưa có vị trí GPS Fresh của UAV nào trong đội hoặc điểm gốc "
+                "giả lập offline. Hãy kết nối ít nhất một UAV hoặc chọn điểm gốc offline."
+            )
+        self._validate_gps_point(start_position, "Vị trí UAV giả lập")
+        return {
+            "lat": float(start_position["lat"]),
+            "lon": float(start_position["lon"]),
+        }, "manual", vehicles
+
+    def _publish_route_partition(self, partition):
+        self._route_partition = partition
+        self.route_partition_ready.emit(
+            json.dumps(partition, ensure_ascii=False, allow_nan=False)
+        )
+
+    @staticmethod
+    def _route_partition_summary(partition):
+        parts = partition.get("partitions", [])
+        origin_ids = partition.get("origin_vehicle_ids", [])
+        origin_note = (
+            " Gốc tuyến là tâm GPS của " + ", ".join(origin_ids) + "."
+            if partition.get("origin_source") == "fleet_centroid"
+            else " Gốc tuyến lấy từ vị trí offline đã chọn."
+            if partition.get("origin_source") == "manual"
+            else " Gốc tuyến lấy từ GPS telemetry UAV."
+        )
+        if partition.get("algorithm") == "waypoints":
+            assignment_error = partition.get("assignment_error")
+            if assignment_error:
+                return (
+                    origin_note + " " + assignment_error
+                    + " Tuyến Waypoints chung vẫn được tạo; chưa có phân công."
+                )
+            details = ", ".join(
+                f"nhóm {part['group_index']} → {part['label']} "
+                f"{part['start_waypoint_id']}–{part['end_waypoint_id']}: "
+                f"tìm kiếm {part['path_length_m']:.1f} m, "
+                f"tiếp cận {part['approach_distance_m']:.1f} m"
+                for part in parts
+            )
+            return (
+                origin_note
+                + f" Chia {partition['total_path_length_m']:.1f} m tại waypoint "
+                + "gốc thành " + str(len(parts)) + " nhóm liên tiếp: "
+                + details + ". Tổng khoảng tiếp cận "
+                + f"{partition['total_approach_distance_m']:.1f} m. "
+                + "Preview chưa gửi nhiệm vụ lên PX4."
+            )
+        if not parts:
+            return (
+                origin_note
+                + " Chưa có UAV Fresh để phân công; chỉ hiển thị tuyến chung."
+            )
+        details = ", ".join(
+            f"{part['label']} {part['path_length_m']:.1f} m"
+            for part in parts
+        )
+        return (
+            origin_note
+            + f" Chia đều {partition['total_path_length_m']:.1f} m theo chiều dài: "
+            f"{details}. Đây là preview, chưa gửi nhiệm vụ lên PX4."
+        )
+
     @pyqtSlot(result=str)
     def latest_mission_route(self):
         return json.dumps(self._mission_waypoints, ensure_ascii=False)
@@ -129,6 +236,14 @@ class MapBridge(QObject):
     @pyqtSlot(result=str)
     def latest_live_uav_telemetry(self):
         return json.dumps(self._live_uav_telemetry, ensure_ascii=False)
+
+    @pyqtSlot(result=str)
+    def latest_live_fleet_telemetry(self):
+        return json.dumps(self._live_fleet_telemetry or [], ensure_ascii=False)
+
+    @pyqtSlot(result=str)
+    def latest_route_partition(self):
+        return json.dumps(self._route_partition, ensure_ascii=False)
 
     @staticmethod
     def _has_fresh_live_position(telemetry):
@@ -306,6 +421,7 @@ class MapBridge(QObject):
                 "camera_footprint_side_m": footprint_side_m,
                 "start_position": source_route["start_position"],
                 "start_source": source_route.get("start_source", "unknown"),
+                "route_version": source_route.get("route_version"),
                 "waypoints": waypoints,
             }, ensure_ascii=False, allow_nan=False)
         except (OSError, KeyError, TypeError, ValueError) as error:
@@ -468,27 +584,21 @@ class MapBridge(QObject):
                     "Cạnh vùng phủ camera phải nằm trong khoảng 0.5–100 m."
                 )
 
-            live_telemetry = self._live_uav_telemetry
-            if self._has_fresh_live_position(live_telemetry):
-                start_position = {
-                    "lat": float(live_telemetry["lat"]),
-                    "lon": float(live_telemetry["lon"]),
-                }
-                self._validate_gps_point(start_position, "GPS Telemetry UAV")
-                start_source = "telemetry"
-            else:
-                start_position = json.loads(uav_json)
-                if start_position is None:
-                    raise ValueError(
-                        "Chưa có GPS Telemetry Fresh hoặc điểm gốc giả lập. "
-                        "Hãy đợi GPS cập nhật hoặc chọn điểm gốc offline trên bản đồ."
-                    )
-                self._validate_gps_point(start_position, "Vị trí UAV giả lập")
-                start_position = {
-                    "lat": float(start_position["lat"]),
-                    "lon": float(start_position["lon"]),
-                }
-                start_source = "manual"
+            start_position, start_source, active_vehicles = (
+                self._resolve_route_origin(uav_json)
+            )
+            origin_vehicle_ids = [
+                vehicle.vehicle_id for vehicle in active_vehicles
+            ]
+            route_id = f"{area['id']}:polygonal_spiral_waypoints"
+            route_version = uuid.uuid4().hex
+            route_frame = {
+                "coordinates": "WGS84 latitude/longitude degrees",
+                "planner_frame": "local_equirectangular_xy",
+                "x_axis": "east",
+                "y_axis": "north",
+                "distance_units": "m",
+            }
 
             trajectory = create_inward_polygonal_spiral(
                 area["coordinates"],
@@ -501,10 +611,28 @@ class MapBridge(QObject):
             trajectory["area_name"] = area["name"]
             trajectory["uav_position"] = start_position
             trajectory["start_source"] = start_source
+            trajectory["origin_vehicle_ids"] = origin_vehicle_ids
+            trajectory["route_id"] = route_id
+            trajectory["route_version"] = route_version
             adapt_polygonal_spiral(trajectory, expected_area_id=area["id"])
             waypoints = sample_polygonal_spiral(
                 trajectory, camera_footprint_side_m
             )
+            waypoint_vehicles = (
+                waypoint_ready_fleet_vehicles(self._live_fleet_telemetry)
+                if self._live_fleet_telemetry is not None else ()
+            )
+            partition = partition_waypoints(waypoints, waypoint_vehicles)
+            partition.update({
+                "area_id": area["id"],
+                "area_name": area["name"],
+                "origin_source": start_source,
+                "origin_vehicle_ids": origin_vehicle_ids,
+                "route_id": route_id,
+                "route_version": route_version,
+                "frame": route_frame,
+            })
+            waypoint_path_length = partition["total_path_length_m"]
             area_metadata = {
                 "area_id": area["id"],
                 "area_name": area["name"],
@@ -525,7 +653,11 @@ class MapBridge(QObject):
                 "waypoints": waypoints,
                 "start_position": start_position,
                 "start_source": start_source,
-                "path_length_m": trajectory["path_length_m"],
+                "origin_vehicle_ids": origin_vehicle_ids,
+                "path_length_m": waypoint_path_length,
+                "route_id": route_id,
+                "route_version": route_version,
+                "frame": route_frame,
             }
         except (json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
             self.status_changed.emit(
@@ -548,8 +680,12 @@ class MapBridge(QObject):
                     "camera_footprint_side_m": camera_footprint_side_m,
                     "camera_footprint_shape": "square",
                     "smoothing_radius_m": 0.0,
-                    "path_length_m": trajectory["path_length_m"],
+                    "path_length_m": waypoint_path_length,
                     "start_source": start_source,
+                    "origin_vehicle_ids": origin_vehicle_ids,
+                    "route_id": route_id,
+                    "route_version": route_version,
+                    "frame": route_frame,
                 },
             )
         except (OSError, json.JSONDecodeError, TypeError, ValueError) as error:
@@ -564,14 +700,16 @@ class MapBridge(QObject):
         self.trajectory_ready.emit(
             json.dumps(trajectory, ensure_ascii=False, allow_nan=False)
         )
+        self._publish_route_partition(partition)
         self.status_changed.emit(
             f"Đã tạo Mission Waypoints cho {area['name']}: "
             f"{len(trajectory['segments'])} segment tham chiếu, "
             f"{len(waypoints)} waypoint, footprint camera hình vuông cạnh "
             f"{camera_footprint_side_m:.1f} m dùng cho spacing lớp và "
             "khoảng cách waypoint, không bo góc; dài "
-            f"{trajectory['path_length_m']:.1f} m. Dùng chung hình học offset "
+            f"{waypoint_path_length:.1f} m theo các waypoint. Dùng chung hình học offset "
             "gốc với Polygonal Spiral; đã lưu vào data/waypoints.json."
+            + self._route_partition_summary(partition)
         )
 
     @pyqtSlot(str, float, float, str, float)
@@ -639,27 +777,21 @@ class MapBridge(QObject):
                 "schema_version": SEARCH_AREAS_SCHEMA_VERSION,
                 "areas": [area],
             })
-            live_telemetry = self._live_uav_telemetry
-            if self._has_fresh_live_position(live_telemetry):
-                start_position = {
-                    "lat": float(live_telemetry["lat"]),
-                    "lon": float(live_telemetry["lon"]),
-                }
-                self._validate_gps_point(start_position, "GPS Telemetry UAV")
-                start_source = "telemetry"
-            else:
-                start_position = json.loads(uav_json)
-                if start_position is None:
-                    raise ValueError(
-                        "Chưa có GPS Telemetry Fresh hoặc điểm gốc giả lập. "
-                        "Hãy đợi GPS cập nhật hoặc chọn điểm gốc offline trên bản đồ."
-                    )
-                self._validate_gps_point(start_position, "Vị trí UAV giả lập")
-                start_position = {
-                    "lat": float(start_position["lat"]),
-                    "lon": float(start_position["lon"]),
-                }
-                start_source = "manual"
+            start_position, start_source, active_vehicles = (
+                self._resolve_route_origin(uav_json)
+            )
+            origin_vehicle_ids = [
+                vehicle.vehicle_id for vehicle in active_vehicles
+            ]
+            route_id = f"{area['id']}:inward_polygonal_spiral"
+            route_version = uuid.uuid4().hex
+            route_frame = {
+                "coordinates": "WGS84 latitude/longitude degrees",
+                "planner_frame": "local_equirectangular_xy",
+                "x_axis": "east",
+                "y_axis": "north",
+                "distance_units": "m",
+            }
 
             trajectory = create_inward_polygonal_spiral(
                 area["coordinates"],
@@ -672,7 +804,22 @@ class MapBridge(QObject):
             trajectory["area_name"] = area["name"]
             trajectory["uav_position"] = start_position
             trajectory["start_source"] = start_source
+            trajectory["origin_vehicle_ids"] = origin_vehicle_ids
+            trajectory["route_id"] = route_id
+            trajectory["route_version"] = route_version
             adapt_polygonal_spiral(trajectory, expected_area_id=area["id"])
+            partition = partition_polygonal_spiral(
+                trajectory, active_vehicles
+            )
+            partition.update({
+                "area_id": area["id"],
+                "area_name": area["name"],
+                "origin_source": start_source,
+                "origin_vehicle_ids": origin_vehicle_ids,
+                "route_id": route_id,
+                "route_version": route_version,
+                "frame": route_frame,
+            })
         except (json.JSONDecodeError, TypeError, ValueError) as error:
             self.status_changed.emit(
                 f"Không thể tạo quỹ đạo xoắn ốc đa giác: {error}"
@@ -692,6 +839,7 @@ class MapBridge(QObject):
         self.trajectory_ready.emit(
             json.dumps(trajectory, ensure_ascii=False)
         )
+        self._publish_route_partition(partition)
         self.status_changed.emit(
             f"Đã tạo quỹ đạo đa giác cho {area['name']}: "
             f"{len(trajectory['layers'])} lớp offset, "
@@ -705,6 +853,7 @@ class MapBridge(QObject):
             "đoạn cuối vào trọng tâm lớp offset trong cùng. "
             "Đoạn cong được lưu bằng phương trình tham số. "
             "Đã lưu vào data/polygonal_spiral_trajectories.json."
+            + self._route_partition_summary(partition)
         )
 
     @pyqtSlot(str)
