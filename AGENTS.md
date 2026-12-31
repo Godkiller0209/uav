@@ -3,7 +3,7 @@
 ## Trạng thái dự án
 
 - **Giai đoạn 1 — hệ thống UAV đơn: HOÀN THÀNH.** Đây là baseline đang có trong repository; không lập lại tiến độ giai đoạn này trong các báo cáo đa UAV.
-- **Giai đoạn 2 — hệ thống UAV bầy đàn: ĐANG TRIỂN KHAI THEO M0–M9.** M0–M2 đã hoàn thành theo xác nhận của người dùng. M3 đã được triển khai phần chia tuyến và preview; đang chờ người dùng kiểm tra giao diện.
+- **Giai đoạn 2 — hệ thống UAV bầy đàn: ĐANG TRIỂN KHAI THEO M0–M9.** M0–M5 đã hoàn thành theo xác nhận của người dùng.
 - Mục tiêu trước mắt là ba PX4 SITL trong một Gazebo world; cấu hình phần mềm không được đóng cứng chỉ ba UAV.
 - Chi tiết kiến trúc đa UAV và tiêu chí đầy đủ nằm trong [`docs/swarm/multi_uav_roadmap.md`](docs/swarm/multi_uav_roadmap.md). Báo cáo M0 và M1: [`docs/swarm/PHASE_00_PROJECT_ANALYSIS.md`](docs/swarm/PHASE_00_PROJECT_ANALYSIS.md), [`docs/swarm/PHASE_01_REPORT.md`](docs/swarm/PHASE_01_REPORT.md).
 
@@ -14,9 +14,9 @@
 | **M0 — Audit kiến trúc** | **HOÀN THÀNH** | Rà soát source, xác định chỗ đang giả định một UAV, phần có thể tái sử dụng và ranh giới giữa UI, MAVSDK, planner và executor. Báo cáo ở `docs/swarm/PHASE_00_PROJECT_ANALYSIS.md`. |
 | **M1 — Ba UAV SITL** | **HOÀN THÀNH, người dùng nghiệm thu** | Launcher chạy ba PX4 x500 trong cùng Gazebo world, System ID 1–3 và URI 14540–14542; người dùng xác nhận model cùng mặt đường, telemetry Fresh/ID đúng, Ctrl+C dừng phiên và launcher đơn UAV vẫn chạy. |
 | **M2 — Fleet Manager và UI giám sát** | **HOÀN THÀNH THEO XÁC NHẬN NGƯỜI DÙNG** | Người dùng xác nhận trang Đội UAV hoạt động. Unit tests M2 đạt; chi tiết ở `docs/swarm/PHASE_02_REPORT.md`. |
-| **M3 — Tuyến chung và chia nhiệm vụ** | **ĐÃ TRIỂN KHAI · CHỜ NGƯỜI DÙNG KIỂM TRA GUI** | Waypoints được chia tại waypoint gốc theo minimax chiều dài, sau đó gán UAV bằng tổng khoảng cách tiếp cận nhỏ nhất; Polygonal Spiral chia đều chiều dài đoạn thẳng, giữ nguyên cung và gán theo tổng khoảng cách tiếp cận. Bản đồ preview theo màu UAV. Chưa upload mission hay điều khiển bay. |
-| **M4 — Task Ledger và Coordinator** | CHƯA BẮT ĐẦU | Tạo task/assignment/progress state machine tách khỏi GUI, MAVSDK và controller; phân biệt `COMPLETED`, `INTERRUPTED`, `UNKNOWN`; không coi mất kết nối là hoàn thành. |
-| **M5 — Waypoint Mission nhiều UAV** | CHƯA BẮT ĐẦU | Giao MissionPlan riêng cho từng UAV, theo dõi upload/start/pause/progress/complete/error và ghi đúng task; giữ safety gates. |
+| **M3 — Tuyến chung và chia nhiệm vụ** | **HOÀN THÀNH THEO XÁC NHẬN NGƯỜI DÙNG** | Waypoints được chia tại waypoint gốc theo minimax chiều dài, sau đó gán UAV bằng tổng khoảng cách tiếp cận nhỏ nhất; Polygonal Spiral chia đều chiều dài đoạn thẳng, giữ nguyên cung và gán theo tổng khoảng cách tiếp cận. Bản đồ preview theo màu UAV. Chưa upload mission hay điều khiển bay. |
+| **M4 — Task Ledger và Coordinator** | **HOÀN THÀNH THEO XÁC NHẬN NGƯỜI DÙNG** | Tạo task/assignment/progress state machine tách khỏi GUI, MAVSDK và controller; phân biệt `COMPLETED`, `INTERRUPTED`, `UNKNOWN`; không coi mất kết nối là hoàn thành. |
+| **M5 — Waypoint Mission nhiều UAV** | **HOÀN THÀNH, người dùng nghiệm thu SITL** | Giao MissionPlan riêng cho từng UAV, theo dõi Upload, Start, Pause, Resume, RTH và tiến độ, ghi kết quả vào sổ nhiệm vụ. |
 | **M6 — Bám quỹ đạo liên tục nhiều UAV** | CHƯA BẮT ĐẦU | Mỗi UAV có tracker, controller, progress và Offboard state riêng; tái sử dụng NCTEF/Offboard hiện có, không trộn state giữa UAV. |
 | **M7 — Mô hình lỗi và phân công lại offline** | CHƯA BẮT ĐẦU | Mô hình disconnect/stale/interrupted/unknown và lập kế hoạch lại trên phần việc còn lại. Giai đoạn này chỉ preview offline, không tự đổi nhiệm vụ đang bay. |
 | **M8 — Logging và metrics đội** | CHƯA BẮT ĐẦU | Gắn dữ liệu với experiment/run/vehicle/mission/task/plan version/method; tính metrics có thể truy xuất; thiếu dữ liệu phải được đánh dấu, không suy diễn. |
@@ -29,9 +29,9 @@
 - `GUI/main_window.py` thêm điều hướng và dừng các worker Fleet khi đóng ứng dụng. Nếu UAV đang bay hoặc lần cuối được ghi nhận đang bay, GUI hỏi trước khi đóng. Trang Fleet không có Arm/Takeoff/Mission/Offboard.
 - `tests/test_fleet_manager.py`: 8 unit/mock tests đạt cho cấu hình, định tuyến, stale, mismatch, disconnect độc lập, shutdown và chia sẻ client UAV 1.
 - Người dùng xác nhận trang Đội UAV hoạt động trên môi trường SITL. Không có log chi tiết từng thao tác trong lượt xác nhận; xem `docs/swarm/PHASE_02_REPORT.md`.
-- M3 có báo cáo và checklist trong `docs/swarm/PHASE_03_REPORT.md`; chưa được xác nhận GUI.
+- Báo cáo và checklist M3 nằm trong `docs/swarm/PHASE_03_REPORT.md`.
 
-### M3 — Tuyến chung và chia nhiệm vụ · ĐÃ TRIỂN KHAI, CHỜ KIỂM TRA GUI
+### M3 — Tuyến chung và chia nhiệm vụ · ĐÃ NGHIỆM THU
 
 - `swarm/route_partition.py` tính tâm GPS đội trong mặt phẳng equirectangular cục bộ. Waypoints được chia tại waypoint gốc theo minimax độ lệch chiều dài, tie-break bằng tổng độ lệch rồi chỉ số ranh giới trái nhất; waypoint ranh giới dùng chung và mỗi cạnh chỉ thuộc một nhóm. Nhóm được ghép với UAV bằng phương án một-một giảm nhỏ nhất tổng khoảng cách hiện tại tới waypoint đầu nhóm. UAV Waypoints cần Fresh, System ID đúng, GPS hợp lệ, Global/Local/Home health OK và preflight PX4 hiện tại đạt. K=0 hoặc không đủ cạnh dương không phát phân công một phần. Polygonal Spiral dùng cùng điều kiện UAV, chia đều chiều dài đoạn thẳng và gán nhóm theo tổng khoảng cách tiếp cận. Khi mốc trùng đầu cung, nhóm sau nhận nguyên cung.
 - `GUI/map_bridge.py` nhận snapshot Fleet từ `FleetManager`. Tâm tuyến dùng vị trí GPS của UAV Fresh có System ID khớp; riêng Waypoints chỉ giao nhóm cho UAV có connection CONNECTED, Global/Local/Home health OK và preflight PX4 hiện tại đạt. Nếu không đủ UAV sẵn sàng hoặc không đủ cạnh dương, chỉ hiện tuyến chung và không tạo phân công một phần.
@@ -39,13 +39,25 @@
 - Preview có `route_id`, `route_version`, area ID, frame WGS84/local XY, khoảng chiều dài tích lũy và `partition_index` để các mốc Coordinator sau có thể tham chiếu phiên bản route mà không phải suy ra từ UI.
 - `assets/map.js`/`assets/map.html` hiển thị marker UAV 2/3 theo marker color đã cấu hình và vẽ phần route từng UAV cùng màu, kèm legend/tooltip chiều dài. Tooltip Waypoints còn nêu waypoint đầu/cuối và khoảng cách tiếp cận. Checkbox riêng bật/tắt phân công. UAV 1 tiếp tục dùng marker telemetry cyan hiện tại. Kết nối/telemetry tự cập nhật marker; cần Generate lại để cập nhật tâm và phần chia sau khi đội hình đổi.
 - Chỉ là tạo và xem trước phân công: chưa tạo Task Ledger, chưa upload MissionPlan, chưa Start Mission và chưa gửi Offboard.
-- Kiểm tra đã chạy: .venv/bin/python compile thành công cho swarm/route_partition.py và GUI/map_bridge.py; git diff --check đạt; 8 test trong tests/test_waypoint_route_partition.py đạt. Chưa mở GUI.
-- Người dùng kiểm tra theo `docs/swarm/PHASE_03_REPORT.md`; chưa đánh dấu M3 nghiệm thu.
+- Kiểm tra offline gồm 24 bài kiểm tra telemetry, Fleet Manager và Waypoints đạt sau cập nhật preflight.
+- Người dùng xác nhận M3 hoàn thành trong phạm vi chia tuyến, gán nhóm và xem trước. Báo cáo không có biên bản từng ca nghiệm thu.
 
 ### Giao diện Đội UAV hiện tại
 
 - Thanh điều hướng có một trang Đội UAV. Danh sách bên trái hiển thị trạng thái các UAV; bảng chi tiết bên phải có kết nối, giám sát, điều khiển thủ công, Mission và nhật ký. Theo dõi vị trí trên trang Bản đồ chính.
-- Tab Mission hiển thị phân công M3 và cho chỉnh thông số nháp riêng theo UAV trong phiên hiện tại. Quy trình Mission đơn hiện có nằm trong bảng UAV 1. Chưa triển khai executor nhiều UAV.
+- Tab Mission hiển thị phân công và cho chỉnh thông số nháp riêng theo UAV trong phiên hiện tại. Quy trình Mission đơn nằm trong bảng UAV 1. Thực thi Waypoints nhiều UAV nằm ở tab Mission trên Bản đồ.
+
+### M4 — Task Ledger và Mission Coordinator · ĐÃ NGHIỆM THU
+
+- `swarm/mission_coordinator.py` nhận phiên bản phân nhóm M3 và giữ task, phân công, lượt chạy, tiến độ và xác nhận trong phiên. `GUI/task_ledger_page.py` mở mục **Phân nhiệm vụ**, cho xem kế hoạch và ghi phân công sau khi kiểm tra lại Fleet.
+- Tiến độ từ executor phải khớp lượt, nhóm, UAV và thứ tự sự kiện. Mất quan sát chuyển lượt đang thực hiện sang `UNKNOWN`, giữ tiến độ đã nhận. Chỉ sự kiện hoàn thành có bằng chứng mới chuyển sang `COMPLETED`.
+- 103 unit/mock tests đạt. Kiểm tra Qt ngoài màn hình đã đạt cho luồng ghi phân công. Người dùng xác nhận M4 hoàn thành ngày 2026-12-30 trong phạm vi sổ nhiệm vụ và ghi phân công trên GUI. Xem `docs/swarm/PHASE_04_REPORT.md`. M5 và M6 phụ trách thực thi nhiệm vụ nhiều UAV.
+
+### M5 — Waypoint Mission nhiều UAV · ĐÃ NGHIỆM THU
+
+- Bản đồ có tab Khu vực để tạo tuyến và tab Mission để Upload, Start và theo dõi đội. Độ cao, tốc độ, hành động kết thúc và xác nhận SITL nằm ở Đội UAV.
+- `swarm/waypoint_executor.py` gửi lệnh có mã lượt tới worker từng UAV và cập nhật Coordinator. Phiên bản tuyến, footprint và cấu hình phải khớp lượt upload.
+- Người dùng xác nhận hoàn thành M5 trên PX4 SITL/Gazebo ngày 2026-12-31. Xem kết quả kiểm tra và checklist ở `docs/swarm/PHASE_05_REPORT.md`.
 
 ## Kiến trúc và baseline cần giữ
 

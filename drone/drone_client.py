@@ -41,6 +41,9 @@ MAV_SYS_STATUS_PREARM_CHECK = 1 << 28
 MAV_COMP_ID_AUTOPILOT1 = 1
 REQUIRED_MAVSDK_VERSION = "4.0.6"
 MAX_MANUAL_TAKEOFF_ALTITUDE_M = 100.0
+GROUP_MISSION_FIRST_ITEM_TIMEOUT_S = 4.0
+GROUP_MISSION_PREFLIGHT_WAIT_S = 4.0
+GROUP_MISSION_TAKEOFF_TIMEOUT_S = 15.0
 MAX_MANUAL_OFFBOARD_SPEED_M_S = 1.0
 LINE_TRACKING_RATE_HZ = 10.0
 LINE_END_CAPTURE_RADIUS_M = 1.5
@@ -57,6 +60,8 @@ class DroneClient(QThread):
     log_message = pyqtSignal(str)
     operation_finished = pyqtSignal(str, bool, str)
     mission_progress = pyqtSignal(int, int)
+    group_mission_result = pyqtSignal(str, str, bool, str)
+    group_mission_event = pyqtSignal(str, str, int, int, str)
     mission_state_changed = pyqtSignal(str)
     offboard_state_changed = pyqtSignal(str, str)
     line_tracking_state_changed = pyqtSignal(str)
@@ -86,8 +91,12 @@ class DroneClient(QThread):
         self._connected_at_monotonic = None
         self._tasks = set()
         self._uploaded_signature = None
+        self._group_uploaded_signature = None
         self._prepared_mission_plan = None
         self._prepared_signature = None
+        self._group_mission_token = None
+        self._group_mission_total = 0
+        self._group_rth_pending = False
         self._mission_running = False
         self._mission_paused = False
         self._last_mission_progress = None
@@ -304,6 +313,81 @@ class DroneClient(QThread):
 
     def stop_mission(self):
         self._submit(self._stop_mission())
+
+    def request_group_mission(self, token, action, definition=None, signature=None):
+        loop = self._loop
+        if loop is None or not self.isRunning():
+            self.group_mission_result.emit(token, action, False, "Worker MAVSDK chưa sẵn sàng.")
+            return
+        asyncio.run_coroutine_threadsafe(
+            self._group_mission_command(token, action, definition, signature), loop
+        )
+
+    async def _group_mission_command(self, token, action, definition, signature):
+        async def request():
+            if action == "upload":
+                if self._mission_running or self._mission_paused or self._group_mission_token:
+                    raise RuntimeError("UAV còn Mission đang chạy hoặc tạm dừng.")
+                from mission.mission_service import mission_signature
+
+                if signature != mission_signature(definition):
+                    raise RuntimeError("Chữ ký Mission nhóm không hợp lệ.")
+                self._uploaded_signature = None
+                self._group_uploaded_signature = None
+                await self._prepare_mission_plan(definition, signature)
+                result = await self._upload_mission_impl(definition, signature, group=True)
+                self._group_uploaded_signature = signature
+                return result
+            if action == "start":
+                if self._group_mission_token is not None:
+                    raise RuntimeError("UAV đã có lượt chạy nhóm.")
+                if self._group_uploaded_signature != signature or self._uploaded_signature != signature:
+                    raise RuntimeError("Mission nhóm cần được Upload lại.")
+                self._group_mission_token = token
+                self._group_mission_total = len(definition["waypoints"])
+                return await self._start_mission_impl(definition, signature, group=True)
+            if (self._group_mission_token != token and not (
+                action == "close_unknown" and self._group_mission_token is None
+            )):
+                raise RuntimeError("Lệnh không thuộc lượt chạy trên UAV này.")
+            if action == "pause":
+                return await self._pause_mission_impl()
+            if action == "resume":
+                return await self._resume_mission_impl()
+            if action == "rth":
+                self._group_rth_pending = True
+                try:
+                    await self._rtl_impl(
+                        "Người dùng yêu cầu bỏ nhiệm vụ và quay về Home.",
+                        group_mission=True,
+                    )
+                    self._mission_running = False
+                    self._mission_paused = False
+                    self._group_mission_token = None
+                finally:
+                    self._group_rth_pending = False
+                return "PX4 đã chấp nhận RTH. UAV bỏ tuyến và quay về Home."
+            if action == "close_unknown":
+                await self._require_live_telemetry()
+                if await self._telemetry.armed() or await self._telemetry.in_air():
+                    raise RuntimeError("PX4 chưa xác nhận UAV đã hạ cánh và Disarmed.")
+                self._mission_running = False
+                self._mission_paused = False
+                self._group_mission_token = None
+                self._uploaded_signature = None
+                return "Telemetry xác nhận Landed và Disarmed. Đóng lượt gián đoạn."
+            raise ValueError("Lệnh Mission nhóm không hợp lệ.")
+
+        async def bounded_request():
+            try:
+                return await asyncio.wait_for(request(), timeout=35.0)
+            except asyncio.TimeoutError as error:
+                raise RuntimeError("Hết thời gian chờ PX4. Cần kiểm tra trạng thái UAV.") from error
+
+        success, message = await self._run_operation(
+            f"Mission nhóm {action}", bounded_request, publish_result=False
+        )
+        self.group_mission_result.emit(token, action, success, message)
 
     def stop_worker(self):
         if self.isRunning():
@@ -854,7 +938,14 @@ class DroneClient(QThread):
                                     1.0, max(0.0, current / total)
                                 )
                             self._record_waypoint_flight_sample(force=True)
-                        self.mission_progress.emit(current, total)
+                        if self._group_mission_token:
+                            if total != self._group_mission_total or not 0 <= current <= total:
+                                continue
+                            self.group_mission_event.emit(
+                                self._group_mission_token, "progress", current, total, ""
+                            )
+                        else:
+                            self.mission_progress.emit(current, total)
                         progress = (current, total)
                         if progress != self._last_mission_progress:
                             self.log_message.emit(
@@ -863,6 +954,16 @@ class DroneClient(QThread):
                             )
                             self._last_mission_progress = progress
                         if total > 0 and current >= total:
+                            token = self._group_mission_token
+                            if token:
+                                finished = await self._mission.is_mission_finished()
+                                # Wait for explicit RTH before issuing a natural end action.
+                                while self._group_rth_pending and self._group_mission_token == token:
+                                    await asyncio.sleep(0.05)
+                                if not finished or not self._mission_running:
+                                    continue
+                                if self._group_mission_token != token:
+                                    break
                             await self._complete_mission()
                             break
                 except asyncio.CancelledError:
@@ -872,14 +973,25 @@ class DroneClient(QThread):
                     self.mission_state_changed.emit(
                         "Không đọc được tiến độ Mission; trạng thái cần kiểm tra trên PX4."
                     )
-                    self._mission_running = False
+                    if self._group_mission_token:
+                        self.group_mission_event.emit(
+                            self._group_mission_token, "unknown", 0, 0, str(error)
+                        )
+                    if not self._group_mission_token:
+                        self._mission_running = False
             await asyncio.sleep(0.25)
 
     async def _complete_mission(self):
         self._mission_running = False
         self._mission_paused = False
         self.log_message.emit(f"{self.vehicle_label}: MISSION COMPLETED — PX4 báo current == total.")
-        self.mission_state_changed.emit("Mission hoàn tất.")
+        group_token = self._group_mission_token
+        if group_token:
+            self.group_mission_event.emit(
+                group_token, "completed", 0, 0, "PX4 xác nhận đã hoàn tất Mission."
+            )
+        else:
+            self.mission_state_changed.emit("Mission hoàn tất.")
         end_action = getattr(self, "_mission_end_action", "rtl")
 
         if (self._active_flight_id is not None
@@ -908,18 +1020,26 @@ class DroneClient(QThread):
                 self.log_message.emit(
                     f"{self.vehicle_label}: LAND command được PX4 chấp nhận sau Mission."
                 )
-                await self._wait_until_landed()
+                if not group_token:
+                    await self._wait_until_landed()
             elif end_action == "hold":
                 await self._action.hold()
                 self.log_message.emit(
                     f"{self.vehicle_label}: HOLD command được PX4 chấp nhận sau Mission."
                 )
-            else:
+            elif not group_token:
                 # Return-to-launch đã được cấu hình trong MissionPlan trước upload.
                 await self._wait_until_landed()
         except Exception as error:
             self.log_message.emit(f"{self.vehicle_label}: END ACTION ERROR — {error}")
             self.mission_state_changed.emit(f"Hành động kết thúc thất bại: {error}")
+            if group_token:
+                self.group_mission_event.emit(
+                    group_token, "end_warning", 0, 0, str(error)
+                )
+        finally:
+            if self._group_mission_token == group_token:
+                self._group_mission_token = None
 
     async def _wait_until_landed(self, timeout_s=900.0):
         deadline = time.monotonic() + timeout_s
@@ -1100,6 +1220,7 @@ class DroneClient(QThread):
             )
             return "Đã dừng Offboard; MAVSDK yêu cầu PX4 Hold."
         await self._action.hold()
+        self._interrupt_group_mission("PX4 đã chấp nhận Hold thủ công.")
         return "PX4 đã chấp nhận lệnh Hold; đây không phải Pause Mission."
 
     async def _return_to_launch(self):
@@ -1129,6 +1250,8 @@ class DroneClient(QThread):
     async def _rtl_impl(
             self,
             reason="Người dùng yêu cầu RTH; tiếp tục ghi telemetry đến khi hạ cánh.",
+            *,
+            group_mission=False,
     ):
         await self._read_safety_state()
         if not await self._telemetry.in_air():
@@ -1140,6 +1263,8 @@ class DroneClient(QThread):
         try:
             await self._stop_offboard_before_navigation("RTL")
             await self._action.return_to_launch()
+            if not group_mission:
+                self._interrupt_group_mission("PX4 đã chấp nhận RTL thủ công.")
         except Exception as error:
             if (self._active_flight_id is not None
                     and not _is_return_flight_mode(
@@ -1164,6 +1289,7 @@ class DroneClient(QThread):
             )
         await self._stop_offboard_before_navigation("Land")
         await self._action.land()
+        self._interrupt_group_mission("PX4 đã chấp nhận Land thủ công.")
         return "PX4 đã chấp nhận lệnh Land tại vị trí hiện tại."
 
     async def _start_offboard_velocity(self, north_m_s, east_m_s):
@@ -2591,210 +2717,329 @@ class DroneClient(QThread):
                 self.log_message.emit(f"{self.vehicle_label}: OFFBOARD SAFETY STOP FAILED — {error}")
 
     async def _upload_mission(self, mission_definition, signature):
-        async def upload():
-            from mission.mission_service import (
-                validate_mission,
-            )
+        async def legacy():
+            if self._group_mission_token is not None:
+                raise RuntimeError("Điều khiển Mission nhóm ở tab Mission trên Bản đồ.")
+            return await self._upload_mission_impl(mission_definition, signature)
 
-            state = await self._read_safety_state()
-            await self._require_mission_multicopter()
-            if state["in_air"]:
-                raise RuntimeError("Chỉ Upload Mission mới khi UAV đang ở mặt đất.")
-            if state["armed"]:
-                raise RuntimeError("Disarm UAV trước khi Upload Mission mới.")
+        await self._run_operation("Upload Mission", legacy)
 
-            validation_state = {
-                "connected": True,
-                "health_global_ok": bool(
-                    state["health"].is_global_position_ok
-                ),
-                "health_home_ok": bool(state["health"].is_home_position_ok),
-                "gps_fix": state["gps_fix"],
-                "in_air": state["in_air"],
-                "home": state["home"],
-                "position": state["position"],
-                "flight_mode": state["flight_mode"],
-                "px4_status_text": state["px4_status_text"],
-                "px4_status_severity": state["px4_status_severity"],
-            }
-            errors, _warnings = validate_mission(
-                mission_definition, validation_state, []
-            )
-            if errors:
-                raise RuntimeError("Mission không hợp lệ: " + " ".join(errors))
+    async def _upload_mission_impl(self, mission_definition, signature, *, group=False):
+        from mission.mission_service import (
+            validate_mission,
+        )
 
-            if (self._prepared_mission_plan is None
-                    or self._prepared_signature != signature):
-                raise RuntimeError(
-                    "MissionPlan chưa được tạo cho cấu hình hiện tại."
-                )
-            return_to_launch = mission_definition["end_action"] == "rtl"
-            await self._mission.set_return_to_launch_after_mission(
-                return_to_launch
-            )
-            await self._mission.upload_mission(self._prepared_mission_plan)
-            self._uploaded_signature = signature
-            self._mission_end_action = mission_definition["end_action"]
-            self._mission_running = False
-            self._mission_paused = False
-            return (
-                f"PX4 xác nhận Upload thành công: "
-                f"{len(mission_definition['waypoints'])} waypoint. "
-                "UAV chưa Armed và chưa cất cánh."
-            )
+        state = await self._read_safety_state()
+        await self._require_mission_multicopter()
+        if group and self._current_preflight(time.monotonic()) is not True:
+            raise RuntimeError("PX4 chưa xác nhận preflight hiện tại.")
+        if group and not state["health"].is_local_position_ok:
+            raise RuntimeError("PX4 Local position health chưa đạt.")
+        if group and state["flight_mode"] == "OFFBOARD":
+            raise RuntimeError("PX4 đang ở chế độ Offboard, chưa thể nạp Mission mới.")
+        if state["in_air"]:
+            raise RuntimeError("Chỉ Upload Mission mới khi UAV đang ở mặt đất.")
+        if state["armed"]:
+            raise RuntimeError("Disarm UAV trước khi Upload Mission mới.")
 
-        await self._run_operation("Upload Mission", upload)
+        validation_state = {
+            "connected": True,
+            "health_global_ok": bool(
+                state["health"].is_global_position_ok
+            ),
+            "health_home_ok": bool(state["health"].is_home_position_ok),
+            "gps_fix": state["gps_fix"],
+            "in_air": state["in_air"],
+            "home": state["home"],
+            "position": state["position"],
+            "flight_mode": state["flight_mode"],
+            "px4_status_text": state["px4_status_text"],
+            "px4_status_severity": state["px4_status_severity"],
+        }
+        errors, _warnings = validate_mission(
+            mission_definition, validation_state, []
+        )
+        if errors:
+            raise RuntimeError("Mission không hợp lệ: " + " ".join(errors))
+
+        if (self._prepared_mission_plan is None
+                or self._prepared_signature != signature):
+            raise RuntimeError(
+                "MissionPlan chưa được tạo cho cấu hình hiện tại."
+            )
+        return_to_launch = mission_definition["end_action"] == "rtl"
+        await self._require_live_telemetry()
+        await self._mission.set_return_to_launch_after_mission(
+            return_to_launch
+        )
+        await self._mission.upload_mission(self._prepared_mission_plan)
+        if not group:
+            self._group_uploaded_signature = None
+        self._uploaded_signature = signature
+        self._mission_end_action = mission_definition["end_action"]
+        self._mission_running = False
+        self._mission_paused = False
+        return (
+            f"PX4 xác nhận Upload thành công: "
+            f"{len(mission_definition['waypoints'])} waypoint. "
+            "UAV chưa Armed và chưa cất cánh."
+        )
 
     async def _create_mission_plan(self, mission_definition, signature):
-        async def create():
-            from mission.mission_service import build_mission_plan
-
-            plan = build_mission_plan(mission_definition)
-            self._prepared_mission_plan = plan
-            self._prepared_signature = signature
-            return (
-                f"Đã tạo MAVSDK MissionPlan với "
-                f"{len(mission_definition['waypoints'])} MissionItem; chưa Upload."
-            )
-
         await self._run_operation(
-            "Create MissionPlan", create, requires_sitl=False
+            "Create MissionPlan",
+            lambda: self._prepare_mission_plan(mission_definition, signature),
+            requires_sitl=False,
+        )
+
+    async def _prepare_mission_plan(self, mission_definition, signature):
+        from mission.mission_service import build_mission_plan
+
+        self._prepared_mission_plan = build_mission_plan(mission_definition)
+        self._prepared_signature = signature
+        return (
+            f"Đã tạo MAVSDK MissionPlan với "
+            f"{len(mission_definition['waypoints'])} MissionItem; chưa Upload."
         )
 
     async def _start_mission(self, mission_definition, signature):
-        async def start():
-            from mission.mission_service import validate_mission
+        async def legacy():
+            if (self._group_mission_token is not None
+                    or self._group_uploaded_signature == signature):
+                raise RuntimeError("Điều khiển Mission nhóm ở tab Mission trên Bản đồ.")
+            return await self._start_mission_impl(mission_definition, signature)
 
-            if not self._connected:
-                raise RuntimeError("UAV chưa kết nối.")
-            if not mission_definition.get("waypoints"):
-                raise RuntimeError("Mission rỗng.")
-            if self._uploaded_signature != signature:
-                raise RuntimeError(
-                    "Cấu hình Mission chưa được Upload hoặc đã thay đổi sau Upload."
-                )
-            state = await self._read_safety_state()
-            await self._require_mission_multicopter()
-            if state["in_air"]:
-                raise RuntimeError(
-                    "Mission mới chỉ được bắt đầu khi UAV đang ở mặt đất."
-                )
-            if not await self._telemetry.health_all_ok():
-                raise RuntimeError("PX4 health checks chưa đạt.")
-            validation_state = {
-                "connected": True,
-                "health_global_ok": bool(
-                    state["health"].is_global_position_ok
-                ),
-                "health_home_ok": bool(state["health"].is_home_position_ok),
-                "gps_fix": state["gps_fix"],
-                "in_air": state["in_air"],
-                "home": state["home"],
-                "position": state["position"],
-                "flight_mode": state["flight_mode"],
-                "px4_status_text": state["px4_status_text"],
-                "px4_status_severity": state["px4_status_severity"],
-            }
-            errors, _warnings = validate_mission(
-                mission_definition, validation_state, []
+        await self._run_operation("Action Mission", legacy)
+
+    async def _start_mission_impl(self, mission_definition, signature, *, group=False):
+        from mission.mission_service import validate_mission
+
+        if not self._connected:
+            raise RuntimeError("UAV chưa kết nối.")
+        if not mission_definition.get("waypoints"):
+            raise RuntimeError("Mission rỗng.")
+        if self._uploaded_signature != signature:
+            raise RuntimeError(
+                "Cấu hình Mission chưa được Upload hoặc đã thay đổi sau Upload."
             )
-            if errors:
-                raise RuntimeError("Mission không hợp lệ: " + " ".join(errors))
+        state = await self._read_safety_state()
+        await self._require_mission_multicopter()
+        if group and self._current_preflight(time.monotonic()) is not True:
+            raise RuntimeError("PX4 chưa xác nhận preflight hiện tại.")
+        if group and not state["health"].is_local_position_ok:
+            raise RuntimeError("PX4 Local position health chưa đạt.")
+        if group and state["flight_mode"] == "OFFBOARD":
+            raise RuntimeError("PX4 đang ở chế độ Offboard, chưa thể bắt đầu Mission mới.")
+        if group and state["armed"]:
+            raise RuntimeError("Disarm UAV trước khi bắt đầu Mission nhóm.")
+        if state["in_air"]:
+            raise RuntimeError(
+                "Mission mới chỉ được bắt đầu khi UAV đang ở mặt đất."
+            )
+        if not await self._telemetry.health_all_ok():
+            raise RuntimeError("PX4 health checks chưa đạt.")
+        validation_state = {
+            "connected": True,
+            "health_global_ok": bool(
+                state["health"].is_global_position_ok
+            ),
+            "health_home_ok": bool(state["health"].is_home_position_ok),
+            "gps_fix": state["gps_fix"],
+            "in_air": state["in_air"],
+            "home": state["home"],
+            "position": state["position"],
+            "flight_mode": state["flight_mode"],
+            "px4_status_text": state["px4_status_text"],
+            "px4_status_severity": state["px4_status_severity"],
+        }
+        errors, _warnings = validate_mission(
+            mission_definition, validation_state, []
+        )
+        if errors:
+            raise RuntimeError("Mission không hợp lệ: " + " ".join(errors))
 
-            if not state["armed"]:
-                await self._action.arm()
-                await self._wait_for_state("armed", True, 8.0)
-                self.log_message.emit(f"{self.vehicle_label}: ARMED — telemetry xác nhận.")
+        if group:
+            await self._reset_group_mission_to_first_item(len(mission_definition["waypoints"]))
+            if await self._telemetry.armed() or await self._telemetry.in_air():
+                raise RuntimeError("PX4 phải xác nhận UAV ở mặt đất và Disarmed trước khi Arm.")
+            await self._wait_for_group_preflight_before_arm()
+        else:
+            await self._require_live_telemetry()
+        if not state["armed"]:
+            await self._action.arm()
+            await self._wait_for_state("armed", True, 8.0)
+            self.log_message.emit(f"{self.vehicle_label}: ARMED — telemetry xác nhận.")
 
-            self._mission_end_action = mission_definition["end_action"]
+        self._mission_end_action = mission_definition["end_action"]
+        if not group:
             await self._start_waypoint_flight_log(mission_definition)
-            try:
-                await self._mission.start_mission()
-            except Exception as error:
-                self._finish_active_flight(
-                    "FAILED", f"PX4 không Start được Waypoint Mission: {error}"
-                )
-                raise
-            self._mission_running = True
-            self._mission_paused = False
-            self._last_mission_progress = None
-            self._waypoint_flight_progress_current = 0
-            self._waypoint_flight_progress_total = len(
-                mission_definition["waypoints"]
+        try:
+            await self._require_live_telemetry()
+            await self._mission.start_mission()
+            if group:
+                await self._confirm_group_mission_takeoff()
+        except Exception as error:
+            self._finish_active_flight(
+                "FAILED", f"PX4 không Start được Waypoint Mission: {error}"
             )
-            self._flight_last_segment_index = 1
-            self._flight_last_progress = 0.0
+            raise
+        self._mission_running = True
+        self._mission_paused = False
+        self._last_mission_progress = None
+        self._waypoint_flight_progress_current = 0
+        self._waypoint_flight_progress_total = len(
+            mission_definition["waypoints"]
+        )
+        self._flight_last_segment_index = 1
+        self._flight_last_progress = 0.0
+        if not group:
             self.mission_state_changed.emit("PX4 đã chấp nhận Start Mission.")
-            self.log_message.emit(
-                f"{self.vehicle_label}: MISSION START REQUEST ACCEPTED — đang chờ tiến độ PX4."
-            )
-            return (
-                "PX4 đã chấp nhận Start Mission. Với multicopter, PX4 thực hiện "
-                "cất cánh tự động theo Mission; không gửi Action.takeoff riêng."
-            )
+        self.log_message.emit(
+            f"{self.vehicle_label}: MISSION START REQUEST ACCEPTED — đang chờ tiến độ PX4."
+        )
+        if group:
+            return "PX4 xác nhận UAV đã cất cánh và đang thực hiện Mission."
+        return (
+            "PX4 đã chấp nhận Start Mission. Với multicopter, PX4 thực hiện "
+            "cất cánh tự động theo Mission; không gửi Action.takeoff riêng."
+        )
 
-        await self._run_operation("Action Mission", start)
+    async def _reset_group_mission_to_first_item(self, total):
+        # PX4 can retain a previous cursor across uploads, including the RTL item.
+        await self._mission.set_current_mission_item(0)
+        deadline = time.monotonic() + GROUP_MISSION_FIRST_ITEM_TIMEOUT_S
+        while True:
+            await self._require_live_telemetry()
+            progress = await self._mission.mission_progress()
+            if progress.current == 0 and progress.total == total:
+                self.log_message.emit(
+                    f"{self.vehicle_label}: PX4 xác nhận waypoint đầu (0/{total})."
+                )
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"PX4 chưa xác nhận waypoint đầu của Mission ({progress.current}/{progress.total}). "
+                    "Kiểm tra PX4 và Upload lại."
+                )
+            await asyncio.sleep(0.25)
+
+    async def _confirm_group_mission_takeoff(self):
+        deadline = time.monotonic() + GROUP_MISSION_TAKEOFF_TIMEOUT_S
+        while time.monotonic() < deadline:
+            await self._require_live_telemetry()
+            mode = self._latest.get("flight_mode")
+            if mode in {"RTL", "AUTO_RTL", "RETURN_TO_LAUNCH", "LAND", "TERMINATION"}:
+                raise RuntimeError(f"PX4 chuyển sang {mode} trong lúc chờ xác nhận cất cánh.")
+            if mode == "MISSION" and self._latest.get("in_air") is True:
+                return
+            if self._latest.get("armed") is False:
+                raise RuntimeError("PX4 đã Disarm trong lúc chờ xác nhận cất cánh.")
+            await asyncio.sleep(0.25)
+        raise RuntimeError("PX4 đã nhận Start nhưng chưa xác nhận UAV cất cánh trong Mission.")
+
+    async def _wait_for_group_preflight_before_arm(self):
+        deadline = time.monotonic() + GROUP_MISSION_PREFLIGHT_WAIT_S
+        while True:
+            await self._require_live_telemetry()
+            if self._latest.get("armed") is not False or self._latest.get("in_air") is not False:
+                raise RuntimeError("PX4 chưa xác nhận UAV ở mặt đất và Disarmed trước khi Arm.")
+            now = time.monotonic()
+            preflight = self._current_preflight(now)
+            if preflight is True:
+                return
+            if now >= deadline:
+                if preflight is None:
+                    raise RuntimeError("Chưa có bản tin preflight PX4 còn mới. Chưa gửi Arm.")
+                status = str(self._latest.get("px4_status_text") or "").strip()
+                detail = f" PX4 gần nhất: {status}" if status.casefold().startswith("preflight") else ""
+                raise RuntimeError(f"PX4 vẫn báo preflight chưa đạt. Chưa gửi Arm.{detail}")
+            await asyncio.sleep(0.25)
 
     async def _pause_mission(self):
-        async def pause():
-            await self._require_live_telemetry()
-            if not self._mission_running:
-                raise RuntimeError("Không có Mission đang chạy để Pause.")
-            await self._mission.pause_mission()
-            self._mission_running = False
-            self._mission_paused = True
-            self._record_waypoint_flight_sample(force=True)
-            self._set_active_flight_status(
-                "PAUSED", "MISSION_PAUSED", "Waypoints Mission được Pause qua Mission API."
-            )
-            self.mission_state_changed.emit("Mission đã được Pause qua Mission API.")
-            return "Mission API đã chấp nhận Pause Mission. UAV có thể vẫn đang bay/giữ vị trí."
+        async def legacy():
+            if self._group_mission_token is not None:
+                raise RuntimeError("Điều khiển Mission nhóm ở tab Mission trên Bản đồ.")
+            return await self._pause_mission_impl()
 
-        await self._run_operation("Pause Mission", pause)
+        await self._run_operation("Pause Mission", legacy)
+
+    async def _pause_mission_impl(self):
+        await self._require_live_telemetry()
+        if not self._mission_running:
+            raise RuntimeError("Không có Mission đang chạy để Pause.")
+        await self._mission.pause_mission()
+        self._mission_running = False
+        self._mission_paused = True
+        self._record_waypoint_flight_sample(force=True)
+        self._set_active_flight_status(
+            "PAUSED", "MISSION_PAUSED", "Waypoints Mission được Pause qua Mission API."
+        )
+        self.mission_state_changed.emit("Mission đã được Pause qua Mission API.")
+        return "Mission API đã chấp nhận Pause Mission. UAV có thể vẫn đang bay/giữ vị trí."
 
     async def _resume_mission(self):
-        async def resume():
-            await self._require_live_telemetry()
-            if not self._mission_paused:
-                raise RuntimeError("Không có Mission đã Pause để tiếp tục.")
-            await self._read_safety_state()
-            await self._mission.start_mission()
-            self._mission_paused = False
-            self._mission_running = True
-            self._set_active_flight_status(
-                "RUNNING", "MISSION_RESUMED", "Waypoints Mission được Resume."
-            )
-            self.mission_state_changed.emit("Đã gửi yêu cầu Resume Mission.")
-            return "PX4 đã chấp nhận tiếp tục Mission."
+        async def legacy():
+            if self._group_mission_token is not None:
+                raise RuntimeError("Điều khiển Mission nhóm ở tab Mission trên Bản đồ.")
+            return await self._resume_mission_impl()
 
-        await self._run_operation("Resume Mission", resume)
+        await self._run_operation("Resume Mission", legacy)
+
+    async def _resume_mission_impl(self):
+        await self._require_live_telemetry()
+        if not self._mission_paused:
+            raise RuntimeError("Không có Mission đã Pause để tiếp tục.")
+        await self._read_safety_state()
+        await self._mission.start_mission()
+        self._mission_paused = False
+        self._mission_running = True
+        self._set_active_flight_status(
+            "RUNNING", "MISSION_RESUMED", "Waypoints Mission được Resume."
+        )
+        self.mission_state_changed.emit("Đã gửi yêu cầu Resume Mission.")
+        return "PX4 đã chấp nhận tiếp tục Mission."
 
     async def _stop_mission(self):
-        async def stop():
-            await self._require_live_telemetry()
-            if not self._mission_running and not self._mission_paused:
-                raise RuntimeError("Không có Waypoint Mission để dừng.")
+        async def legacy():
+            if self._group_mission_token is not None:
+                raise RuntimeError("Điều khiển Mission nhóm ở tab Mission trên Bản đồ.")
+            return await self._stop_mission_impl()
 
-            if self._mission_running:
-                await self._mission.pause_mission()
-            if await self._telemetry.in_air():
-                await self._action.hold()
+        await self._run_operation("Stop Mission", legacy)
 
+    async def _stop_mission_impl(self):
+        await self._require_live_telemetry()
+        if not self._mission_running and not self._mission_paused:
+            raise RuntimeError("Không có Waypoint Mission để dừng.")
+
+        if self._mission_running:
+            await self._mission.pause_mission()
+        if await self._telemetry.in_air():
+            await self._action.hold()
+
+        self._mission_running = False
+        self._mission_paused = False
+        reason = "Waypoints Mission dừng theo yêu cầu; PX4 chuyển sang Hold."
+        self._record_waypoint_flight_sample(force=True)
+        self._finish_active_flight("STOPPED", reason)
+        self.mission_state_changed.emit("Mission đã dừng theo yêu cầu; PX4 Hold.")
+        return reason
+
+    def _interrupt_group_mission(self, reason):
+        if self._group_mission_token and (self._mission_running or self._mission_paused):
             self._mission_running = False
             self._mission_paused = False
-            reason = "Waypoints Mission dừng theo yêu cầu; PX4 chuyển sang Hold."
-            self._record_waypoint_flight_sample(force=True)
-            self._finish_active_flight("STOPPED", reason)
-            self.mission_state_changed.emit("Mission đã dừng theo yêu cầu; PX4 Hold.")
-            return reason
+            self.group_mission_event.emit(
+                self._group_mission_token, "interrupted", 0, 0, reason
+            )
+            self._group_mission_token = None
 
-        await self._run_operation("Stop Mission", stop)
-
-    async def _run_operation(self, name, operation, requires_sitl=True):
+    async def _run_operation(self, name, operation, requires_sitl=True, *, publish_result=True):
         if self._operation_busy:
             message = "Một lệnh MAVSDK khác đang được xử lý; hãy đợi kết quả."
-            self.operation_finished.emit(name, False, message)
-            return
+            if publish_result:
+                self.operation_finished.emit(name, False, message)
+            return False, message
 
         if requires_sitl:
             try:
@@ -2804,8 +3049,9 @@ class DroneClient(QThread):
                 self.log_message.emit(
                     f"{self.vehicle_label}: {name.upper()} BLOCKED — {message}"
                 )
-                self.operation_finished.emit(name, False, message)
-                return
+                if publish_result:
+                    self.operation_finished.emit(name, False, message)
+                return False, message
 
         self._operation_busy = True
         self.log_message.emit(f"{self.vehicle_label}: {name.upper()} — đang kiểm tra trạng thái.")
@@ -2814,10 +3060,14 @@ class DroneClient(QThread):
         except Exception as error:
             message = str(error)
             self.log_message.emit(f"{self.vehicle_label}: {name.upper()} FAILED — {message}")
-            self.operation_finished.emit(name, False, message)
+            if publish_result:
+                self.operation_finished.emit(name, False, message)
+            return False, message
         else:
             self.log_message.emit(f"{self.vehicle_label}: {name.upper()} — {result}")
-            self.operation_finished.emit(name, True, result)
+            if publish_result:
+                self.operation_finished.emit(name, True, result)
+            return True, result
         finally:
             self._operation_busy = False
 
@@ -2864,6 +3114,8 @@ class DroneClient(QThread):
         self._connected = False
         self.set_sitl_control_authorized(False)
         self._uploaded_signature = None
+        self._group_uploaded_signature = None
+        self._group_mission_token = None
         self._mission_running = False
         self._mission_paused = False
         # Giữ mẫu nhận gần nhất nhưng đánh dấu disconnected/stale để UI không

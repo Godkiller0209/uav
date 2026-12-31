@@ -30,20 +30,20 @@ let liveUavTelemetry = { connected: false };
 let liveFleetTelemetry = [];
 let routeStartPosition = null;
 let routeStartSource = null;
-let waypointMissionSettingsInitialized = false;
-let waypointAltitudeManuallySet = false;
 let previousTrajectoryAlgorithm = 'waypoints';
 let waypointMissionWorkflow = null;
+let fleetMissionBridge = null;
+let fleetMissionState = {};
 let savedWaypointRoutePreview = null;
 let waypointRoutePreviewRequestId = 0;
 let liveUavMarker = null;
 const fleetUavMarkers = new Map();
+const fleetMissionTelemetryCards = new Map();
+const liveTrackSegments = new Map();
+const liveTrackLabels = new Map();
 let fleetLegendKey = '';
 let routePartitionData = null;
 let displayedPolygonalSpiral = null;
-let activeLiveTrack = null;
-let activeLiveTrackPointCount = 0;
-let lastTrackPoint = null;
 let missionRouteData = null;
 let missionTrackedRouteData = null;
 let missionTrackingState = { state: 'IDLE', message: 'Chọn khu vực có tuyến Polygonal Spiral đã lưu.' };
@@ -52,9 +52,16 @@ let missionActionFeedback = null;
 
 const REFERENCE_TRAJECTORY_COLOR = '#F59E0B';
 const UNASSIGNED_ROUTE_COLOR = '#DC2626';
-const ACTUAL_UAV_TRACK_COLOR = '#10B981';
+const ACTUAL_UAV_TRACK_COLORS = {
+    'uav-1': '#047857',
+    'uav-2': '#C2410C',
+    'uav-3': '#6D28D9'
+};
 const LIVE_TRACK_CHUNK_POINTS = 256;
 const EARTH_RADIUS_M = 6371000;
+
+// Keep GPS tracks above all reference paths even when a route is redrawn.
+map.createPane('liveTrackPane').style.zIndex = '450';
 
 const savedAreaLayer = L.layerGroup().addTo(map);
 const draftLayer = L.layerGroup().addTo(map);
@@ -210,7 +217,7 @@ function renderMissionRouteSummary(route = missionRouteData) {
             + `${curves} cung bo góc, ${transitions} đoạn chuyển lớp, `
             + `${centerTerminal} đoạn vào trọng tâm, `
             + `tổng ${route.path_length_m.toFixed(1)} m. `
-            + 'Độ cao mục tiêu lấy từ ô Takeoff trên trang UAV.' + centerWarning;
+            + 'Độ cao mục tiêu lấy từ ô độ cao bám quỹ đạo.' + centerWarning;
     } else if (route && route.error) {
         summary.textContent = route.error;
     } else {
@@ -348,35 +355,7 @@ function renderMissionReadinessStatus() {
 }
 
 function updateMissionTelemetry(telemetry) {
-    telemetry = telemetry || { connected: false };
-    missionTelemetry = telemetry;
-    const connected = telemetry.connected === true;
-    const fresh = connected && telemetry.telemetry_stale === false;
-    const authorized = Boolean(telemetry.sitl_control_authorized);
-    const coordinate = Number.isFinite(telemetry.lat) && Number.isFinite(telemetry.lon)
-        ? `${telemetry.lat.toFixed(7)}, ${telemetry.lon.toFixed(7)}` : '—';
-    document.getElementById('mission-position').textContent = coordinate;
-    document.getElementById('mission-altitude').textContent = Number.isFinite(telemetry.relative_altitude_m)
-        ? `${telemetry.relative_altitude_m.toFixed(1)} m` : '—';
-    document.getElementById('mission-flight-state').textContent =
-        `${telemetry.armed === true ? 'Armed' : telemetry.armed === false ? 'Disarmed' : '—'} · `
-        + `${telemetry.in_air === true ? 'In Air' : telemetry.in_air === false ? 'Landed' : '—'} · `
-        + `${telemetry.flight_mode || '—'}`;
-    document.getElementById('mission-freshness').textContent =
-        `${fresh ? 'Fresh' : connected ? 'Stale' : 'Chưa kết nối'} · ${telemetry.source_type || 'UNKNOWN'}`;
-    document.getElementById('mission-local-health').textContent =
-        telemetry.health_local_ok === true ? 'OK' : telemetry.health_local_ok === false ? 'Chưa đạt' : '—';
-    document.getElementById('mission-sitl-confirm').checked = authorized;
-    document.getElementById('mission-sitl-confirm').disabled = !connected;
-    document.getElementById('mission-connect').disabled = connected;
-    document.getElementById('mission-disconnect').disabled = !connected;
-    document.getElementById('mission-arm').disabled = !(connected && fresh && authorized);
-    document.getElementById('mission-disarm').disabled = !(connected && fresh && authorized);
-    document.getElementById('mission-takeoff').disabled = !(connected && fresh && authorized);
-    document.getElementById('mission-hold').disabled = !(connected && fresh && authorized);
-    document.getElementById('mission-rtl').disabled = !(connected && fresh && authorized);
-    document.getElementById('mission-land').disabled = !(connected && fresh && authorized);
-
+    missionTelemetry = telemetry || { connected: false };
     updateMissionControls();
     renderMissionReadinessStatus();
 }
@@ -428,7 +407,6 @@ function updateMissionControls() {
     document.getElementById('mission-resume-tracking').disabled = !(state === 'PAUSED' && ready);
     document.getElementById('mission-stop-tracking').disabled =
         !['ACTIVE', 'PAUSED', 'STARTING', 'FAULT'].includes(state);
-    updateMissionTaskAltitudeDisplay();
 }
 
 function switchMapPanel(tab) {
@@ -450,174 +428,160 @@ function updateMissionRouteMode() {
     document.getElementById('mission-route-nctef').hidden = !isPolygonal;
     document.getElementById('mission-route-unavailable').hidden =
         isWaypoints || isPolygonal;
-    updateMissionTaskAltitudeDisplay();
-    if (isWaypoints && missionBridge) {
-        missionBridge.get_waypoint_workflow_state(stateJson => {
-            try {
-                renderWaypointMissionWorkflow(JSON.parse(stateJson));
-            } catch (error) {
-                document.getElementById('waypoint-mission-status').textContent =
-                    `Không đọc được Mission Waypoints: ${error}`;
-            }
-        });
-    }
+    renderFleetMission(fleetMissionState);
 }
 
-function updateMissionTaskAltitudeDisplay() {
-    const isWaypoints =
-        document.getElementById('trajectory-algorithm').value === 'waypoints';
-    const inputId = isWaypoints
-        ? 'waypoint-mission-altitude'
-        : 'mission-tracking-altitude';
-    const altitude = Number(document.getElementById(inputId).value);
-    document.getElementById('mission-task-altitude').textContent =
-        Number.isFinite(altitude) ? `${altitude.toFixed(1)} m AGL` : '—';
-}
-
-function renderWaypointMissionWorkflow(state) {
-    waypointMissionWorkflow = state || {};
-    const summary = document.getElementById('waypoint-mission-summary');
-    const loadedFootprint = Number(
-        waypointMissionWorkflow.loaded_camera_footprint_side_m
-    );
-    const currentFootprint = Number(document.getElementById('spacing').value);
-    const footprintMismatch = waypointMissionWorkflow.loaded === true
-        && Number.isFinite(loadedFootprint)
-        && Number.isFinite(currentFootprint)
-        && Math.abs(loadedFootprint - currentFootprint) > 1e-6;
-    summary.textContent = footprintMismatch
-        ? `${waypointMissionWorkflow.waypoint_count} waypoint đang nạp dùng footprint `
-            + `${loadedFootprint.toFixed(1)} m; thông số hiện tại là `
-            + `${currentFootprint.toFixed(1)} m. Generate rồi Load lại.`
-        : waypointMissionWorkflow.loaded
-            ? `${waypointMissionWorkflow.waypoint_count} waypoint đã nạp từ tuyến Waypoints.`
-            : 'Chưa nạp Mission. Hãy Generate Waypoints ở tab Khu vực rồi bấm Load.';
-    const missionStatus = waypointMissionWorkflow.status || 'Mission chưa được tạo.';
-    const startBlockReason = footprintMismatch
-        ? 'Footprint đã đổi; cần Generate và Load tuyến mới trước khi Start.'
-        : waypointMissionWorkflow.start_block_reason || '';
-    document.getElementById('waypoint-mission-status').textContent = startBlockReason
-        ? `${missionStatus}\n${startBlockReason}`
-        : missionStatus;
-    document.getElementById('waypoint-upload-status').textContent =
-        waypointMissionWorkflow.upload_status || 'Upload: chưa gửi lên PX4';
-    document.getElementById('waypoint-mission-progress').textContent =
-        waypointMissionWorkflow.progress || 'Tiến độ: —';
-    document.getElementById('waypoint-load').disabled =
-        waypointMissionWorkflow.can_load === false;
-    document.getElementById('waypoint-build').disabled =
-        waypointMissionWorkflow.can_build !== true;
-    document.getElementById('waypoint-plan').disabled =
-        waypointMissionWorkflow.can_create_plan !== true;
-    document.getElementById('waypoint-validate').disabled =
-        waypointMissionWorkflow.can_validate !== true;
-    document.getElementById('waypoint-upload').disabled =
-        waypointMissionWorkflow.can_upload !== true;
-    document.getElementById('waypoint-start').disabled =
-        waypointMissionWorkflow.can_start !== true || footprintMismatch;
-    document.getElementById('waypoint-pause').disabled =
-        waypointMissionWorkflow.can_pause !== true;
-    document.getElementById('waypoint-resume').disabled =
-        waypointMissionWorkflow.can_resume !== true;
-    document.getElementById('waypoint-stop').disabled =
-        waypointMissionWorkflow.can_stop !== true;
-
-    if (!waypointMissionSettingsInitialized) {
-        setNumericInput('waypoint-mission-altitude',
-            waypointMissionWorkflow.default_altitude_m);
-        setNumericInput('waypoint-mission-speed',
-            waypointMissionWorkflow.default_speed_m_s);
-        setNumericInput('waypoint-start-distance',
-            waypointMissionWorkflow.max_start_distance_m);
-        const endAction = document.getElementById('waypoint-end-action');
-        if (waypointMissionWorkflow.end_action) {
-            endAction.value = waypointMissionWorkflow.end_action;
-        }
-        waypointMissionSettingsInitialized = true;
-    }
-}
-
-function setNumericInput(id, value) {
-    if (Number.isFinite(Number(value))) {
-        document.getElementById(id).value = String(value);
-    }
-}
-
-function applyWaypointMissionSettings(onComplete) {
-    if (!missionBridge) {
-        document.getElementById('waypoint-mission-status').textContent =
-            'Chưa kết nối được với cầu nối Mission.';
-        return;
-    }
-    const altitude = Number(document.getElementById('waypoint-mission-altitude').value);
-    const speed = Number(document.getElementById('waypoint-mission-speed').value);
-    const startDistance = Number(document.getElementById('waypoint-start-distance').value);
-    const endAction = document.getElementById('waypoint-end-action').value;
-    if (!Number.isFinite(altitude) || altitude < 1 || altitude > 120
-            || !Number.isFinite(speed) || speed < 0.5 || speed > 15
-            || !Number.isFinite(startDistance) || startDistance < 10
-            || startDistance > 5000) {
-        document.getElementById('waypoint-mission-status').textContent =
-            'Độ cao, tốc độ hoặc khoảng cách cảnh báo nằm ngoài giới hạn.';
-        return;
-    }
-    document.getElementById('waypoint-mission-status').textContent =
-        'Đang áp dụng cấu hình Mission...';
-    missionBridge.apply_waypoint_mission_settings(
-        altitude, speed, startDistance, endAction, response => {
-            const message = String(response || 'Không nhận được phản hồi cấu hình Mission.');
-            document.getElementById('waypoint-mission-status').textContent = message;
-            if (typeof onComplete === 'function') {
-                onComplete(message.startsWith('Đã áp dụng'), message);
-            }
-        }
-    );
-}
-
-function requestWaypointMissionStep(step, areaId, cameraFootprintSideM) {
-    if (!missionBridge) {
-        document.getElementById('waypoint-mission-status').textContent =
-            'Chưa kết nối được với cầu nối Mission.';
-        return;
-    }
-    const pendingMessage = step === 'load'
-        ? 'Đang nạp Mission Waypoints từ data/waypoints.json...'
-        : step === 'start'
-            ? 'Đang kiểm tra và chuẩn bị Mission Waypoints...'
-            : `Đang gửi bước Mission: ${step}...`;
-    document.getElementById('waypoint-mission-status').textContent = pendingMessage;
-    const handleResponse = response => {
-            document.getElementById('waypoint-mission-status').textContent =
-                String(response || 'Không nhận được phản hồi từ Mission.');
-        };
-    if (step === 'load' || step === 'start') {
-        missionBridge.request_waypoint_mission_step_for_footprint(
-            step, areaId || '', Number(cameraFootprintSideM), handleResponse
-        );
-    } else {
-        missionBridge.request_waypoint_mission_step(
-            step, areaId || '', handleResponse
-        );
-    }
-}
-
-function requestWaypointMissionControl(action) {
-    if (!missionBridge) {
-        document.getElementById('waypoint-mission-status').textContent =
-            'Chưa kết nối được với cầu nối Mission.';
-        return;
-    }
+function renderFleetMission(state) {
+    fleetMissionState = state || {};
+    const sameRoute = state && state.area === selectedAreaId
+        && state.method === 'waypoints'
+        && state.version === savedWaypointRoutePreview?.route_version
+        && Math.abs(Number(document.getElementById('spacing').value) - state.footprint) <= 1e-6;
+    const rows = state?.rows || [];
+    const showRows = (sameRoute || state?.locked) && state?.method === 'waypoints';
+    document.getElementById('fleet-plan-summary').textContent = showRows
+        ? `${state.name} · ${rows.length} nhóm · Phiên bản ${state.version.slice(0, 8)}`
+        : 'Tạo tuyến Waypoints ở Khu vực để chuẩn bị Mission.';
+    document.getElementById('fleet-upload').disabled = !(sameRoute && state.can_upload);
+    document.getElementById('fleet-start').disabled = !(sameRoute && state.can_start);
+    document.getElementById('open-fleet-mission').hidden = !sameRoute
+        || document.getElementById('trajectory-algorithm').value !== 'waypoints';
+    const host = document.getElementById('fleet-mission-rows');
+    host.replaceChildren();
+    fleetMissionTelemetryCards.clear();
+    if (!showRows) return;
     const labels = {
-        pause: 'Pause Mission',
-        resume: 'Resume Mission',
-        stop: 'Stop Mission · Hold'
+        PENDING: 'Chờ phân công', ASSIGNED: 'Đã phân công', UPLOADING: 'Đang upload',
+        UPLOADED: 'Đã upload', UPLOAD_ERROR: 'Upload thất bại', STARTING: 'Đang bắt đầu',
+        RUNNING: 'Đang thực hiện', PAUSED: 'Tạm dừng', STOPPED: 'Đã dừng',
+        INTERRUPTED: 'Gián đoạn', COMPLETED: 'Hoàn thành tuyến', UNKNOWN: 'Chưa rõ',
     };
-    document.getElementById('waypoint-mission-status').textContent =
-        `Đang gửi ${labels[action] || action}...`;
-    missionBridge.request_waypoint_mission_control(action, response => {
-        document.getElementById('waypoint-mission-status').textContent =
-            String(response || 'Không nhận được phản hồi điều khiển Mission.');
-    });
+    for (const row of rows) {
+        const card = document.createElement('article');
+        card.className = 'fleet-mission-card';
+        if (/^#[0-9a-f]{6}$/i.test(row.marker_color || '')) {
+            card.style.setProperty('--vehicle-color', row.marker_color);
+        }
+        const title = document.createElement('strong');
+        title.textContent = `${row.label} · Nhóm ${row.group}`;
+        const status = document.createElement('span');
+        status.textContent = labels[row.phase] || row.phase;
+        card.append(title, status);
+        const telemetry = {};
+        for (const field of ['connection', 'mode', 'motion', 'readiness']) {
+            telemetry[field] = document.createElement('small');
+            telemetry[field].className = `fleet-card-${field}`;
+            card.append(telemetry[field]);
+        }
+        fleetMissionTelemetryCards.set(row.vehicle, telemetry);
+        if (row.total) {
+            const progress = document.createElement('progress');
+            progress.max = row.total;
+            progress.value = row.current;
+            progress.setAttribute('aria-label', `${row.current}/${row.total} waypoint`);
+            const count = document.createElement('small');
+            count.textContent = `${row.current}/${row.total} waypoint`;
+            card.append(progress, count);
+        }
+        if (row.message) {
+            const detail = document.createElement('small');
+            detail.textContent = row.message;
+            card.append(detail);
+        }
+        if (row.readiness && row.readiness !== row.message) {
+            const readiness = document.createElement('small');
+            readiness.textContent = row.readiness;
+            card.append(readiness);
+        }
+        if (['RUNNING', 'PAUSED', 'UNKNOWN'].includes(row.phase)) {
+            const controls = document.createElement('div');
+            controls.className = 'mission-action-grid';
+            for (const [action, label] of [['pause', 'Pause'], ['resume', 'Resume'], ['rth', 'RTH']]) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'control-button';
+                button.textContent = label;
+                button.disabled = !!row.pending || !row.controls
+                    || (action === 'pause' && row.phase !== 'RUNNING')
+                    || (action === 'resume' && row.phase !== 'PAUSED')
+                    || (action === 'rth' && !row.in_air);
+                button.addEventListener('click', () => {
+                    fleetMissionBridge.control(row.vehicle, action, showFleetMissionMessage);
+                });
+                controls.append(button);
+            }
+            card.append(controls);
+        }
+        if (row.can_close) {
+            const close = document.createElement('button');
+            close.type = 'button';
+            close.className = 'control-button';
+            close.textContent = 'Đóng lượt chưa rõ';
+            close.addEventListener('click', () => {
+                fleetMissionBridge.control(row.vehicle, 'close_unknown', showFleetMissionMessage);
+            });
+            card.append(close);
+        }
+        host.append(card);
+    }
+    updateFleetMissionTelemetry();
+    if (state.issues?.length && !state.locked) {
+        const issues = document.createElement('div');
+        issues.className = 'message';
+        issues.textContent = state.issues.join(' · ');
+        host.append(issues);
+    }
+}
+
+function updateFleetMissionTelemetry() {
+    for (const state of liveFleetTelemetry) {
+        const card = fleetMissionTelemetryCards.get(state?.vehicle_id);
+        if (!card) continue;
+        const identified = state.identity_status === 'OK';
+        const fresh = state.connected === true && identified && state.telemetry_stale === false;
+        let connection = 'Chưa kết nối';
+        if (state.connection_status === 'CONNECTING') connection = 'Đang kết nối';
+        else if (state.identity_status === 'MISMATCH') connection = 'System ID không khớp';
+        else if (state.connected && !identified) connection = 'Chờ xác thực System ID';
+        else if (state.connected) connection = fresh ? 'Đã kết nối · Telemetry Fresh'
+            : 'Đã kết nối · Telemetry cũ';
+        updateFleetCardText(card.connection, connection);
+        card.connection.classList.toggle('has-warning', !fresh);
+
+        const mode = fresh ? [
+            state.flight_mode,
+            state.armed === true ? 'Armed' : state.armed === false ? 'Disarmed' : '',
+            state.in_air === true ? 'Đang bay' : state.in_air === false ? 'Mặt đất' : ''
+        ].filter(Boolean).join(' · ') : '';
+        updateFleetCardText(card.mode, mode || 'Chế độ bay —');
+        const altitude = fresh && Number.isFinite(state.relative_altitude_m)
+            ? `${state.relative_altitude_m.toFixed(1)} m` : '—';
+        const speed = fresh && Number.isFinite(state.ground_speed_m_s)
+            ? `${state.ground_speed_m_s.toFixed(1)} m/s` : '—';
+        updateFleetCardText(card.motion, `Cao tương đối ${altitude} · Tốc độ ngang ${speed}`);
+
+        const issues = state.waypoint_readiness_issues;
+        const ready = issues.length === 0;
+        updateFleetCardText(card.readiness, ready ? 'Sẵn sàng nhận nhóm'
+            : `Chưa sẵn sàng nhận nhóm · ${issues.join(' · ')}`);
+        card.readiness.classList.toggle('is-ready', ready);
+    }
+}
+
+function updateFleetCardText(element, text) {
+    if (element.textContent !== text) element.textContent = text;
+}
+
+function showFleetMissionMessage(message) {
+    document.getElementById('fleet-mission-message').textContent = message || '';
+}
+
+function requestFleetMission(action) {
+    if (!fleetMissionBridge) return;
+    fleetMissionBridge.request(
+        action, selectedAreaId || '', fleetMissionState.version || '',
+        Number(document.getElementById('spacing').value), showFleetMissionMessage
+    );
 }
 
 function saveAreas() {
@@ -703,9 +667,9 @@ function renderRoutePartition(partition) {
         const points = previewPoints.map(point => [Number(point.lat), Number(point.lon)]);
         L.polyline(points, {
             color,
-            weight: 4,
-            opacity: 0.95,
-            dashArray: '8, 7',
+            weight: 2.8,
+            opacity: 0.665,
+            dashArray: '8, 9.1',
             lineCap: 'round',
             lineJoin: 'round'
         }).bindTooltip(
@@ -758,6 +722,7 @@ function isFreshFleetVehicle(state) {
 function updateLiveFleet(states) {
     const hadFreshOrigin = hasFreshRouteOrigin();
     liveFleetTelemetry = Array.isArray(states) ? states.slice() : [];
+    const freshIds = new Set();
     const activeIds = new Set();
     liveFleetTelemetry.forEach(state => {
         if (!state || state.connected !== true) {
@@ -773,6 +738,10 @@ function updateLiveFleet(states) {
         const vehicleId = String(state.vehicle_id || '');
         if (!vehicleId) return;
         const fresh = isFreshFleetVehicle(state);
+        if (fresh) {
+            freshIds.add(vehicleId);
+            appendLiveTrackPoint(vehicleId, [lat, lon], state.label, state.marker_color);
+        }
         if (vehicleId === 'uav-1' && fresh) {
             const oldMarker = fleetUavMarkers.get(vehicleId);
             if (oldMarker) {
@@ -803,6 +772,9 @@ function updateLiveFleet(states) {
         );
     });
 
+    for (const vehicleId of liveTrackSegments.keys()) {
+        if (!freshIds.has(vehicleId)) liveTrackSegments.delete(vehicleId);
+    }
     [...fleetUavMarkers.entries()].forEach(([vehicleId, marker]) => {
         if (activeIds.has(vehicleId)) return;
         fleetUavLayer.removeLayer(marker);
@@ -813,6 +785,7 @@ function updateLiveFleet(states) {
         && typeof state.lat === 'number' && Number.isFinite(state.lat)
         && typeof state.lon === 'number' && Number.isFinite(state.lon)
     ));
+    updateFleetMissionTelemetry();
     if (hadFreshOrigin !== hasFreshRouteOrigin()) updateStartPositionButton();
 }
 
@@ -897,6 +870,7 @@ function renderWaypointRoutePreview(route = savedWaypointRoutePreview) {
     }
     const previousPartition = routePartitionData;
     clearWaypointRoutePreviewLayers();
+    renderFleetMission(fleetMissionState);
     if (!route || waypointPreviewAreaId(route) !== String(selectedAreaId || '')) {
         return;
     }
@@ -962,6 +936,7 @@ function loadSavedWaypointRoutePreview(areaId = selectedAreaId) {
         if (!route.is_valid) {
             savedWaypointRoutePreview = null;
             clearWaypointRoutePreviewLayers();
+            renderFleetMission(fleetMissionState);
             if (!String(route.error || '').includes('Chưa có tuyến')) {
                 showMessage(route.error || 'Không đọc được tuyến Waypoints đã lưu.');
             }
@@ -1210,32 +1185,60 @@ function clearLiveUavMarker() {
     liveUavMarker = null;
 }
 
-function appendLiveTrackPoint(position) {
-    if (lastTrackPoint
-            && lastTrackPoint[0] === position[0] && lastTrackPoint[1] === position[1]) {
+function appendLiveTrackPoint(vehicleId, position, label, markerColor) {
+    let segment = liveTrackSegments.get(vehicleId);
+    if (segment && segment.last[0] === position[0] && segment.last[1] === position[1]) {
         return;
     }
-    if (!activeLiveTrack || activeLiveTrackPointCount >= LIVE_TRACK_CHUNK_POINTS) {
+    if (!segment || segment.pointCount >= LIVE_TRACK_CHUNK_POINTS) {
         // Leaflet reprojects the changed line. Bound its size and keep every
         // completed chunk on the map, sharing one endpoint with the next.
-        const points = lastTrackPoint ? [lastTrackPoint, position] : [position];
-        activeLiveTrack = L.polyline(points, {
-            color: ACTUAL_UAV_TRACK_COLOR,
+        const points = segment ? [segment.last, position] : [position];
+        const name = label || vehicleId;
+        const color = ACTUAL_UAV_TRACK_COLORS[vehicleId]
+            || (/^#[0-9a-f]{6}$/i.test(markerColor || '') ? markerColor : '#64748B');
+        const tooltip = document.createElement('span');
+        tooltip.textContent = `Đường bay ${name} · GPS telemetry`;
+        const line = L.polyline(points, {
+            pane: 'liveTrackPane',
+            color,
             weight: 2.6,
             opacity: 0.95
-        }).bindTooltip('Đường bay UAV · GPS telemetry').addTo(liveTrackLayer);
-        activeLiveTrackPointCount = points.length;
+        }).bindTooltip(tooltip).addTo(liveTrackLayer);
+        segment = { line, last: position, pointCount: points.length };
+        liveTrackSegments.set(vehicleId, segment);
+        if (!liveTrackLabels.has(vehicleId)) {
+            liveTrackLabels.set(vehicleId, { name, color });
+            renderLiveTrackLegend();
+        }
     } else {
-        activeLiveTrack.addLatLng(position);
-        activeLiveTrackPointCount += 1;
+        segment.line.addLatLng(position);
+        segment.pointCount += 1;
+        segment.last = position;
     }
-    lastTrackPoint = position;
+}
+
+function renderLiveTrackLegend() {
+    const host = document.getElementById('live-track-legend-items');
+    host.replaceChildren();
+    for (const {name, color} of liveTrackLabels.values()) {
+        const row = document.createElement('div');
+        row.className = 'map-legend-item';
+        const symbol = document.createElement('span');
+        symbol.className = 'map-legend-symbol map-legend-actual';
+        symbol.style.setProperty('--track-color', color);
+        const caption = document.createElement('span');
+        caption.textContent = `Vệt bay ${name}`;
+        row.append(symbol, caption);
+        host.append(row);
+    }
 }
 
 function resetLiveTrack() {
-    activeLiveTrack = null;
-    lastTrackPoint = null;
+    liveTrackSegments.clear();
+    liveTrackLabels.clear();
     liveTrackLayer.clearLayers();
+    renderLiveTrackLegend();
 }
 
 function clearLiveTrack() {
@@ -1357,14 +1360,13 @@ function updateLiveUav(telemetry) {
         updateStartPositionButton();
     }
     if (!hasLivePosition) {
-        activeLiveTrack = null;
-        lastTrackPoint = null;
+        if (liveFleetTelemetry.length === 0) liveTrackSegments.delete('uav-1');
         if (liveUavMarker) clearLiveUavMarker();
         return;
     }
 
     const position = [liveUavTelemetry.lat, liveUavTelemetry.lon];
-    appendLiveTrackPoint(position);
+    if (liveFleetTelemetry.length === 0) appendLiveTrackPoint('uav-1', position, 'UAV 1');
 
     if (!liveUavMarker) {
         liveUavMarker = L.marker(position, {
@@ -1509,6 +1511,7 @@ function startDrawing() {
 }
 
 map.on('click', event => {
+    if (fleetMissionState.locked) return;
     if (isChoosingSpiralCenter) {
         setSpiralCenter(event.latlng);
         return;
@@ -1600,7 +1603,7 @@ document.getElementById('trajectory-algorithm').addEventListener('change', () =>
     const trackingActive = ['ACTIVE', 'STARTING', 'STOPPING', 'PAUSED'].includes(
         trackingState
     ) || (trackingState === 'RETURNING' && !confirmedOnGround);
-    if (waypointStartPending || (!confirmedOnGround && (
+    if (fleetMissionState.locked || waypointStartPending || (!confirmedOnGround && (
         trackingActive || waypointMissionActive || uavInAir
     ))) {
         document.getElementById('trajectory-algorithm').value =
@@ -1627,25 +1630,7 @@ document.getElementById('trajectory-algorithm').addEventListener('change', () =>
         waypointRoutePreviewRequestId += 1;
     }
     if (mapBridge) {
-        if (leavingWaypointsForPolygonal && selectedAreaId) {
-            mapBridge.clear_waypoint_artifacts_for_area(
-                String(selectedAreaId), resultJson => {
-                    try {
-                        const result = JSON.parse(resultJson);
-                        if (!result.ok) showMessage(result.error);
-                    } catch (error) {
-                        showMessage(`Không xác nhận được việc xóa tuyến Waypoints: ${error}`);
-                    }
-                }
-            );
-            if (missionBridge) {
-                missionBridge.clear_waypoint_mission_for_area(
-                    String(selectedAreaId), () => {}
-                );
-            }
-        } else {
-            mapBridge.clear_mission_route();
-        }
+        mapBridge.clear_mission_route();
     }
     const isArchimedean = algorithm === 'archimedean_spiral';
     updateTrajectoryControls();
@@ -1710,9 +1695,7 @@ document.getElementById('spacing').addEventListener('input', () => {
         return;
     }
     refreshWaypointRoutePreview();
-    if (waypointMissionWorkflow) {
-        renderWaypointMissionWorkflow(waypointMissionWorkflow);
-    }
+    renderFleetMission(fleetMissionState);
 });
 
 document.getElementById('cancel-drawing').addEventListener('click', () => {
@@ -1750,12 +1733,20 @@ document.getElementById('finish-area').addEventListener('click', () => {
 });
 
 areaList.addEventListener('change', () => {
+    if (fleetMissionState.locked) {
+        areaList.value = selectedAreaId || '';
+        return;
+    }
     if (!isDrawing) {
         selectArea(areaList.value || null);
     }
 });
 
 document.getElementById('rename-area').addEventListener('click', () => {
+    if (fleetMissionState.locked) {
+        showMessage('Đội UAV đang thực hiện Mission hoặc chưa xác nhận kết thúc.');
+        return;
+    }
     const selectedArea = getSelectedArea();
     const newName = document.getElementById('area-name').value.trim();
     if (!selectedArea) {
@@ -1773,6 +1764,10 @@ document.getElementById('rename-area').addEventListener('click', () => {
 });
 
 document.getElementById('delete-area').addEventListener('click', () => {
+    if (fleetMissionState.locked) {
+        showMessage('Đội UAV đang thực hiện Mission hoặc chưa xác nhận kết thúc.');
+        return;
+    }
     const selectedArea = getSelectedArea();
     if (!selectedArea) {
         showMessage('Hãy chọn polygon cần xóa.');
@@ -1797,6 +1792,10 @@ document.getElementById('delete-area').addEventListener('click', () => {
 });
 
 document.getElementById('generate-path').addEventListener('click', () => {
+    if (fleetMissionState.locked) {
+        showMessage('Đội UAV đang thực hiện Mission hoặc chưa xác nhận kết thúc.');
+        return;
+    }
     if (areas.length === 0) {
         showMessage('Hãy lưu ít nhất một polygon trước khi tạo tuyến.');
         return;
@@ -1881,35 +1880,9 @@ document.getElementById('generate-path').addEventListener('click', () => {
 document.getElementById('area-tab').addEventListener('click', () => switchMapPanel('area'));
 document.getElementById('mission-tab').addEventListener('click', () => switchMapPanel('mission'));
 
-document.getElementById('mission-connect').addEventListener('click', () => {
-    if (!missionBridge) return;
-    setMissionReadinessMessage(
-        missionBridge.request_connect(document.getElementById('mission-connection-uri').value),
-        'warning'
-    );
-});
-
-document.getElementById('mission-disconnect').addEventListener('click', () => {
-    if (!missionBridge) return;
-    setMissionReadinessMessage(missionBridge.request_disconnect(), 'warning');
-});
-
-document.getElementById('mission-sitl-confirm').addEventListener('change', event => {
-    if (!missionBridge) return;
-    setMissionReadinessMessage(
-        missionBridge.confirm_sitl_control(event.target.checked),
-        event.target.checked ? 'info' : 'warning'
-    );
-});
-
-['arm', 'disarm', 'takeoff', 'hold', 'rtl', 'land'].forEach(action => {
-    document.getElementById(`mission-${action}`).addEventListener('click', () => {
-        if (!missionBridge) return;
-        setMissionReadinessMessage(
-            missionBridge.request_manual_action(action), 'warning'
-        );
-    });
-});
+document.getElementById('open-fleet-mission').addEventListener('click', () => switchMapPanel('mission'));
+document.getElementById('fleet-upload').addEventListener('click', () => requestFleetMission('upload'));
+document.getElementById('fleet-start').addEventListener('click', () => requestFleetMission('start'));
 
 document.getElementById('mission-start-tracking').addEventListener('click', () => {
     if (!missionBridge || !selectedAreaId
@@ -2014,6 +1987,7 @@ new QWebChannel(qt.webChannelTransport, channel => {
             if (document.getElementById('trajectory-algorithm').value === 'waypoints') {
                 renderWaypointRoutePreview(savedWaypointRoutePreview);
             }
+            renderFleetMission(fleetMissionState);
             return;
         }
         spiralLayer.clearLayers();
@@ -2073,6 +2047,7 @@ new QWebChannel(qt.webChannelTransport, channel => {
     });
     mapBridge.route_partition_ready.connect(partitionJson => {
         renderRoutePartition(JSON.parse(partitionJson));
+        renderFleetMission(fleetMissionState);
     });
     mapBridge.latest_mission_route(routeJson => {
         renderMissionRoute(JSON.parse(routeJson));
@@ -2092,90 +2067,16 @@ new QWebChannel(qt.webChannelTransport, channel => {
         renderMissionTrackingState(JSON.parse(stateJson));
     });
     missionBridge.action_finished.connect((name, succeeded, message) => {
-        if (/^(Pause Mission|Resume Mission|Stop Mission)$/.test(name)) {
-            document.getElementById('waypoint-mission-status').textContent =
-                `${succeeded ? '' : 'Lệnh thất bại: '}${message}`;
-        }
-        if (!succeeded) {
-            const severity = /hold|stop/i.test(message) ? 'critical' : 'error';
-            setMissionReadinessMessage(`${name}: ${message}`, severity);
-        } else {
-            setMissionReadinessMessage(message, 'info');
-        }
-    });
-    missionBridge.takeoff_altitude_changed.connect(altitude => {
-        if (!waypointAltitudeManuallySet) {
-            setNumericInput('waypoint-mission-altitude', Number(altitude));
-            updateMissionTaskAltitudeDisplay();
-        }
-    });
-    missionBridge.connection_changed.connect((connected, message) => {
-        setMissionReadinessMessage(
-            `${connected ? 'Kết nối' : 'Ngắt kết nối'}: ${message}`,
-            connected ? 'info' : 'warning'
-        );
+        setMissionReadinessMessage(message, succeeded ? 'info' : 'error');
     });
     missionBridge.waypoint_workflow_changed.connect(stateJson => {
-        try {
-            renderWaypointMissionWorkflow(JSON.parse(stateJson));
-        } catch (error) {
-            document.getElementById('waypoint-mission-status').textContent =
-                `Không đọc được trạng thái Mission: ${error}`;
-        }
+        waypointMissionWorkflow = JSON.parse(stateJson);
     });
-    missionBridge.waypoint_progress_changed.connect((current, total) => {
-        const label = total > 0
-            ? `Tiến độ PX4: ${Math.min(current, total)}/${total} waypoint`
-            : 'Tiến độ: —';
-        document.getElementById('waypoint-mission-progress').textContent = label;
-    });
-    missionBridge.waypoint_mission_state_changed.connect(message => {
-        document.getElementById('waypoint-mission-status').textContent = message;
-    });
-    document.getElementById('waypoint-mission-altitude').addEventListener(
-        'input', () => {
-            waypointAltitudeManuallySet = true;
-            updateMissionTaskAltitudeDisplay();
-        }
-    );
-    document.getElementById('mission-tracking-altitude').addEventListener(
-        'input', updateMissionTaskAltitudeDisplay
-    );
-    [
-        ['waypoint-load', 'load'],
-        ['waypoint-build', 'build'],
-        ['waypoint-plan', 'plan'],
-        ['waypoint-validate', 'validate'],
-        ['waypoint-upload', 'upload'],
-        ['waypoint-start', 'start']
-    ].forEach(([buttonId, step]) => {
-        document.getElementById(buttonId).addEventListener('click', () => {
-            const areaId = selectedAreaId || '';
-            if (step === 'load' || step === 'start') {
-                const cameraFootprintSideM = Number(
-                    document.getElementById('spacing').value
-                );
-                applyWaypointMissionSettings(applied => {
-                    if (applied) {
-                        requestWaypointMissionStep(
-                            step, areaId, cameraFootprintSideM
-                        );
-                    }
-                });
-                return;
-            }
-            requestWaypointMissionStep(step, areaId);
-        });
-    });
-    [
-        ['waypoint-pause', 'pause'],
-        ['waypoint-resume', 'resume'],
-        ['waypoint-stop', 'stop']
-    ].forEach(([buttonId, action]) => {
-        document.getElementById(buttonId).addEventListener('click', () => {
-            requestWaypointMissionControl(action);
-        });
-    });
+    fleetMissionBridge = channel.objects.fleetMissionBridge;
+    if (fleetMissionBridge) {
+        fleetMissionBridge.state_changed.connect(state => renderFleetMission(JSON.parse(state)));
+        fleetMissionBridge.get_state(state => renderFleetMission(JSON.parse(state)));
+    }
     missionBridge.get_vehicle_state(stateJson => {
         try {
             updateMissionTelemetry(JSON.parse(stateJson));
@@ -2194,19 +2095,8 @@ new QWebChannel(qt.webChannelTransport, channel => {
             );
         }
     });
-    missionBridge.get_waypoint_workflow_state(stateJson => {
-        try {
-            renderWaypointMissionWorkflow(JSON.parse(stateJson));
-        } catch (error) {
-            document.getElementById('waypoint-mission-status').textContent =
-                `Không đọc được trạng thái Mission: ${error}`;
-        }
-    });
-    missionBridge.get_takeoff_altitude(altitude => {
-        if (!waypointAltitudeManuallySet) {
-            setNumericInput('waypoint-mission-altitude', Number(altitude));
-        }
-        updateMissionTaskAltitudeDisplay();
+    missionBridge.get_waypoint_workflow_state(state => {
+        waypointMissionWorkflow = JSON.parse(state);
     });
     updateMissionRouteMode();
     switchMapPanel('area');

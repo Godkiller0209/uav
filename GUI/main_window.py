@@ -1,5 +1,7 @@
 """Cửa sổ chính và điều hướng giữa các trang của ứng dụng UAV SAR."""
 
+import json
+
 from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtWidgets import (
     QHBoxLayout,
@@ -16,7 +18,11 @@ from .map_page import MapPage
 from .performance_analysis_page import PerformanceAnalysisPage
 from .tracking_test_page import TrackingTestPage
 from .fleet_page import FleetPage
+from .task_ledger_page import TaskLedgerPage
+from .fleet_mission_bridge import FleetMissionBridge
+from swarm.waypoint_executor import WaypointExecutor
 from drone.fleet_manager import FleetManager
+from swarm.mission_coordinator import MissionCoordinator
 
 
 class GPSMap(QWidget):
@@ -54,6 +60,25 @@ class GPSMap(QWidget):
         )
         self.fleet_page = FleetPage(self.fleet_manager, self)
         self.bridge.route_partition_ready.connect(self.fleet_page.update_route_partition)
+        self.mission_coordinator = MissionCoordinator()
+        self.task_ledger_page = TaskLedgerPage(self.mission_coordinator, self)
+        for snapshot in self.fleet_manager.fleet_snapshot():
+            self.mission_coordinator.update_vehicle(snapshot)
+        self.fleet_manager.vehicle_state_changed.connect(self._update_ledger_vehicle)
+        self.bridge.route_partition_ready.connect(self._stage_ledger_plan)
+        self.waypoint_executor = WaypointExecutor(
+            self.mission_coordinator, self.fleet_manager, self._waypoint_settings_for, self
+        )
+        self.fleet_mission_bridge = FleetMissionBridge(self.waypoint_executor, self)
+        self.map_page.channel.registerObject("fleetMissionBridge", self.fleet_mission_bridge)
+        self.waypoint_executor.changed.connect(self.task_ledger_page.notify_changed)
+        self.bridge.route_edit_locked = self.waypoint_executor.locked
+        for vehicle in self.fleet_manager.vehicle_ids():
+            panel = self.fleet_page.panel_for(vehicle)
+            panel.waypoint_group_altitude.valueChanged.connect(self.fleet_mission_bridge.refresh)
+            panel.waypoint_group_speed.valueChanged.connect(self.fleet_mission_bridge.refresh)
+            panel.waypoint_group_end_action.currentIndexChanged.connect(self.fleet_mission_bridge.refresh)
+
         self.uav_page = self.fleet_page.panel_for("uav-1")
         self.uav_page.drone_client.set_flight_logger(self.flight_logger)
         self.performance_page = PerformanceAnalysisPage(self.flight_logger, self)
@@ -73,6 +98,7 @@ class GPSMap(QWidget):
         self.pages.setObjectName("pages")
         self.pages.addWidget(self.map_page)
         self.pages.addWidget(self.fleet_page)
+        self.pages.addWidget(self.task_ledger_page)
         self.pages.addWidget(self.performance_page)
         self.pages.addWidget(self.tracking_test_page)
 
@@ -132,6 +158,7 @@ class GPSMap(QWidget):
 
         self.map_nav_button = self._make_nav_button("📍\nBản đồ", sidebar)
         self.fleet_nav_button = self._make_nav_button("👥\nĐội UAV", sidebar)
+        self.ledger_nav_button = self._make_nav_button("▤\nPhân nhiệm vụ", sidebar)
         self.performance_nav_button = self._make_nav_button(
             "📊\nPhân tích", sidebar
         )
@@ -140,11 +167,11 @@ class GPSMap(QWidget):
         )
         layout.addWidget(self.map_nav_button)
         layout.addWidget(self.fleet_nav_button)
+        layout.addWidget(self.ledger_nav_button)
         layout.addWidget(self.performance_nav_button)
 
         for label in (
             "▤\nKế hoạch",
-            "👥\nPhân nhiệm vụ",
             "▥\nGiám sát",
             "▤\nNhật ký",
             "⚙\nCài đặt",
@@ -180,6 +207,7 @@ class GPSMap(QWidget):
     def _connect_navigation(self):
         self.map_nav_button.clicked.connect(self.show_map_page)
         self.fleet_nav_button.clicked.connect(self.show_fleet_page)
+        self.ledger_nav_button.clicked.connect(self.show_task_ledger_page)
         self.tracking_test_nav_button.clicked.connect(
             self.show_tracking_test_page
         )
@@ -191,6 +219,7 @@ class GPSMap(QWidget):
         self.fleet_nav_button.setChecked(False)
         self.tracking_test_nav_button.setChecked(False)
         self.performance_nav_button.setChecked(False)
+        self.ledger_nav_button.setChecked(False)
         QTimer.singleShot(
             100,
             lambda: self.map_view.page().runJavaScript(
@@ -204,6 +233,7 @@ class GPSMap(QWidget):
         self.tracking_test_nav_button.setChecked(True)
         self.performance_nav_button.setChecked(False)
         self.fleet_nav_button.setChecked(False)
+        self.ledger_nav_button.setChecked(False)
         QTimer.singleShot(
             100,
             lambda: self.tracking_test_page.map_view.page().runJavaScript(
@@ -217,6 +247,7 @@ class GPSMap(QWidget):
         self.tracking_test_nav_button.setChecked(False)
         self.performance_nav_button.setChecked(True)
         self.fleet_nav_button.setChecked(False)
+        self.ledger_nav_button.setChecked(False)
         self.performance_page.refresh()
 
     def show_fleet_page(self):
@@ -225,6 +256,37 @@ class GPSMap(QWidget):
         self.fleet_nav_button.setChecked(True)
         self.tracking_test_nav_button.setChecked(False)
         self.performance_nav_button.setChecked(False)
+        self.ledger_nav_button.setChecked(False)
+
+    def show_task_ledger_page(self):
+        self.pages.setCurrentWidget(self.task_ledger_page)
+        self.ledger_nav_button.setChecked(True)
+        self.map_nav_button.setChecked(False)
+        self.fleet_nav_button.setChecked(False)
+        self.tracking_test_nav_button.setChecked(False)
+        self.performance_nav_button.setChecked(False)
+
+    def _waypoint_settings_for(self, vehicle):
+        panel = self.fleet_page.panel_for(vehicle)
+        return (
+            panel.waypoint_group_altitude.value(), panel.waypoint_group_speed.value(),
+            panel.waypoint_group_end_action.currentData(),
+        )
+
+    def _stage_ledger_plan(self, partition_json):
+        try:
+            self.mission_coordinator.stage_partition(json.loads(partition_json))
+        except (KeyError, TypeError, ValueError) as error:
+            self.task_ledger_page.show_plan_error(f"Không nhận được kế hoạch: {error}")
+        else:
+            self.task_ledger_page.show_plan_error()
+            self.fleet_mission_bridge.refresh()
+
+    def _update_ledger_vehicle(self, vehicle_id, snapshot):
+        if self.mission_coordinator.update_vehicle(snapshot):
+            self.task_ledger_page.notify_changed()
+        self.waypoint_executor.update_vehicle(vehicle_id)
+        self.fleet_mission_bridge.refresh()
 
     def _update_connection_header(self, snapshots):
         connected = sum(state.get("connected") is True for state in snapshots)

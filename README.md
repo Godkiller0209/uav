@@ -43,13 +43,13 @@ luồng Mission cũ được giữ lại để tiếp tục dùng.
   trên cả đoạn thẳng lẫn đoạn cong. Tạo lại tuyến cũ để nhận cung mới.
 - Trước mỗi lượt PX4 SITL, kiểm tra preflight và failsafe; không Arm/Takeoff
   khi PX4 đang báo lỗi nghiêm trọng.
-- Hệ thống đa UAV: M0–M2 đã hoàn thành theo xác nhận người dùng. M3 đã có
-  preview chia tuyến theo chiều dài và đang chờ kiểm tra GUI. Xem
+- Hệ thống đa UAV đã hoàn thành M0–M4 theo xác nhận của người dùng. Xem
   [roadmap đa UAV](docs/swarm/multi_uav_roadmap.md),
   [báo cáo M0](docs/swarm/PHASE_00_PROJECT_ANALYSIS.md) và
   [báo cáo M1](docs/swarm/PHASE_01_REPORT.md),
   [báo cáo M2](docs/swarm/PHASE_02_REPORT.md),
-  [báo cáo M3](docs/swarm/PHASE_03_REPORT.md).
+  [báo cáo M3](docs/swarm/PHASE_03_REPORT.md) và
+  [báo cáo M4](docs/swarm/PHASE_04_REPORT.md).
 
 ## Phương pháp Archimedean Spiral
 
@@ -437,10 +437,11 @@ decomposition). Unit tests offline không thay thế kiểm tra SITL.
 ## Roadmap tiếp theo
 
 Giai đoạn hiện tại là phát triển hệ thống UAV bầy đàn theo các mốc M0–M9.
-M0–M2 đã được nghiệm thu; M3 preview shared route đã triển khai và chờ kiểm tra
-GUI. Xem
-[`docs/swarm/multi_uav_roadmap.md`](docs/swarm/multi_uav_roadmap.md) và
-[`docs/swarm/PHASE_03_REPORT.md`](docs/swarm/PHASE_03_REPORT.md).
+M0–M5 đã được người dùng nghiệm thu. Trang **Phân nhiệm vụ** cho xem và ghi
+phân công sau Generate. Tab **Bản đồ → Mission** cho Upload, bắt đầu và
+theo dõi Waypoint Mission của từng UAV. Mốc tiếp theo là M6, bám quỹ đạo
+liên tục nhiều UAV. Xem [báo cáo M5](docs/swarm/PHASE_05_REPORT.md) và
+[roadmap](docs/swarm/multi_uav_roadmap.md).
 
 Không khẳng định GUI, PX4 hoặc điều khiển bay đã được kiểm chứng chỉ từ việc
 code tồn tại. Bản đồ Leaflet/MapTiler cần Internet; không đưa API key vào log

@@ -1,8 +1,7 @@
 # M3 — Tuyến chung và preview chia phần cho UAV
 
-**Trạng thái:** Đã triển khai phần tính tâm đội, chia tuyến và hiển thị preview.
-Chưa được người dùng kiểm tra GUI; chưa đánh dấu M3 nghiệm thu. M3 hiện không
-gửi MissionPlan, không Start Mission và không gửi lệnh Offboard.
+**Trạng thái hoàn thành theo xác nhận của người dùng.** Phạm vi nghiệm thu
+gồm tạo tuyến chung, chia tuyến, gán nhóm và xem trước phân công.
 
 ## Đã làm
 
@@ -63,9 +62,13 @@ gửi MissionPlan, không Start Mission và không gửi lệnh Offboard.
   tests.test_waypoint_route_partition -v đều đạt. 8 unit tests bao phủ ranh
   giới waypoint, cạnh dùng đúng một lần, cân bằng/tie-break, ghép UAV theo
   khoảng cách, readiness và lỗi all-or-nothing.
-- Chưa mở GUI. Chưa thực hiện SITL; M3 preview không cần cho UAV bay.
+- Sau cập nhật preflight, 24 bài kiểm tra telemetry, Fleet Manager và
+  Waypoints đạt. Kiểm tra mô phỏng xác nhận lọc đúng System ID, phục hồi,
+  hết hạn dữ liệu và ngắt kết nối.
+- Người dùng xác nhận nghiệm thu M3. Không có biên bản kết quả từng ca SITL
+  kèm theo xác nhận này.
 
-## Bạn kiểm tra trên GUI
+## Checklist kiểm tra trên GUI
 
 1. Mở terminal thứ nhất và khởi động swarm SITL:
 
@@ -125,13 +128,11 @@ gửi MissionPlan, không Start Mission và không gửi lệnh Offboard.
 - Thay roster bằng disconnect/reconnect rồi Generate lại sẽ cập nhật tâm và
   phân công. Route preview không kích hoạt PX4.
 
-## Còn thiếu
+## Mốc tiếp theo
 
-- GUI chưa được mở và kiểm thử tương tác trong lượt triển khai này. Cần người
-  dùng chạy checklist trên để xác nhận M3.
-- Chưa có Task Ledger/Coordinator hoặc lệnh chạy nhiều UAV; đó là các mốc sau.
-- M3 mới tạo preview; M5 sẽ quyết định cách chuyển waypoint biên chung thành
-  MissionPlan riêng cho từng UAV và cách PX4 xử lý điểm đầu nhóm.
+M4 đã hoàn thành và bổ sung Task Ledger cùng Mission Coordinator để theo dõi
+nhiệm vụ, phân công và tiến độ theo từng UAV. Xem [báo cáo M4](PHASE_04_REPORT.md). M5 và M6 phụ trách thực thi Waypoint
+Mission và bám quỹ đạo liên tục nhiều UAV.
 
 ## Kiểm tra trang Đội UAV
 

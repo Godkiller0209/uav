@@ -2,7 +2,7 @@
 
 **Nguồn yêu cầu:** `YÊU CẦU PHÁT TRIỂN HỆ THỐNG ĐIỀU PHỐI ĐA UAV TÌM KIẾM KHU VỰC VÀ SO SÁNH HAI PHƯƠNG PHÁP BAY` do người dùng cung cấp ngày 2026-12-28.
 
-**Trạng thái:** M0 audit, M1 SITL ba UAV và M2 Fleet Manager/UI đã hoàn thành theo xác nhận của người dùng. M3 đã được triển khai preview chia tuyến và đang chờ người dùng kiểm tra GUI. Các mốc dưới đây được gọi là **M0–M9** để phân biệt với các giai đoạn khác của repository. M0–M9 tương ứng các mốc trong tài liệu yêu cầu đa UAV.
+**Trạng thái** M0–M5 đã hoàn thành theo xác nhận của người dùng. Các mốc dưới đây được gọi là **M0–M9** theo tài liệu yêu cầu đa UAV.
 
 ## Mục tiêu và phạm vi
 
@@ -93,7 +93,7 @@ Chuẩn hóa biểu diễn tuyến gốc, phiên bản, area ID, frame, chiều 
 
 **Đã triển khai phần preview:** Waypoints được chia tại waypoint gốc, chọn ranh giới theo minimax độ lệch chiều dài nhóm, rồi tie-break bằng tổng độ lệch và bộ chỉ số ranh giới trái nhất. Waypoint biên dùng chung; mỗi cạnh gốc xuất hiện đúng một lần. Các nhóm được gán cho UAV bằng hoán vị toàn cục có tổng khoảng cách tiếp cận nhỏ nhất tới waypoint đầu nhóm; tie-break ổn định theo ID UAV và thứ tự nhóm. UAV Waypoints cần Fresh, System ID đúng, GPS hợp lệ, Global/Local/Home health OK và preflight PX4 hiện tại đạt. K=0 hoặc thiếu cạnh dương để chia đủ K nhóm tạo lỗi rõ ràng, không phát phân công một phần. Polygonal Spiral chia đều chiều dài đoạn thẳng, giữ nguyên mỗi cung và giao cung ngay tại mốc cho nhóm sau. Các nhóm được gán theo tổng khoảng cách tiếp cận nhỏ nhất với cùng điều kiện chọn UAV. Preview có route ID/version, frame, chiều dài tìm kiếm, khoảng cách tiếp cận và waypoint đầu/cuối; chưa gửi nhiệm vụ tới PX4.
 
-**Kiểm tra code:** 8 unit tests Waypoints, compile Python và `git diff --check` đạt. Chưa mở GUI. M3 chưa nghiệm thu. Checklist ở [`docs/swarm/PHASE_03_REPORT.md`](PHASE_03_REPORT.md).
+**Nghiệm thu:** Người dùng xác nhận M3 hoàn thành trong phạm vi chia tuyến và xem trước phân công. Kết quả kiểm tra offline và checklist ở [`docs/swarm/PHASE_03_REPORT.md`](PHASE_03_REPORT.md).
 
 **Đạt khi:** chia được cho 1, 2, 3 và N UAV; tổng chiều dài các phần khớp tuyến gốc trong sai số công bố; không mất hoặc tạo phần rỗng; xử lý được line/arc và trường hợp biên; dữ liệu nguồn không đổi; preview hiển thị phần giao.
 
@@ -103,11 +103,15 @@ Tạo mô hình mission/task/assignment/plan version/run/progress và state mach
 
 **Đạt khi:** task được gán/cập nhật độc lập, không đánh dấu hoàn tất nếu thiếu evidence, phân biệt interrupted/unknown, không cấp trùng khi cập nhật đồng thời; tests offline bao phủ chuyển trạng thái và kế hoạch chưa cần bay.
 
+**Đã triển khai** Coordinator và sổ nhiệm vụ trong phiên. Trang Phân nhiệm vụ nhận kết quả Generate, kiểm tra sẵn sàng và ghi phân công. 103 bài kiểm tra offline đạt. Người dùng xác nhận nghiệm thu M4 ngày 2026-12-30 trong phạm vi quản lý và ghi phân công. Chi tiết ở [báo cáo M4](PHASE_04_REPORT.md).
+
 ### M5 — Waypoint Mission nhiều UAV
 
 Tái sử dụng MissionService/DroneClient theo từng UAV. Tạo và upload đúng MissionPlan cho UAV được giao; theo dõi upload/start/pause/progress/current waypoint/complete/error và báo cáo vào Task Ledger. Xác minh hỗ trợ thực tế của PX4/MAVSDK hiện dùng đối với Mission API. Không nới preflight, health, Armed/In-air hay failsafe để làm test qua.
 
 **Đạt khi:** mission/telemetry không bị gán nhầm UAV; có thể kiểm thử từng UAV riêng và nhiều UAV trong SITL; trạng thái PX4 phản ánh đúng task; lỗi mission được báo rõ; các giới hạn upload/start/pause được ghi lại.
+
+**Đã nghiệm thu** Người dùng xác nhận M5 hoàn thành trên PX4 SITL/Gazebo ngày 2026-12-31. Tab Mission trên Bản đồ hỗ trợ Upload và Start theo nhóm, theo dõi tiến độ, Pause, Resume và RTH theo từng UAV. Xem [báo cáo M5](PHASE_05_REPORT.md).
 
 ### M6 — Continuous Trajectory Tracking nhiều UAV
 
@@ -172,4 +176,4 @@ docs/swarm/
 
 Sau M0–M9, tạo báo cáo trong `docs/swarm/`. Báo cáo nêu mục tiêu, phân tích source trước sửa, giải pháp, file tạo/sửa, luồng dữ liệu, cách chạy, kết quả unit/mock và SITL thực tế, lỗi, hạng mục chưa xong, giới hạn/rủi ro, checklist nghiệm thu và mốc kế tiếp. Ghi rõ mỗi mục là **đã triển khai**, **đã kiểm thử offline**, **đã kiểm thử SITL**, **chưa kiểm thử**, **không đạt** hay **chờ xác nhận**. Chỉ chuyển mốc khi mốc hiện tại được nghiệm thu.
 
-**Thứ tự bắt đầu:** M0–M2 đã hoàn thành theo xác nhận của người dùng. M3 đã triển khai, đang chờ người dùng kiểm tra preview trên GUI. Mỗi mốc cần có báo cáo và phân biệt rõ kiểm thử offline/mock với SITL.
+**Mốc tiếp theo** M6 phụ trách bám quỹ đạo liên tục nhiều UAV.

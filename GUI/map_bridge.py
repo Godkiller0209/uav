@@ -42,6 +42,7 @@ from swarm.route_partition import (
     partition_polygonal_spiral,
     partition_waypoints,
     waypoint_ready_fleet_vehicles,
+    waypoint_readiness_issues,
 )
 
 
@@ -79,6 +80,7 @@ class MapBridge(QObject):
         self._fleet_display_timer.setInterval(100)
         self._fleet_display_timer.timeout.connect(self._publish_live_fleet_preview)
         self._route_partition = None
+        self.route_edit_locked = lambda: False
 
     def set_mission_route(self, waypoints):
         """Tampilkan route Mission tanpa menulis atau mengubah data sumber."""
@@ -103,6 +105,8 @@ class MapBridge(QObject):
     @pyqtSlot(str, result=str)
     def clear_waypoint_artifacts_for_area(self, area_id):
         """Remove the completed Waypoints route and its generated reference."""
+        if self.route_edit_locked():
+            return json.dumps({"ok": False, "error": "Đội UAV đang thực hiện Mission."})
         try:
             removed_routes = clear_waypoint_routes_for_area(str(area_id))
             removed_trajectory = clear_polygonal_area_trajectory(
@@ -150,18 +154,23 @@ class MapBridge(QObject):
         if not self._fleet_display_timer.isActive():
             self._fleet_display_timer.start()
 
-    def _publish_live_fleet_preview(self):
-        # The fleet markers only need position and connection/identity state.
+    def _fleet_display_states(self):
         fields = (
             "vehicle_id", "label", "marker_color", "lat", "lon",
-            "connected", "telemetry_stale", "identity_status",
+            "connected", "connection_status", "telemetry_stale", "identity_status",
+            "flight_mode", "armed", "in_air", "relative_altitude_m", "ground_speed_m_s",
         )
-        display_states = [
-            {key: state.get(key) for key in fields}
-            for state in self._live_fleet_telemetry
+        return [
+            {
+                **{key: state.get(key) for key in fields},
+                "waypoint_readiness_issues": waypoint_readiness_issues(state),
+            }
+            for state in (self._live_fleet_telemetry or [])
         ]
+
+    def _publish_live_fleet_preview(self):
         self.live_fleet_telemetry_changed.emit(
-            json.dumps(display_states, ensure_ascii=False)
+            json.dumps(self._fleet_display_states(), ensure_ascii=False)
         )
 
     def _resolve_route_origin(self, offline_position_json):
@@ -262,7 +271,7 @@ class MapBridge(QObject):
 
     @pyqtSlot(result=str)
     def latest_live_fleet_telemetry(self):
-        return json.dumps(self._live_fleet_telemetry or [], ensure_ascii=False)
+        return json.dumps(self._fleet_display_states(), ensure_ascii=False)
 
     @pyqtSlot(result=str)
     def latest_route_partition(self):
@@ -325,6 +334,9 @@ class MapBridge(QObject):
 
     @pyqtSlot(str)
     def save_search_areas(self, areas_json):
+        if self.route_edit_locked():
+            self.status_changed.emit("Đội UAV đang thực hiện Mission. Chờ kết thúc trước khi sửa tuyến.")
+            return
         try:
             areas_document = json.loads(areas_json)
             self._validate_search_areas(areas_document)
@@ -403,6 +415,9 @@ class MapBridge(QObject):
 
     @pyqtSlot()
     def clear_saved_waypoints(self):
+        if self.route_edit_locked():
+            self.status_changed.emit("Đội UAV đang thực hiện Mission. Chờ kết thúc trước khi sửa tuyến.")
+            return
         try:
             removed_routes = clear_waypoint_routes()
         except (json.JSONDecodeError, OSError, TypeError, ValueError) as error:
@@ -467,6 +482,9 @@ class MapBridge(QObject):
 
     @pyqtSlot()
     def clear_saved_polygonal_spirals(self):
+        if self.route_edit_locked():
+            self.status_changed.emit("Đội UAV đang thực hiện Mission. Chờ kết thúc trước khi sửa tuyến.")
+            return
         try:
             cleared_count = clear_saved_polygonal_spirals(
                 path=POLYGONAL_SPIRAL_FILE
@@ -535,6 +553,9 @@ class MapBridge(QObject):
 
     @pyqtSlot(str, float, str)
     def generate_coverage_path(self, areas_json, spacing_m, uav_json):
+        if self.route_edit_locked():
+            self.status_changed.emit("Đội UAV đang thực hiện Mission. Chờ kết thúc trước khi sửa tuyến.")
+            return
         try:
             areas = json.loads(areas_json)
             self._validate_search_areas({
@@ -608,6 +629,9 @@ class MapBridge(QObject):
     def generate_waypoint_route(
             self, area_json, camera_footprint_side_m, uav_json):
         """Use square camera footprint for offset and waypoint spacing."""
+        if self.route_edit_locked():
+            self.status_changed.emit("Đội UAV đang thực hiện Mission. Chờ kết thúc trước khi sửa tuyến.")
+            return
         try:
             area = json.loads(area_json)
             self._validate_search_areas({
@@ -667,7 +691,7 @@ class MapBridge(QObject):
                 "origin_vehicle_ids": origin_vehicle_ids,
                 "route_id": route_id,
                 "route_version": route_version,
-                "frame": route_frame,
+                "frame": {**route_frame, "camera_footprint_side_m": camera_footprint_side_m},
             })
             waypoint_path_length = partition["total_path_length_m"]
             area_metadata = {
@@ -754,6 +778,9 @@ class MapBridge(QObject):
             self, area_json, spacing_m, initial_radius_m,
             center_json, footprint_width_m):
         """Tạo Spiral cho đúng polygon được chọn, không đổi tuyến Mission cũ."""
+        if self.route_edit_locked():
+            self.status_changed.emit("Đội UAV đang thực hiện Mission. Chờ kết thúc trước khi sửa tuyến.")
+            return
         try:
             area = json.loads(area_json)
             self._validate_search_areas({
@@ -805,6 +832,9 @@ class MapBridge(QObject):
     def generate_polygonal_spiral(
             self, area_json, spacing_m, smoothing_radius_m, uav_json=None):
         """Tạo, hiển thị và lưu tuyến offset đa giác cho polygon đang chọn."""
+        if self.route_edit_locked():
+            self.status_changed.emit("Đội UAV đang thực hiện Mission. Chờ kết thúc trước khi sửa tuyến.")
+            return
         if uav_json is None:
             uav_json = smoothing_radius_m
             smoothing_radius_m = 1.0

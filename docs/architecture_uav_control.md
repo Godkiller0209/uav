@@ -337,7 +337,7 @@ dùng Python standard library; không có lý do audit để thêm dependency.
 | Path following | Phase 5 NCTEF offline, Phase 7 bám AB và Phase 8 bám nhiều line segment được người dùng xác nhận; code hiện thêm NCTEF trên tangent cung, cùng độ lớn V_ref trên line/cung, chặng tiếp cận, NCTEF 10 Hz, endpoint debounce 2 mẫu, turn limit 150°, progress map, Pause/Resume/Stop | Cung bo/terminal line và Phase 9 logging chờ kiểm thử SITL; không thay luật NCTEF đã nghiệm thu trên line |
 | Offboard | `drone/offboard_service.py`: prestream, setpoint kết hợp, MAVSDK output 20 Hz, watchdog, cap 5.0 m/s cho tracker, safety gates và Stop/Hold; Offboard thủ công trong `DroneClient` giữ cap 1.0 m/s | PX4 có thể áp thêm giới hạn cấu hình riêng; kiểm thử Offboard độc lập/từng hướng không được ghi nhận riêng |
 | Tracking display/log | Phase 7/8 hiển thị tracking state; Phase 9 thêm `flight_logging/flight_database.py`, `flight_logger.py`, `performance_metrics.py`, `GUI/performance_analysis_page.py` và một SQLite store | SITL cần xác nhận RUNNING update, RTH-to-land lifecycle, metrics/charts, delete riêng và history recovery; Phase 9 chưa nghiệm thu |
-| Multi-UAV | M0–M2 đã hoàn thành theo xác nhận người dùng; M3 có FleetManager snapshot bridge, tâm GPS đội và route preview chia theo chiều dài | Chờ người dùng kiểm tra M3 trên GUI; Task Ledger, upload nhiệm vụ và điều khiển nhiều UAV thuộc M4–M6. Roadmap và checklist ở [`docs/swarm/multi_uav_roadmap.md`](swarm/multi_uav_roadmap.md), [`docs/swarm/PHASE_03_REPORT.md`](swarm/PHASE_03_REPORT.md) |
+| Multi-UAV | M0–M4 đã nghiệm thu. M3 chia tuyến và xem trước theo UAV. M4 ghi phân công và theo dõi trạng thái theo phiên bản kế hoạch. | M5 và M6 nối các executor để thực thi nhiệm vụ. Xem [roadmap](swarm/multi_uav_roadmap.md) và [báo cáo M4](swarm/PHASE_04_REPORT.md). |
 
 Mô hình hiện tại dùng một `DroneClient` và một UAV; không có
 `PositionProvider`, application coordinator hay flight safety manager độc lập.
@@ -347,11 +347,17 @@ NCTEF hình học trên một line; Phase 8 tái sử dụng controller đó the
 segment. Reference theo thời gian (position/velocity/acceleration), smoothing
 qua góc và CSV export chưa được triển khai.
 
-## Roadmap đa UAV và hiện trạng M0–M3
+## Roadmap đa UAV và hiện trạng M0–M4
 
-Thiết kế đa UAV được ghi riêng trong [`docs/swarm/multi_uav_roadmap.md`](swarm/multi_uav_roadmap.md), theo các mốc M0–M9. M0–M2 đã được người dùng xác nhận hoàn thành. M3 đã có FleetManager snapshot bridge, route partitioner và preview trên map chính; chờ người dùng kiểm tra GUI. Chưa có Task Ledger/Coordinator, chưa upload nhiệm vụ cho nhiều UAV và chưa điều khiển bầy đàn. `DroneClient`, Mission và Offboard vẫn là các luồng độc lập theo client hiện tại.
+Người dùng đã nghiệm thu M0–M4. `FleetManager` giữ kết nối riêng cho từng UAV,
+còn `swarm/route_partition.py` tính tâm đội và tạo các nhóm tuyến cho preview.
+M4 bổ sung `swarm/mission_coordinator.py` để ghi phân công, giữ phiên bản kế
+hoạch và nhận sự kiện tiến độ theo lượt, nhóm và UAV. Trang Phân nhiệm vụ
+hiển thị sổ nhiệm vụ trong phiên ứng dụng.
 
-M1 đã thêm `scripts/start_sitl_swarm_ho_guom.sh` và `simulation/configs/sitl_swarm_ho_guom.env`; người dùng đã nghiệm thu launcher và ba telemetry endpoints. M2 thêm `drone/fleet_manager.py` cùng trang Đội UAV; M3 thêm `swarm/route_partition.py`, tâm đội và chia preview theo chiều dài. Waypoint Mission và NCTEF/Offboard vẫn là hai executor riêng; các mốc sau mới làm coordinator/execution. M3 chưa được kiểm tra thủ công trên GUI. Phase 9 đơn UAV vẫn chờ SITL.
+M5 sẽ nối executor Waypoint Mission vào Coordinator. M6 sẽ nối executor
+NCTEF/Offboard. Xem [roadmap đa UAV](swarm/multi_uav_roadmap.md) và
+[báo cáo M4](swarm/PHASE_04_REPORT.md).
 
 ## Danh sách file dự kiến theo phase
 

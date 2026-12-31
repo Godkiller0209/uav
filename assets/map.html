@@ -90,7 +90,7 @@
             white-space: nowrap;
         }
 
-        #assignment-legend-items {
+        #assignment-legend-items, #live-track-legend-items {
             display: grid;
             gap: 5px;
         }
@@ -116,7 +116,7 @@
         .map-legend-reference::before,
         .map-legend-actual::before {
             width: 21px;
-            border-top: 2px solid #10B981;
+            border-top: 2px solid var(--track-color, #047857);
             content: "";
         }
 
@@ -592,6 +592,32 @@
                 padding: 5px;
             }
         }
+
+        #map-panel-content { gap: 8px; padding: 10px; }
+        #map-panel-content .section { gap: 7px; }
+        .map-layer-disclosure summary, .coordinate-disclosure summary {
+            cursor: pointer;
+            color: #a9c1de;
+        }
+        #fleet-mission-rows { display: grid; gap: 8px; }
+        .fleet-mission-card {
+            display: grid;
+            gap: 6px;
+            padding: 9px;
+            border-radius: 7px;
+            border: 1px solid var(--vehicle-color, #304969);
+            border-left-width: 3px;
+            background: #0d1a2c;
+            overflow-wrap: anywhere;
+        }
+        .fleet-mission-card progress { width: 100%; accent-color: #38bdf8; }
+        .fleet-card-connection, .fleet-card-motion { color: #a9c1de; }
+        .fleet-card-connection.has-warning { color: #fcd34d; }
+        .fleet-card-readiness { color: #ff8a80; font-weight: 700; }
+        .fleet-card-readiness.is-ready { color: #67e8a5; }
+        .fleet-mission-card .mission-action-grid { grid-template-columns: repeat(3, 1fr); }
+        #fleet-mission-message { white-space: pre-wrap; }
+        #fleet-mission-message:empty { display: none; }
     </style>
 </head>
 
@@ -608,14 +634,11 @@
                     <span>Quỹ đạo tham chiếu</span>
                 </div>
                 <div class="map-legend-item">
-                    <span class="map-legend-symbol map-legend-actual" aria-hidden="true"></span>
-                    <span>Quỹ đạo thực tế</span>
-                </div>
-                <div class="map-legend-item">
                     <span class="map-legend-symbol map-legend-uav" aria-hidden="true"></span>
                     <span>Vị trí UAV 1</span>
                 </div>
                 <div id="fleet-legend-items"></div>
+                <div id="live-track-legend-items"></div>
                 <div id="assignment-legend-items"></div>
             </div>
         </div>
@@ -627,11 +650,11 @@
             </div>
             <div id="map-panel-content">
                 <div class="section">
-                    <h2 class="section-title">Thao tác khu vực</h2>
+                    <h2 class="section-title">Khu vực tìm kiếm</h2>
                     <div class="button-row">
-                        <button id="new-area" class="control-button" type="button">＋ Vẽ đa giác mới</button>
-                        <button id="undo-point" class="control-button" type="button">↶ Xóa điểm cuối</button>
-                        <button id="finish-area" class="control-button" type="button">✓ Hoàn thành và lưu</button>
+                        <button id="new-area" class="control-button" type="button">＋ Vẽ vùng</button>
+                        <button id="undo-point" class="control-button" type="button">↶ Bỏ điểm</button>
+                        <button id="finish-area" class="control-button" type="button">✓ Lưu vùng</button>
                         <button id="cancel-drawing" class="control-button" type="button">× Hủy vẽ</button>
                     </div>
                     <label class="field-label" for="area-list">Khu vực đã lưu</label>
@@ -642,32 +665,8 @@
                         <button id="rename-area" class="icon-button" type="button" title="Đổi tên khu vực" aria-label="Đổi tên khu vực">✎</button>
                         <button id="delete-area" class="icon-button" type="button" title="Xóa khu vực đã chọn" aria-label="Xóa khu vực đã chọn">⌫</button>
                     </div>
-                    <input id="area-name" type="text" placeholder="Tên khu vực để đổi tên" aria-label="Tên khu vực">
+                    <input id="area-name" type="text" placeholder="Tên khu vực" aria-label="Tên khu vực">
                     <span id="area-count">0 khu vực</span>
-                </div>
-
-                <div class="section">
-                    <h2 class="section-title">Hiển thị trên bản đồ</h2>
-                    <div class="map-layer-options">
-                        <label class="map-layer-toggle" for="show-area-shapes">
-                            <input id="show-area-shapes" type="checkbox" checked>
-                            <span>Hình khu vực</span>
-                        </label>
-                        <label class="map-layer-toggle" for="show-uav-track">
-                            <input id="show-uav-track" type="checkbox" checked>
-                            <span>Đường bay thực tế · xanh ngọc nét liền</span>
-                        </label>
-                        <label class="map-layer-toggle" for="show-trajectories">
-                            <input id="show-trajectories" type="checkbox" checked>
-                            <span>Quỹ đạo tham chiếu</span>
-                        </label>
-                        <label class="map-layer-toggle" for="show-assigned-routes">
-                            <input id="show-assigned-routes" type="checkbox" checked>
-                            <span>Đường được chia theo màu UAV</span>
-                        </label>
-                    </div>
-                    <div class="map-layer-note">Marker màu riêng hiển thị các UAV đang kết nối; UAV 1 giữ marker cyan nhấp nháy. Vệt GPS là đường UAV đã bay; xóa vệt không xóa quỹ đạo tham chiếu.</div>
-                    <button id="clear-uav-track" class="control-button" type="button">⌫ Xóa đường bay UAV</button>
                 </div>
 
                 <div class="section">
@@ -701,60 +700,47 @@
                         <div class="section-title">Mission Waypoints · footprint camera hình vuông</div>
                         <div class="map-layer-note">Nhập cạnh vùng phủ camera n (m). Hệ thống dùng n cho cả khoảng cách giữa hai lớp offset và khoảng cách tối đa giữa các waypoint dọc tuyến. Chế độ này không bo góc.</div>
                     </div>
-                    <button id="generate-path" class="control-button primary" type="button">⚙ Generate</button>
+                    <button id="generate-path" class="control-button primary" type="button">Tạo tuyến</button>
                 </div>
 
                 <div class="section">
-                    <h2 class="section-title">Thông tin</h2>
+                    <h2 class="section-title">Kết quả</h2>
                     <div id="message" role="status" aria-live="polite">Click trên bản đồ để thêm các điểm khu vực.</div>
-                    <pre id="coordinate-list">Chọn một khu vực để xem tọa độ.</pre>
+                    <button id="open-fleet-mission" type="button" class="control-button" hidden>Mở Mission</button>
+                    <details class="coordinate-disclosure"><summary>Tọa độ</summary>
+                        <pre id="coordinate-list">Chọn một khu vực để xem tọa độ.</pre>
+                    </details>
                 </div>
+                <details class="section map-layer-disclosure">
+                    <summary class="section-title">Hiển thị bản đồ</summary>
+                    <div class="map-layer-options">
+                        <label class="map-layer-toggle" for="show-area-shapes">
+                            <input id="show-area-shapes" type="checkbox" checked>
+                            <span>Hình khu vực</span>
+                        </label>
+                        <label class="map-layer-toggle" for="show-uav-track">
+                            <input id="show-uav-track" type="checkbox" checked>
+                            <span>Đường bay thực tế · nét liền theo UAV</span>
+                        </label>
+                        <label class="map-layer-toggle" for="show-trajectories">
+                            <input id="show-trajectories" type="checkbox" checked>
+                            <span>Quỹ đạo tham chiếu</span>
+                        </label>
+                        <label class="map-layer-toggle" for="show-assigned-routes">
+                            <input id="show-assigned-routes" type="checkbox" checked>
+                            <span>Đường được chia theo màu UAV</span>
+                        </label>
+                    </div>
+                    <div class="map-layer-note">Marker màu riêng hiển thị các UAV đang kết nối; UAV 1 giữ marker cyan nhấp nháy. Vệt GPS là đường UAV đã bay; xóa vệt không xóa quỹ đạo tham chiếu.</div>
+                    <button id="clear-uav-track" class="control-button" type="button">⌫ Xóa đường bay UAV</button>
+                </details>
             </div>
 
             <div id="mission-panel" class="panel-content" role="tabpanel" hidden>
-                <div class="section">
-                    <h2 class="section-title">Kết nối UAV</h2>
-                    <div class="mission-connection-row">
-                        <input id="mission-connection-uri" type="text" value="udpin://0.0.0.0:14540" aria-label="Connection URI">
-                        <button id="mission-connect" class="control-button" type="button">Connect</button>
-                        <button id="mission-disconnect" class="control-button" type="button" disabled>Disconnect</button>
-                    </div>
-                    <label class="mission-check">
-                        <input id="mission-sitl-confirm" type="checkbox" disabled>
-                        <span>Tôi xác nhận kết nối này là PX4 SITL + Gazebo</span>
-                    </label>
-                </div>
-
-                <div class="mission-telemetry" aria-label="Telemetry UAV">
-                    <div class="telemetry-cell"><span>Vị trí GPS</span><strong id="mission-position">—</strong></div>
-                    <div class="telemetry-cell"><span>Độ cao tương đối</span><strong id="mission-altitude">—</strong></div>
-                    <div class="telemetry-cell"><span>Trạng thái / mode</span><strong id="mission-flight-state">—</strong></div>
-                    <div class="telemetry-cell"><span>Telemetry / nguồn</span><strong id="mission-freshness">Chưa nhận</strong></div>
-                    <div class="telemetry-cell"><span>Local position</span><strong id="mission-local-health">—</strong></div>
-                    <div class="telemetry-cell"><span id="mission-task-altitude-label">Độ cao thực hiện nhiệm vụ</span><strong id="mission-task-altitude">3.0 m AGL</strong></div>
-                </div>
-
-                <div class="section">
-                    <h2 class="section-title">Cảnh báo &amp; mức sẵn sàng</h2>
-                    <div id="mission-error" class="severity-warning" role="status" aria-live="polite">
-                    Chưa kết nối UAV.
-                    </div>
-                </div>
-
-                <div class="section">
-                    <h2 class="section-title">Điều khiển thủ công</h2>
-                    <div class="mission-action-grid">
-                        <button id="mission-arm" class="control-button" type="button" disabled>Arm</button>
-                        <button id="mission-disarm" class="control-button" type="button" disabled>Disarm</button>
-                        <button id="mission-takeoff" class="control-button" type="button" disabled>Takeoff</button>
-                        <button id="mission-hold" class="control-button" type="button" disabled>Hold</button>
-                        <button id="mission-rtl" class="control-button" type="button" disabled>RTL</button>
-                        <button id="mission-land" class="control-button" type="button" disabled>Land</button>
-                    </div>
-                </div>
-
                 <div id="mission-route-nctef" class="section">
                     <h2 class="section-title">Bám tuyến Polygonal Spiral</h2>
+                    <p class="map-layer-note">Phân nhóm chỉ xem trước. Các nút bám tuyến bên dưới dùng cho UAV 1.</p>
+                    <div id="mission-error" class="severity-warning" role="status">Chưa kết nối UAV 1.</div>
                     <div id="mission-route-summary" class="message">
                         Chọn khu vực có quỹ đạo Polygonal Spiral đã lưu.
                     </div>
@@ -773,38 +759,14 @@
                 </div>
 
                 <div id="mission-route-waypoints" class="section" hidden>
-                    <h2 class="section-title">Mission Waypoints · PX4</h2>
-                    <div class="map-layer-note">Chỉ cần Load rồi Start Mission. Start tự tạo MissionPlan, Validate, Upload; sau xác nhận, PX4 tự Arm, cất cánh và bay theo Mission. Cần SITL, telemetry Fresh và UAV đang Landed. Luồng này không dùng NCTEF/Offboard.</div>
-                    <div id="waypoint-mission-summary" class="message">Hãy tạo tuyến Waypoints ở tab Khu vực.</div>
-                    <div class="mission-settings">
-                        <label class="field-label">Độ cao waypoint AGL (m)<input id="waypoint-mission-altitude" type="number" min="1" max="120" step="0.5" value="3"></label>
-                        <label class="field-label">Tốc độ (m/s)<input id="waypoint-mission-speed" type="number" min="0.5" max="15" step="0.5" value="2.5"></label>
-                        <label class="field-label" title="Chỉ tạo cảnh báo nếu UAV cách waypoint đầu xa hơn ngưỡng này; không phải lệnh điều khiển hay giới hạn cự ly bay.">Cảnh báo nếu UAV cách WP đầu quá (m)<input id="waypoint-start-distance" type="number" min="10" max="5000" step="50" value="500"></label>
-                        <label class="field-label">Kết thúc Mission
-                            <select id="waypoint-end-action">
-                                <option value="rtl">RTL về Home</option>
-                                <option value="land">Land tại điểm kết thúc</option>
-                                <option value="hold">Hold tại điểm kết thúc</option>
-                            </select>
-                        </label>
-                    </div>
-                    <div class="map-layer-note">Ngưỡng waypoint đầu chỉ tạo cảnh báo khi UAV xa hơn giá trị này; đây không phải điều kiện chặn Start.</div>
+                    <h2 class="section-title">Waypoint Mission · Đội UAV</h2>
+                    <p id="fleet-plan-summary" class="map-layer-note">Tạo tuyến Waypoints ở tab Khu vực.</p>
                     <div class="mission-action-grid">
-                        <button id="waypoint-load" class="control-button" type="button">1 · Load</button>
-                        <button id="waypoint-build" class="control-button" type="button" disabled hidden>2 · Build actions</button>
-                        <button id="waypoint-plan" class="control-button" type="button" disabled hidden>3 · Create Plan</button>
-                        <button id="waypoint-validate" class="control-button" type="button" disabled hidden>4 · Validate</button>
-                        <button id="waypoint-upload" class="control-button" type="button" disabled hidden>5 · Upload</button>
-                        <button id="waypoint-start" class="control-button primary" type="button" disabled>2 · Start Mission</button>
+                        <button id="fleet-upload" class="control-button" type="button" disabled>Upload</button>
+                        <button id="fleet-start" class="control-button primary" type="button" disabled>Bắt đầu</button>
                     </div>
-                    <div class="mission-control-grid">
-                        <button id="waypoint-pause" class="control-button" type="button" disabled>Pause</button>
-                        <button id="waypoint-resume" class="control-button" type="button" disabled>Resume</button>
-                        <button id="waypoint-stop" class="control-button" type="button" disabled>Stop · Hold</button>
-                    </div>
-                    <div id="waypoint-mission-progress" class="message">Tiến độ: —</div>
-                    <div id="waypoint-mission-status" class="message">Mission chưa được tạo.</div>
-                    <div id="waypoint-upload-status" class="message">Upload: chưa gửi lên PX4</div>
+                    <div id="fleet-mission-message" class="message" role="status"></div>
+                    <div id="fleet-mission-rows"></div>
                 </div>
 
                 <div id="mission-route-unavailable" class="section" hidden>
