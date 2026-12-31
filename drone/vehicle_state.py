@@ -12,6 +12,29 @@ class PositionSource(str, Enum):
     REAL_UAV = "REAL_UAV"
 
 
+def tracking_px4_issue(state, preflight_ok, *, require_preflight=True):
+    """Keep failsafe and active preflight failures blocking fleet tracking."""
+    status = str(state.get("px4_status_text") or "").strip()
+    severity = str(state.get("px4_status_severity") or "").upper()
+    normalized = status.casefold()
+    if ("failsafe active" in normalized or "failsafe activated" in normalized
+            or state.get("flight_mode") == "TERMINATION"):
+        return "PX4 đang ở Failsafe/Termination."
+    preflight_status = normalized.startswith("preflight")
+    if require_preflight and preflight_ok is not True:
+        if preflight_ok is False:
+            detail = f" · {status}" if preflight_status else ""
+            return f"PX4 chưa đạt preflight ở chế độ hiện tại{detail}."
+        return "Chưa có bản tin preflight PX4 còn mới."
+    if require_preflight and state.get("px4_preflight_warning_pending") is True:
+        detail = f" · {status}" if preflight_status else ""
+        return f"Chờ PX4 xác nhận lại preflight sau cảnh báo mới{detail}"
+    if severity in {"CRITICAL", "ALERT", "EMERGENCY"}:
+        if not (require_preflight and preflight_status and preflight_ok is True):
+            return f"PX4 báo {severity}: {status or 'chưa rõ nguyên nhân'}"
+    return ""
+
+
 @dataclass(frozen=True)
 class VehicleState:
     """Trạng thái UAV mới nhất và thông tin freshness của telemetry.
@@ -51,6 +74,7 @@ class VehicleState:
     px4_status_text: str | None = None
     px4_status_severity: str | None = None
     px4_preflight_ok: bool | None = None
+    px4_preflight_warning_pending: bool = False
     timestamp_utc: str | None = None
     telemetry_age_s: float | None = None
     telemetry_stale: bool = True

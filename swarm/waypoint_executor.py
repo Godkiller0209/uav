@@ -21,6 +21,7 @@ class VehicleMission:
     message: str = ""
     current: int = 0
     sequence: int = 0
+    landed: bool = False
 
     @property
     def total(self):
@@ -196,17 +197,23 @@ class WaypointExecutor(QObject):
         for vehicle, job in self.jobs.items():
             if job.pending or job.phase in {"RUNNING", "PAUSED", "UNKNOWN"}:
                 return True
-            if job.phase in {"COMPLETED", "STOPPED", "INTERRUPTED"}:
+            if job.phase in {"COMPLETED", "STOPPED", "INTERRUPTED"} and not job.landed:
                 state = self.fleet.snapshot_for(vehicle)
                 if (not self._connected(vehicle)
                         or state.get("armed") is not False or state.get("in_air") is not False):
                     return True
+                job.landed = True
         return False
 
     def update_vehicle(self, vehicle):
         job = self.jobs.get(vehicle)
         if not job:
             return
+        if job.phase in {"COMPLETED", "STOPPED", "INTERRUPTED"}:
+            state = self.fleet.snapshot_for(vehicle)
+            if (self._connected(vehicle) and state.get("armed") is False
+                    and state.get("in_air") is False):
+                job.landed = True
         if not self._connected(vehicle):
             if job.phase in {"UPLOADING", "UPLOADED"}:
                 job.phase = "UPLOAD_ERROR"

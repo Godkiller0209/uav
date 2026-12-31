@@ -2,7 +2,7 @@
 
 **Nguồn yêu cầu:** `YÊU CẦU PHÁT TRIỂN HỆ THỐNG ĐIỀU PHỐI ĐA UAV TÌM KIẾM KHU VỰC VÀ SO SÁNH HAI PHƯƠNG PHÁP BAY` do người dùng cung cấp ngày 2026-12-28.
 
-**Trạng thái** M0–M5 đã hoàn thành theo xác nhận của người dùng. Các mốc dưới đây được gọi là **M0–M9** theo tài liệu yêu cầu đa UAV.
+**Trạng thái** M0–M6 đã hoàn thành theo xác nhận của người dùng. Các mốc dưới đây được gọi là **M0–M9** theo tài liệu yêu cầu đa UAV.
 
 ## Mục tiêu và phạm vi
 
@@ -119,6 +119,8 @@ Mỗi UAV nhận phần tuyến riêng và có tracker/controller/tiến độ/O
 
 **Đạt khi:** luồng bám đơn UAV cũ vẫn hoạt động; tracker của nhiều UAV không chia sẻ state; từng UAV nhận đúng route; đo được progress và cross-track; line/arc/trường hợp biên được test; safety behavior hiện hữu còn hiệu lực.
 
+**Đã nghiệm thu** Người dùng xác nhận M6 hoàn thành trên PX4 SITL/Gazebo ngày 2026-12-31. Tab Mission điều phối các nhóm Polygonal Spiral, tự Arm và Takeoff sau xác nhận Start rồi bám qua Offboard. Xem [báo cáo M6](PHASE_06_REPORT.md).
+
 ### M7 — Mô hình lỗi và phân công lại offline
 
 Tạo scenario cho mất kết nối, stale telemetry, task interruption, tiến độ không rõ và UAV không còn khả dụng. Ghi failure events; giữ riêng phần hoàn thành có bằng chứng, phần pending, phần interrupted và phần unknown. Tính kế hoạch mới trên phần việc còn lại, không ghi đè plan cũ; so sánh độ cân bằng trước/sau. Phân tích riêng giới hạn thay đổi mission cho Waypoint và Continuous.
@@ -176,4 +178,4 @@ docs/swarm/
 
 Sau M0–M9, tạo báo cáo trong `docs/swarm/`. Báo cáo nêu mục tiêu, phân tích source trước sửa, giải pháp, file tạo/sửa, luồng dữ liệu, cách chạy, kết quả unit/mock và SITL thực tế, lỗi, hạng mục chưa xong, giới hạn/rủi ro, checklist nghiệm thu và mốc kế tiếp. Ghi rõ mỗi mục là **đã triển khai**, **đã kiểm thử offline**, **đã kiểm thử SITL**, **chưa kiểm thử**, **không đạt** hay **chờ xác nhận**. Chỉ chuyển mốc khi mốc hiện tại được nghiệm thu.
 
-**Mốc tiếp theo** M6 phụ trách bám quỹ đạo liên tục nhiều UAV.
+**Mốc tiếp theo** M7 phụ trách mô hình lỗi và phân công lại offline.

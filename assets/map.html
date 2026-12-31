@@ -737,9 +737,8 @@
             </div>
 
             <div id="mission-panel" class="panel-content" role="tabpanel" hidden>
-                <div id="mission-route-nctef" class="section">
-                    <h2 class="section-title">Bám tuyến Polygonal Spiral</h2>
-                    <p class="map-layer-note">Phân nhóm chỉ xem trước. Các nút bám tuyến bên dưới dùng cho UAV 1.</p>
+                <details id="mission-route-nctef" class="section" hidden>
+                    <summary class="section-title">Bám toàn tuyến · UAV 1</summary>
                     <div id="mission-error" class="severity-warning" role="status">Chưa kết nối UAV 1.</div>
                     <div id="mission-route-summary" class="message">
                         Chọn khu vực có quỹ đạo Polygonal Spiral đã lưu.
@@ -756,10 +755,11 @@
                         <button id="mission-stop-tracking" class="control-button" type="button" disabled>Stop · Hold</button>
                     </div>
                     <div id="mission-tracking-progress" class="message">Chưa chạy lượt bám.</div>
-                </div>
+                </details>
 
                 <div id="mission-route-waypoints" class="section" hidden>
-                    <h2 class="section-title">Waypoint Mission · Đội UAV</h2>
+                    <h2 id="fleet-mission-title" class="section-title">Waypoint Mission · Đội UAV</h2>
+                    <p id="fleet-tracking-note" class="map-layer-note" hidden>Đặt độ cao, V_ref và k_e trong Đội UAV. Bấm Bắt đầu để các UAV tự Arm, cất cánh và bám tuyến khi đã ổn định.</p>
                     <p id="fleet-plan-summary" class="map-layer-note">Tạo tuyến Waypoints ở tab Khu vực.</p>
                     <div class="mission-action-grid">
                         <button id="fleet-upload" class="control-button" type="button" disabled>Upload</button>

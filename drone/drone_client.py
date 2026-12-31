@@ -11,13 +11,15 @@ from threading import Lock
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
+from drone.flight_modes import TRACKING_GROUND_MODES, TRACKING_HOLD_MODES
 from drone.offboard_service import (
     MAX_HORIZONTAL_SPEED_M_S,
+    OFFBOARD_MODE_TIMEOUT_S,
     OffboardService,
     SDK_STOP_ATTEMPTS,
     SDK_STOP_TIMEOUT_S,
 )
-from drone.vehicle_state import PositionSource, VehicleState
+from drone.vehicle_state import PositionSource, VehicleState, tracking_px4_issue
 from trajectory_planning.coordinate_transform import (
     GeodeticPoint,
     LocalNED,
@@ -44,6 +46,11 @@ MAX_MANUAL_TAKEOFF_ALTITUDE_M = 100.0
 GROUP_MISSION_FIRST_ITEM_TIMEOUT_S = 4.0
 GROUP_MISSION_PREFLIGHT_WAIT_S = 4.0
 GROUP_MISSION_TAKEOFF_TIMEOUT_S = 15.0
+GROUP_TRACKING_CLIMB_TIMEOUT_S = 95.0
+GROUP_TRACKING_START_TIMEOUT_S = 150.0
+GROUP_TRACKING_STABLE_TIME_S = 0.6
+GROUP_TRACKING_ALTITUDE_TOLERANCE_M = 0.6
+GROUP_TRACKING_STABLE_SPEED_M_S = 0.4
 MAX_MANUAL_OFFBOARD_SPEED_M_S = 1.0
 LINE_TRACKING_RATE_HZ = 10.0
 LINE_END_CAPTURE_RADIUS_M = 1.5
@@ -65,6 +72,8 @@ class DroneClient(QThread):
     mission_state_changed = pyqtSignal(str)
     offboard_state_changed = pyqtSignal(str, str)
     line_tracking_state_changed = pyqtSignal(str)
+    group_tracking_state_changed = pyqtSignal(str, object)
+    group_tracking_result = pyqtSignal(str, str, bool, str)
     GUI_TELEMETRY_INTERVAL_S = 0.1
 
     def __init__(self, parent=None, *, vehicle_label="UAV 1", expected_system_id=None):
@@ -97,6 +106,7 @@ class DroneClient(QThread):
         self._group_mission_token = None
         self._group_mission_total = 0
         self._group_rth_pending = False
+        self._group_tracking_token = None
         self._mission_running = False
         self._mission_paused = False
         self._last_mission_progress = None
@@ -293,6 +303,53 @@ class DroneClient(QThread):
 
     def stop_line_tracking(self):
         self._submit(self._stop_line_tracking())
+
+    def request_group_tracking(self, token, action, route_json=None, settings=()):
+        if self._loop is None or not self.isRunning():
+            self.group_tracking_result.emit(token, action, False, "Worker MAVSDK chưa sẵn sàng.")
+            return
+        self._submit(self._group_tracking_command(token, action, route_json, settings))
+
+    async def _group_tracking_command(self, token, action, route_json, settings):
+        async def execute():
+            owner = self._group_tracking_token
+            if action == "start":
+                try:
+                    return await self._start_route_tracking_impl(route_json, *settings, group_token=token)
+                except (Exception, asyncio.CancelledError) as error:
+                    if self._group_tracking_token == token:
+                        self._publish_line_tracking_state("FAILED", str(error) or "Phiên khởi động bị hủy.")
+                    raise
+            if action == "close_unknown" and owner in (None, token):
+                await self._require_live_telemetry()
+                if (await self._telemetry.armed() or await self._telemetry.in_air()
+                        or self._line_tracking_task is not None
+                        or (owner is None and self._line_tracking_session is not None)
+                        or (self._offboard_service and self._offboard_service.active)):
+                    raise RuntimeError("Cần xác nhận UAV đã hạ cánh, Disarmed và Offboard đã dừng.")
+                await self._end_line_tracking("Đóng lượt chưa rõ.", "STOPPED", True)
+                return "Đã đóng lượt gián đoạn."
+            if owner != token:
+                raise RuntimeError("Lệnh không thuộc phiên bám trên UAV này.")
+            if action == "pause":
+                return await self._pause_line_tracking_impl()
+            if action == "resume":
+                return await self._resume_line_tracking_impl()
+            if action == "rth":
+                return await self._rtl_impl("Người dùng yêu cầu bỏ tuyến và quay về Home.")
+            raise ValueError("Thao tác bám quỹ đạo không hợp lệ.")
+
+        async def bounded():
+            try:
+                timeout = GROUP_TRACKING_START_TIMEOUT_S if action == "start" else 20.0
+                return await asyncio.wait_for(execute(), timeout=timeout)
+            except asyncio.TimeoutError as error:
+                raise RuntimeError("Hết thời gian chờ PX4; kiểm tra trạng thái UAV.") from error
+
+        success, message = await self._run_operation(
+            f"Bám nhóm {action}", bounded, publish_result=False
+        )
+        self.group_tracking_result.emit(token, action, success, message)
 
     def upload_mission(self, mission_definition, signature):
         self._submit(self._upload_mission(mission_definition, signature))
@@ -886,7 +943,8 @@ class DroneClient(QThread):
         passed = bool(flags & MAV_SYS_STATUS_PREARM_CHECK)
         self._last_preflight_at = now
         self._latest["px4_preflight_ok"] = passed
-        if previous is not passed:
+        pending_warning = self._latest.pop("px4_preflight_warning_pending", False) if passed else False
+        if previous is not passed or pending_warning:
             self._publish_latest(immediate=True)
 
     def _current_preflight(self, now):
@@ -907,6 +965,10 @@ class DroneClient(QThread):
                 )
                 self._latest["px4_status_text"] = value.text
                 self._latest["px4_status_severity"] = severity
+                if (str(severity).upper() in {"CRITICAL", "ALERT", "EMERGENCY"}
+                        and value.text.strip().casefold().startswith("preflight")):
+                    changed = changed or not self._latest.get("px4_preflight_warning_pending")
+                    self._latest["px4_preflight_warning_pending"] = True
                 self._publish_latest(immediate=changed)
         except asyncio.CancelledError:
             raise
@@ -1138,7 +1200,7 @@ class DroneClient(QThread):
     async def _arm(self):
         await self._run_operation("Arm", self._arm_impl)
 
-    async def _arm_impl(self):
+    async def _arm_impl(self, *, tracking_group=False):
         state = await self._read_safety_state()
         if state["in_air"]:
             raise RuntimeError("Không Arm lại khi UAV đang bay.")
@@ -1148,6 +1210,12 @@ class DroneClient(QThread):
             raise RuntimeError(
                 "PX4 chưa báo toàn bộ health checks đạt; xem health và PX4 status."
             )
+        if tracking_group:
+            await self._check_group_tracking_health()
+            if (self._latest.get("flight_mode") not in TRACKING_HOLD_MODES
+                    or self._latest.get("in_air") is not False
+                    or self._latest.get("armed") is not False):
+                raise RuntimeError("PX4 phải giữ vị trí, Disarmed và ở mặt đất trước Arm tự động.")
         await self._action.arm()
         await self._wait_for_state("armed", True, 8.0)
         return "UAV đã Armed; telemetry xác nhận."
@@ -1170,7 +1238,7 @@ class DroneClient(QThread):
             "Takeoff", lambda: self._takeoff_impl(altitude_m)
         )
 
-    async def _takeoff_impl(self, altitude_m):
+    async def _takeoff_impl(self, altitude_m, *, configure_altitude=True, group=False):
         state = await self._read_safety_state()
         await self._require_mission_multicopter()
         if state["in_air"]:
@@ -1188,13 +1256,101 @@ class DroneClient(QThread):
                 f"{MAX_MANUAL_TAKEOFF_ALTITUDE_M:g} m trên SITL."
             )
 
-        await self._action.set_takeoff_altitude(float(altitude_m))
+        if configure_altitude:
+            await self._action.set_takeoff_altitude(float(altitude_m))
+        if group:
+            await self._check_group_tracking_health()
         await self._action.takeoff()
         await self._wait_for_state("in_air", True, 30.0)
         return (
             "PX4 đã nhận Takeoff và telemetry xác nhận UAV rời mặt đất; "
             f"độ cao mục tiêu {altitude_m:g} m. Tốc độ do PX4 điều khiển."
         )
+
+    async def _check_group_launch_safety(self):
+        state = await self._read_safety_state()
+        if state["armed"] or state["in_air"]:
+            raise RuntimeError("Cần UAV ở mặt đất và Disarmed trước cất cánh tự động.")
+        if state["flight_mode"] not in TRACKING_GROUND_MODES:
+            raise RuntimeError("Chế độ PX4 chưa cho phép chuẩn bị cất cánh.")
+        await self._check_group_tracking_health()
+
+    async def _check_group_tracking_health(self):
+        await self._require_live_telemetry()
+        latest = self._latest
+        issue = tracking_px4_issue(latest, self._current_preflight(time.monotonic()))
+        if issue:
+            raise RuntimeError(issue)
+        if any(latest.get(key) is not True for key in (
+            "health_local_ok", "health_global_ok", "health_home_ok",
+        )):
+            raise RuntimeError("PX4 chưa xác nhận Global/Local/Home health.")
+
+    async def _check_group_offboard_entry(self):
+        await self._check_group_tracking_health()
+        if self._latest.get("flight_mode") not in TRACKING_HOLD_MODES:
+            raise RuntimeError("Cần PX4 giữ vị trí trước khi mở Offboard.")
+
+    async def _launch_group_tracking(self, target_altitude):
+        await self._check_group_launch_safety()
+        from mavsdk.asyncio.plugins.param import ParamAsync
+
+        after_takeoff = await ParamAsync(self._drone).get_param_int("COM_TAKEOFF_ACT")
+        if after_takeoff != 0:
+            raise RuntimeError(
+                "PX4 được cấu hình chạy Mission sau Takeoff. M6 cần COM_TAKEOFF_ACT=0 (Hold)."
+            )
+        if self._latest.get("flight_mode") not in TRACKING_HOLD_MODES:
+            self._publish_line_tracking_state("STARTING", "Đang chuyển PX4 sang Hold trước Arm.")
+            await self._action.hold()
+            deadline = time.monotonic() + OFFBOARD_MODE_TIMEOUT_S
+            while self._latest.get("flight_mode") not in TRACKING_HOLD_MODES:
+                await self._require_live_telemetry()
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("PX4 chưa xác nhận Hold; không gửi Arm.")
+                await asyncio.sleep(0.1)
+        # Configure altitude while disarmed. A rejected parameter must not arm the UAV.
+        await self._action.set_takeoff_altitude(float(target_altitude))
+        await self._check_group_launch_safety()
+        self._publish_line_tracking_state("STARTING", "Đang Arm tự động.")
+        await self._arm_impl(tracking_group=True)
+        await self._check_group_tracking_health()
+        self._publish_line_tracking_state(
+            "STARTING", f"Đang cất cánh tới {target_altitude:g} m AGL; chờ UAV ổn định."
+        )
+        await self._takeoff_impl(target_altitude, configure_altitude=False, group=True)
+        await self._wait_for_group_tracking_hover(target_altitude)
+
+    async def _wait_for_group_tracking_hover(self, target_altitude):
+        deadline = time.monotonic() + GROUP_TRACKING_CLIMB_TIMEOUT_S
+        stable_since = None
+        while True:
+            await self._check_group_tracking_health()
+            now = time.monotonic()
+            state = self._latest
+            mode = state.get("flight_mode")
+            if state.get("armed") is False or mode in {
+                "RETURN_TO_LAUNCH", "RTL", "AUTO_RTL", "MISSION", "OFFBOARD", "LAND", "TERMINATION",
+            }:
+                raise RuntimeError(f"PX4 dừng cất cánh hoặc đổi chế độ ({mode or 'chưa rõ'}).")
+            altitude = _optional_finite(state.get("relative_altitude_m"))
+            speed = _optional_finite(state.get("ground_speed_m_s"))
+            if (state.get("armed") is True and state.get("in_air") is True
+                    and mode in TRACKING_HOLD_MODES and altitude is not None
+                    and abs(altitude - target_altitude) <= GROUP_TRACKING_ALTITUDE_TOLERANCE_M
+                    and speed is not None and abs(speed) <= GROUP_TRACKING_STABLE_SPEED_M_S):
+                if stable_since is None:
+                    stable_since = now
+                if now - stable_since >= GROUP_TRACKING_STABLE_TIME_S:
+                    await self._check_offboard_safety()
+                    return
+            else:
+                stable_since = None
+            if now >= deadline:
+                raise RuntimeError(
+                    f"PX4 chưa xác nhận UAV giữ ổn định gần {target_altitude:g} m AGL; chưa mở Offboard."
+                )
+            await asyncio.sleep(0.2)
 
     async def _hold(self):
         await self._run_operation("Hold", self._hold_impl)
@@ -1247,6 +1403,26 @@ class DroneClient(QThread):
             self._operation_busy = False
         self.log_message.emit(f"{self.vehicle_label}: AUTO RTL — {result}")
 
+    async def _complete_tracking_end_action(self, end_action):
+        if end_action == "rtl":
+            await self._request_route_completion_rtl()
+            return
+        if self._operation_busy:
+            raise RuntimeError("Một lệnh MAVSDK khác đang được xử lý.")
+        self._operation_busy = True
+        try:
+            await self._require_live_telemetry()
+            await self._end_line_tracking(
+                "Đã đến cuối tuyến; dừng Offboard.", "STOPPING", True, release_group=False,
+            )
+            if end_action == "land":
+                await self._land_impl()
+                self._publish_line_tracking_state("LANDING", "PX4 đã nhận lệnh hạ cánh tại điểm cuối.")
+            else:
+                self._publish_line_tracking_state("HOLDING", "PX4 đang giữ vị trí tại điểm cuối.")
+        finally:
+            self._operation_busy = False
+
     async def _rtl_impl(
             self,
             reason="Người dùng yêu cầu RTH; tiếp tục ghi telemetry đến khi hạ cánh.",
@@ -1260,12 +1436,22 @@ class DroneClient(QThread):
             reason,
             event_type="RTL_REQUESTED",
         )
+        group_tracking = self._group_tracking_token
         try:
-            await self._stop_offboard_before_navigation("RTL")
+            if group_tracking and self._line_tracking_session is not None:
+                await self._end_line_tracking(
+                    "Dừng setpoint trước RTH.", "STOPPING", True, release_group=False,
+                )
+            else:
+                await self._stop_offboard_before_navigation("RTL")
             await self._action.return_to_launch()
+            if group_tracking:
+                self._publish_line_tracking_state("RETURNING", "PX4 đã nhận RTH về Home.")
             if not group_mission:
                 self._interrupt_group_mission("PX4 đã chấp nhận RTL thủ công.")
         except Exception as error:
+            if group_tracking:
+                self._publish_line_tracking_state("RETURN_ERROR", f"PX4 chưa xác nhận RTH: {error}.")
             if (self._active_flight_id is not None
                     and not _is_return_flight_mode(
                         self._latest.get("flight_mode")
@@ -1274,6 +1460,9 @@ class DroneClient(QThread):
                     "FAILED", f"Không thể yêu cầu RTH: {error}"
                 )
             raise
+        finally:
+            if group_tracking and self._line_tracking_session is None:
+                self._group_tracking_token = None
         return "PX4 đã chấp nhận lệnh Return to Launch."
 
     async def _land(self):
@@ -1460,268 +1649,315 @@ class DroneClient(QThread):
         cross_track_gain_per_m,
         target_altitude_agl_m,
     ):
-        async def start():
-            if self._offboard_service is None:
-                raise RuntimeError("Dịch vụ MAVSDK Offboard chưa khởi tạo.")
-            if self._line_tracking_session is not None:
-                raise RuntimeError(
-                    "Đã có phiên bám đường; dùng Resume hoặc Stop trước khi tạo phiên mới."
-                )
-            if self._line_tracking_task is not None:
-                raise RuntimeError("Vòng bám đường trước đó chưa kết thúc.")
-            await self._require_offboard_multicopter()
-            await self._check_offboard_safety()
-            if self._offboard_service.active:
-                raise RuntimeError("Hãy dừng Offboard hiện tại trước khi bám đường.")
+        await self._run_operation(
+            "Line tracking Start",
+            lambda: self._start_route_tracking_impl(
+                route_segments_json, reference_speed_m_s,
+                cross_track_gain_per_m, target_altitude_agl_m,
+            ),
+        )
 
-            try:
-                raw_segments = json.loads(route_segments_json)
-            except (TypeError, json.JSONDecodeError) as error:
-                raise ValueError("Danh sách đoạn bay không phải JSON hợp lệ.") from error
-            if not isinstance(raw_segments, list) or len(raw_segments) < 2:
-                raise ValueError("Tuyến phải có ít nhất hai segment liên tục.")
-            if len(raw_segments) > 4000:
-                raise ValueError("Tuyến có quá nhiều đoạn để bám an toàn.")
-
-            speed = _finite_command("V_ref", reference_speed_m_s)
-            gain = _finite_command("k_e", cross_track_gain_per_m)
-            target_altitude = _finite_command(
-                "Độ cao thực hiện nhiệm vụ", target_altitude_agl_m
+    async def _start_route_tracking_impl(
+            self, route_segments_json, reference_speed_m_s,
+            cross_track_gain_per_m, target_altitude_agl_m, end_action="rtl", *, group_token=None):
+        if end_action not in {"rtl", "land", "hold"}:
+            raise ValueError("Hành động khi hoàn tất tuyến không hợp lệ.")
+        if self._offboard_service is None:
+            raise RuntimeError("Dịch vụ MAVSDK Offboard chưa khởi tạo.")
+        if self._line_tracking_session is not None:
+            raise RuntimeError(
+                "Đã có phiên bám đường; dùng Resume hoặc Stop trước khi tạo phiên mới."
             )
-            if not 0.0 < speed <= MAX_HORIZONTAL_SPEED_M_S:
-                raise ValueError(
-                    "Tốc độ bám phải lớn hơn 0 và không quá "
-                    f"{MAX_HORIZONTAL_SPEED_M_S:.1f} m/s."
-                )
-            if gain < 0.0:
-                raise ValueError("k_e phải lớn hơn hoặc bằng 0 m⁻¹.")
-            if not 1.0 <= target_altitude <= MAX_MANUAL_TAKEOFF_ALTITUDE_M:
-                raise ValueError(
-                    "Độ cao bám phải nằm trong khoảng 1–"
-                    f"{MAX_MANUAL_TAKEOFF_ALTITUDE_M:g} m AGL."
-                )
+        if self._line_tracking_task is not None:
+            raise RuntimeError("Vòng bám đường trước đó chưa kết thúc.")
+        if self._group_tracking_token is not None:
+            raise RuntimeError("Phiên bám nhóm trước chưa được đóng.")
+        if group_token and (self._mission_running or self._mission_paused or self._group_mission_token):
+            raise RuntimeError("UAV còn lượt Waypoints chưa kết thúc.")
+        await self._require_offboard_multicopter()
+        launch_from_ground = False
+        if group_token:
+            await self._require_live_telemetry()
+            launch_from_ground = (
+                self._latest.get("armed") is False and self._latest.get("in_air") is False
+            )
+            if launch_from_ground:
+                await self._check_group_launch_safety()
+        if not launch_from_ground:
+            await self._check_offboard_safety(tracking_group=bool(group_token))
+            if group_token:
+                await self._check_group_offboard_entry()
+        if self._offboard_service.active or self._offboard_service.faulted:
+            raise RuntimeError("Hãy dừng Offboard hiện tại trước khi bám đường.")
 
-            current = self._require_tracking_position()
-            segments = []
-            previous_end = None
-            total_length = 0.0
-            for index, raw_segment in enumerate(raw_segments, start=1):
-                if not isinstance(raw_segment, dict):
-                    raise ValueError(f"Đoạn {index} phải là object.")
-                start_data = raw_segment.get("start")
-                end_data = raw_segment.get("end")
-                if not isinstance(start_data, dict) or not isinstance(end_data, dict):
-                    raise ValueError(f"Đoạn {index} thiếu đầu mút GPS.")
-                start_gps = GeodeticPoint(
-                    start_data.get("lat"), start_data.get("lon"), 0.0
+        try:
+            raw_segments = json.loads(route_segments_json)
+        except (TypeError, json.JSONDecodeError) as error:
+            raise ValueError("Danh sách đoạn bay không phải JSON hợp lệ.") from error
+        if not isinstance(raw_segments, list) or len(raw_segments) < (1 if group_token else 2):
+            raise ValueError("Tuyến không có đủ đoạn liên tục để bám.")
+        if len(raw_segments) > 4000:
+            raise ValueError("Tuyến có quá nhiều đoạn để bám an toàn.")
+
+        speed = _finite_command("V_ref", reference_speed_m_s)
+        gain = _finite_command("k_e", cross_track_gain_per_m)
+        target_altitude = _finite_command(
+            "Độ cao thực hiện nhiệm vụ", target_altitude_agl_m
+        )
+        if not 0.0 < speed <= MAX_HORIZONTAL_SPEED_M_S:
+            raise ValueError(
+                "Tốc độ bám phải lớn hơn 0 và không quá "
+                f"{MAX_HORIZONTAL_SPEED_M_S:.1f} m/s."
+            )
+        if gain < 0.0:
+            raise ValueError("k_e phải lớn hơn hoặc bằng 0 m⁻¹.")
+        if not 1.0 <= target_altitude <= MAX_MANUAL_TAKEOFF_ALTITUDE_M:
+            raise ValueError(
+                "Độ cao bám phải nằm trong khoảng 1–"
+                f"{MAX_MANUAL_TAKEOFF_ALTITUDE_M:g} m AGL."
+            )
+
+        tracking_segments, route_count, total_length, approach_length = self._build_tracking_route(
+            raw_segments
+        )
+        if group_token:
+            self._group_tracking_token = group_token
+            if launch_from_ground:
+                await self._launch_group_tracking(target_altitude)
+                # PX4 may update its local origin when arming/taking off.
+                tracking_segments, route_count, total_length, approach_length = (
+                    self._build_tracking_route(raw_segments)
                 )
-                end_gps = GeodeticPoint(
-                    end_data.get("lat"), end_data.get("lon"), 0.0
+        else:
+            await self._start_flight_log(total_length, route_count)
+        total_tracking_length = total_length + approach_length
+        self._line_tracking_session = {
+            **tracking_segments[0],
+            "reference_speed_m_s": speed,
+            "cross_track_gain_per_m": gain,
+            "target_altitude_agl_m": target_altitude,
+            "segments": tracking_segments,
+            "active_segment_index": 0,
+            "segment_count": len(tracking_segments),
+            "route_segment_count": route_count,
+            "route_tracking": True,
+            "route_ever_started": False,
+            "endpoint_capture_count": 0,
+            "route_area_id": str(raw_segments[0].get("area_id") or ""),
+            "route_length_m": total_length,
+            "end_action": end_action,
+        }
+        approach_description = (
+            f"chặng tiếp cận {approach_length:.1f} m rồi "
+            if approach_length > 0.0 else ""
+        )
+        self._publish_line_tracking_state(
+            "STARTING",
+            f"Đã kiểm tra tuyến {route_count} đoạn; {approach_description}"
+            "đang khởi tạo Offboard.",
+            segment_index=1,
+            segment_count=len(tracking_segments),
+            route_segment_count=route_count,
+            route_segment_index=(
+                tracking_segments[0]["segment_number"]
+                if tracking_segments[0]["segment_kind"] != "approach"
+                else None
+            ),
+            segment_type=tracking_segments[0]["segment_kind"],
+            segment_start_gps=tracking_segments[0].get("segment_start_gps"),
+            segment_end_gps=tracking_segments[0].get("segment_end_gps"),
+            route_length_m=total_tracking_length,
+            target_altitude_agl_m=target_altitude,
+        )
+        try:
+            if group_token:
+                await self._check_group_offboard_entry()
+            await self._activate_line_tracking_session()
+        except (Exception, asyncio.CancelledError) as error:
+            self._line_tracking_session = None
+            if group_token and self._offboard_service.active:
+                try:
+                    await self._offboard_service.stop("Không xác nhận được Offboard; yêu cầu PX4 Hold.")
+                except Exception as stop_error:
+                    self._publish_line_tracking_state("FAULT", f"PX4 chưa xác nhận Hold: {stop_error}")
+            state = (
+                "FAULT"
+                if self._offboard_service.active
+                or self._offboard_service.faulted
+                else "FAILED"
+            )
+            self._publish_line_tracking_state(state, str(error))
+            self._finish_active_flight(
+                "FAILED", f"Không khởi động được bám tuyến: {error}"
+            )
+            raise
+        if (self._active_flight_id is not None
+                and self._line_tracking_session is None
+                and self._line_tracking_status == "COMPLETED"):
+            self._finish_active_flight(
+                "COMPLETED", "Tuyến đã hoàn tất tại thời điểm bắt đầu."
+            )
+        return (
+            f"Bắt đầu bám {route_count} đoạn tuyến"
+            + (f" sau chặng tiếp cận {approach_length:.1f} m"
+               if approach_length > 0.0 else "")
+            + f", tổng dài {total_tracking_length:.1f} m; "
+            f"V_ref={speed:.2f} m/s, độ cao thực hiện nhiệm vụ "
+            f"{target_altitude:.1f} m AGL."
+        )
+
+    def _build_tracking_route(self, raw_segments):
+        current = self._require_tracking_position()
+        segments = []
+        previous_end = None
+        total_length = 0.0
+        for index, raw_segment in enumerate(raw_segments, start=1):
+            if not isinstance(raw_segment, dict):
+                raise ValueError(f"Đoạn {index} phải là object.")
+            start_data = raw_segment.get("start")
+            end_data = raw_segment.get("end")
+            if not isinstance(start_data, dict) or not isinstance(end_data, dict):
+                raise ValueError(f"Đoạn {index} thiếu đầu mút GPS.")
+            start_gps = GeodeticPoint(
+                start_data.get("lat"), start_data.get("lon"), 0.0
+            )
+            end_gps = GeodeticPoint(
+                end_data.get("lat"), end_data.get("lon"), 0.0
+            )
+            start_ned = self._gps_point_to_local_ned(start_gps, current)
+            end_ned = self._gps_point_to_local_ned(end_gps, current)
+            if previous_end is not None and _point_distance(
+                    previous_end, start_ned) > 0.5:
+                raise ValueError(
+                    f"Tuyến bị đứt giữa đoạn {index - 1} và {index}."
                 )
-                start_ned = self._gps_point_to_local_ned(start_gps, current)
-                end_ned = self._gps_point_to_local_ned(end_gps, current)
-                if previous_end is not None and _point_distance(
-                        previous_end, start_ned) > 0.5:
+            segment_kind = str(
+                raw_segment.get("kind") or "boundary_scan"
+            )
+            if segment_kind == "circular_arc":
+                arc_data = raw_segment.get("arc")
+                if not isinstance(arc_data, dict):
+                    raise ValueError(f"Đoạn cung {index} thiếu thông số hình học.")
+                center_data = arc_data.get("center")
+                if not isinstance(center_data, dict):
+                    raise ValueError(f"Đoạn cung {index} thiếu tâm GPS.")
+                center_gps = GeodeticPoint(
+                    center_data.get("lat"), center_data.get("lon"), 0.0
+                )
+                center_ned = self._gps_point_to_local_ned(center_gps, current)
+                radius = _finite_command(
+                    f"Bán kính cung {index}", arc_data.get("radius_m")
+                )
+                theta_start = _finite_command(
+                    f"Góc bắt đầu cung {index}",
+                    arc_data.get("theta_start_rad"),
+                )
+                theta_sweep = _finite_command(
+                    f"Góc quét cung {index}",
+                    arc_data.get("theta_sweep_rad"),
+                )
+                if radius <= 0.0 or not 0.0 < abs(theta_sweep) < math.pi:
+                    raise ValueError(f"Thông số cung tròn {index} không hợp lệ.")
+                expected_start = _arc_point_ned(
+                    center_ned, radius, theta_start
+                )
+                expected_end = _arc_point_ned(
+                    center_ned, radius, theta_start + theta_sweep
+                )
+                if (_point_distance(expected_start, start_ned) > 0.25
+                        or _point_distance(expected_end, end_ned) > 0.25):
                     raise ValueError(
-                        f"Tuyến bị đứt giữa đoạn {index - 1} và {index}."
+                        f"Đầu mút cung {index} không khớp phương trình đã lưu."
                     )
-                segment_kind = str(
-                    raw_segment.get("kind") or "boundary_scan"
+                turn_sign = 1.0 if theta_sweep > 0.0 else -1.0
+                start_tangent = NEDPoint(
+                    north_m=turn_sign * math.cos(theta_start),
+                    east_m=-turn_sign * math.sin(theta_start),
                 )
-                if segment_kind == "circular_arc":
-                    arc_data = raw_segment.get("arc")
-                    if not isinstance(arc_data, dict):
-                        raise ValueError(f"Đoạn cung {index} thiếu thông số hình học.")
-                    center_data = arc_data.get("center")
-                    if not isinstance(center_data, dict):
-                        raise ValueError(f"Đoạn cung {index} thiếu tâm GPS.")
-                    center_gps = GeodeticPoint(
-                        center_data.get("lat"), center_data.get("lon"), 0.0
+                end_tangent = NEDPoint(
+                    north_m=turn_sign * math.cos(theta_start + theta_sweep),
+                    east_m=-turn_sign * math.sin(theta_start + theta_sweep),
+                )
+                segment_length = radius * abs(theta_sweep)
+                route_segment = {
+                    "segment_kind": segment_kind,
+                    "arc_center": center_ned,
+                    "arc_radius_m": radius,
+                    "arc_theta_start_rad": theta_start,
+                    "arc_theta_sweep_rad": theta_sweep,
+                }
+            else:
+                if segment_kind not in {
+                    "boundary_scan", "transition", "terminal_transition"
+                }:
+                    raise ValueError(
+                        f"Đoạn {index} có loại hình học không hỗ trợ."
                     )
-                    center_ned = self._gps_point_to_local_ned(center_gps, current)
-                    radius = _finite_command(
-                        f"Bán kính cung {index}", arc_data.get("radius_m")
-                    )
-                    theta_start = _finite_command(
-                        f"Góc bắt đầu cung {index}",
-                        arc_data.get("theta_start_rad"),
-                    )
-                    theta_sweep = _finite_command(
-                        f"Góc quét cung {index}",
-                        arc_data.get("theta_sweep_rad"),
-                    )
-                    if radius <= 0.0 or not 0.0 < abs(theta_sweep) < math.pi:
-                        raise ValueError(f"Thông số cung tròn {index} không hợp lệ.")
-                    expected_start = _arc_point_ned(
-                        center_ned, radius, theta_start
-                    )
-                    expected_end = _arc_point_ned(
-                        center_ned, radius, theta_start + theta_sweep
-                    )
-                    if (_point_distance(expected_start, start_ned) > 0.25
-                            or _point_distance(expected_end, end_ned) > 0.25):
-                        raise ValueError(
-                            f"Đầu mút cung {index} không khớp phương trình đã lưu."
-                        )
-                    turn_sign = 1.0 if theta_sweep > 0.0 else -1.0
-                    start_tangent = NEDPoint(
-                        north_m=turn_sign * math.cos(theta_start),
-                        east_m=-turn_sign * math.sin(theta_start),
-                    )
-                    end_tangent = NEDPoint(
-                        north_m=turn_sign * math.cos(theta_start + theta_sweep),
-                        east_m=-turn_sign * math.sin(theta_start + theta_sweep),
-                    )
-                    segment_length = radius * abs(theta_sweep)
-                    route_segment = {
-                        "segment_kind": segment_kind,
-                        "arc_center": center_ned,
-                        "arc_radius_m": radius,
-                        "arc_theta_start_rad": theta_start,
-                        "arc_theta_sweep_rad": theta_sweep,
-                    }
-                else:
-                    if segment_kind not in {
-                        "boundary_scan", "transition", "terminal_transition"
-                    }:
-                        raise ValueError(
-                            f"Đoạn {index} có loại hình học không hỗ trợ."
-                        )
-                    line = build_line_geometry(start_ned, end_ned)
-                    segment_length = line.length_m
-                    start_tangent = line.tangent
-                    end_tangent = line.tangent
-                    route_segment = {"segment_kind": segment_kind}
-                route_segment.update({
-                    "segment_start": start_ned,
-                    "segment_end": end_ned,
-                    "segment_length_m": segment_length,
-                    "segment_number": index,
-                    "segment_start_tangent": start_tangent,
-                    "segment_end_tangent": end_tangent,
-                    "segment_start_gps": {
-                        "lat": start_gps.latitude_deg,
-                        "lon": start_gps.longitude_deg,
-                    },
-                    "segment_end_gps": {
-                        "lat": end_gps.latitude_deg,
-                        "lon": end_gps.longitude_deg,
-                    },
-                })
-                segments.append(route_segment)
-                previous_end = end_ned
-                total_length += segment_length
+                line = build_line_geometry(start_ned, end_ned)
+                segment_length = line.length_m
+                start_tangent = line.tangent
+                end_tangent = line.tangent
+                route_segment = {"segment_kind": segment_kind}
+            route_segment.update({
+                "segment_start": start_ned,
+                "segment_end": end_ned,
+                "segment_length_m": segment_length,
+                "segment_number": index,
+                "segment_start_tangent": start_tangent,
+                "segment_end_tangent": end_tangent,
+                "segment_start_gps": {
+                    "lat": start_gps.latitude_deg,
+                    "lon": start_gps.longitude_deg,
+                },
+                "segment_end_gps": {
+                    "lat": end_gps.latitude_deg,
+                    "lon": end_gps.longitude_deg,
+                },
+            })
+            segments.append(route_segment)
+            previous_end = end_ned
+            total_length += segment_length
 
-            current_gps = {
-                "lat": float(self._latest["lat"]),
-                "lon": float(self._latest["lon"]),
-            }
-            approach_length = _point_distance(
+        current_gps = {
+            "lat": float(self._latest["lat"]),
+            "lon": float(self._latest["lon"]),
+        }
+        approach_length = _point_distance(
+            current, segments[0]["segment_start"]
+        )
+        tracking_segments = list(segments)
+        if approach_length > LINE_END_CAPTURE_RADIUS_M:
+            approach_line = build_line_geometry(
                 current, segments[0]["segment_start"]
             )
-            tracking_segments = list(segments)
-            if approach_length > LINE_END_CAPTURE_RADIUS_M:
-                approach_line = build_line_geometry(
-                    current, segments[0]["segment_start"]
-                )
-                tracking_segments.insert(0, {
-                    "segment_start": current,
-                    "segment_end": segments[0]["segment_start"],
-                    "segment_length_m": approach_line.length_m,
-                    "segment_kind": "approach",
-                    "segment_number": 0,
-                    "segment_start_tangent": approach_line.tangent,
-                    "segment_end_tangent": approach_line.tangent,
-                    "segment_start_gps": current_gps,
-                    "segment_end_gps": segments[0]["segment_start_gps"],
-                })
-            else:
-                approach_length = 0.0
+            tracking_segments.insert(0, {
+                "segment_start": current,
+                "segment_end": segments[0]["segment_start"],
+                "segment_length_m": approach_line.length_m,
+                "segment_kind": "approach",
+                "segment_number": 0,
+                "segment_start_tangent": approach_line.tangent,
+                "segment_end_tangent": approach_line.tangent,
+                "segment_start_gps": current_gps,
+                "segment_end_gps": segments[0]["segment_start_gps"],
+            })
+        else:
+            approach_length = 0.0
 
-            for previous, following in zip(
-                    tracking_segments, tracking_segments[1:]):
-                turn_angle = _route_turn_angle_degrees(previous, following)
-                if turn_angle > ROUTE_MAX_TURN_ANGLE_DEG:
-                    previous_label = (
-                        "chặng tiếp cận" if previous["segment_kind"] == "approach"
-                        else f"đoạn {previous['segment_number']}"
-                    )
-                    raise ValueError(
-                        f"Góc chuyển giữa {previous_label} và "
-                        f"đoạn {following['segment_number']} là {turn_angle:.1f}°, "
-                        f"vượt giới hạn {ROUTE_MAX_TURN_ANGLE_DEG:.0f}°."
-                    )
-
-            total_tracking_length = total_length + approach_length
-            await self._start_flight_log(total_length, len(segments))
-            self._line_tracking_session = {
-                **tracking_segments[0],
-                "reference_speed_m_s": speed,
-                "cross_track_gain_per_m": gain,
-                "target_altitude_agl_m": target_altitude,
-                "segments": tracking_segments,
-                "active_segment_index": 0,
-                "segment_count": len(tracking_segments),
-                "route_segment_count": len(segments),
-                "route_tracking": True,
-                "route_ever_started": False,
-                "endpoint_capture_count": 0,
-                "route_area_id": str(raw_segments[0].get("area_id") or ""),
-                "route_length_m": total_length,
-            }
-            approach_description = (
-                f"chặng tiếp cận {approach_length:.1f} m rồi "
-                if approach_length > 0.0 else ""
-            )
-            self._publish_line_tracking_state(
-                "STARTING",
-                f"Đã kiểm tra tuyến {len(segments)} đoạn; {approach_description}"
-                "đang khởi tạo Offboard.",
-                segment_index=1,
-                segment_count=len(tracking_segments),
-                route_segment_count=len(segments),
-                route_segment_index=(
-                    tracking_segments[0]["segment_number"]
-                    if tracking_segments[0]["segment_kind"] != "approach"
-                    else None
-                ),
-                segment_type=tracking_segments[0]["segment_kind"],
-                segment_start_gps=tracking_segments[0].get("segment_start_gps"),
-                segment_end_gps=tracking_segments[0].get("segment_end_gps"),
-                route_length_m=total_tracking_length,
-                target_altitude_agl_m=target_altitude,
-            )
-            try:
-                await self._activate_line_tracking_session()
-            except Exception as error:
-                self._line_tracking_session = None
-                state = (
-                    "FAULT"
-                    if self._offboard_service.active
-                    or self._offboard_service.faulted
-                    else "FAILED"
+        for previous, following in zip(
+                tracking_segments, tracking_segments[1:]):
+            turn_angle = _route_turn_angle_degrees(previous, following)
+            if turn_angle > ROUTE_MAX_TURN_ANGLE_DEG:
+                previous_label = (
+                    "chặng tiếp cận" if previous["segment_kind"] == "approach"
+                    else f"đoạn {previous['segment_number']}"
                 )
-                self._publish_line_tracking_state(state, str(error))
-                self._finish_active_flight(
-                    "FAILED", f"Không khởi động được bám tuyến: {error}"
+                raise ValueError(
+                    f"Góc chuyển giữa {previous_label} và "
+                    f"đoạn {following['segment_number']} là {turn_angle:.1f}°, "
+                    f"vượt giới hạn {ROUTE_MAX_TURN_ANGLE_DEG:.0f}°."
                 )
-                raise
-            if (self._active_flight_id is not None
-                    and self._line_tracking_session is None
-                    and self._line_tracking_status == "COMPLETED"):
-                self._finish_active_flight(
-                    "COMPLETED", "Tuyến đã hoàn tất tại thời điểm bắt đầu."
-                )
-            return (
-                f"Bắt đầu bám {len(segments)} đoạn tuyến"
-                + (f" sau chặng tiếp cận {approach_length:.1f} m"
-                   if approach_length > 0.0 else "")
-                + f", tổng dài {total_tracking_length:.1f} m; "
-                f"V_ref={speed:.2f} m/s, độ cao thực hiện nhiệm vụ "
-                f"{target_altitude:.1f} m AGL."
-            )
-
-        await self._run_operation("Line tracking Start", start)
+        return tracking_segments, len(segments), total_length, approach_length
 
     async def _activate_line_tracking_session(self):
         session = self._line_tracking_session
@@ -1735,7 +1971,8 @@ class DroneClient(QThread):
         distance_to_endpoint = _point_distance(
             current, session["segment_end"]
         )
-        if (distance_to_endpoint <= LINE_END_CAPTURE_RADIUS_M
+        capture_radius = self._tracking_capture_radius(session)
+        if (distance_to_endpoint <= capture_radius
                 and session.get("route_tracking")
                 and session["active_segment_index"] + 1 < session["segment_count"]):
             next_segment = session["segments"][
@@ -1757,7 +1994,9 @@ class DroneClient(QThread):
             session.update(next_segment)
             await self._activate_line_tracking_session()
             return
-        if distance_to_endpoint <= LINE_END_CAPTURE_RADIUS_M:
+        if distance_to_endpoint <= capture_radius:
+            if self._group_tracking_token:
+                raise RuntimeError("UAV đã ở điểm cuối trước khi xác nhận bám nhóm.")
             self._line_tracking_status = "COMPLETED"
             self._publish_line_tracking_sample(
                 "COMPLETED",
@@ -1805,6 +2044,14 @@ class DroneClient(QThread):
             target_down,
             session["target_altitude_agl_m"],
         )
+        if self._group_tracking_token:
+            deadline = time.monotonic() + OFFBOARD_MODE_TIMEOUT_S
+            while self._latest.get("flight_mode") != "OFFBOARD":
+                await self._check_offboard_safety()
+                if not self._offboard_service.active or time.monotonic() >= deadline:
+                    raise RuntimeError("Telemetry chưa xác nhận PX4 ở chế độ Offboard.")
+                await asyncio.sleep(0.1)
+            await self._check_offboard_safety()
         if session.get("route_tracking"):
             session["route_ever_started"] = True
         if self._flight_status == "PAUSED":
@@ -1827,12 +2074,28 @@ class DroneClient(QThread):
             self._line_tracking_loop()
         )
 
+    def _tracking_capture_radius(self, session):
+        if self._group_tracking_token:
+            return min(LINE_END_CAPTURE_RADIUS_M, 0.25 * session["segment_length_m"])
+        return LINE_END_CAPTURE_RADIUS_M
+
     async def _line_tracking_loop(self):
         try:
             interval = 1.0 / LINE_TRACKING_RATE_HZ
             while self._line_tracking_status == "ACTIVE":
                 await asyncio.sleep(interval)
-                await self._check_offboard_safety()
+                mode = await self._check_offboard_safety()
+                if self._group_tracking_token and mode != "OFFBOARD":
+                    if _is_return_flight_mode(mode):
+                        await self._offboard_service.relinquish_to_px4(
+                            f"PX4 tự chuyển sang {mode}; dừng gửi setpoint."
+                        )
+                        self._publish_line_tracking_state(
+                            "FAILED", f"PX4 chuyển sang {mode} trước khi xác nhận hoàn tất tuyến."
+                        )
+                        self._line_tracking_session = None
+                        return
+                    raise RuntimeError(f"PX4 đã rời Offboard ({mode or 'chưa rõ'}).")
                 session = self._line_tracking_session
                 if session is None:
                     raise RuntimeError("Cấu hình bám đường đã bị xóa.")
@@ -1842,14 +2105,15 @@ class DroneClient(QThread):
                     current, session["segment_end"]
                 )
                 segment_length = output.segment_length_m
+                capture_radius = self._tracking_capture_radius(session)
                 along_track = output.projection_parameter_s * segment_length
                 endpoint_passed = (
                     along_track >= segment_length
                     and abs(output.cross_track_error_m)
-                    <= LINE_END_CAPTURE_RADIUS_M
+                    <= capture_radius
                 )
                 endpoint_captured = (
-                    distance_to_endpoint <= LINE_END_CAPTURE_RADIUS_M
+                    distance_to_endpoint <= capture_radius
                     or endpoint_passed
                 )
                 if session.get("route_tracking"):
@@ -1911,15 +2175,30 @@ class DroneClient(QThread):
 
                 if endpoint_captured:
                     if session.get("route_tracking"):
+                        end_action = session.get("end_action", "rtl")
+                        end_label = {"rtl": "RTL về Home", "land": "hạ cánh", "hold": "giữ vị trí"}[end_action]
                         self._publish_line_tracking_sample(
                             "COMPLETED",
-                            "Đã hoàn tất tuyến tìm kiếm; đang yêu cầu PX4 RTL về Home.",
+                            f"Đã hoàn tất tuyến tìm kiếm; đang yêu cầu PX4 {end_label}.",
                             session,
                             current,
                             output,
                             distance_to_endpoint,
                         )
-                        await self._request_route_completion_rtl()
+                        group_token = self._group_tracking_token
+                        try:
+                            await self._complete_tracking_end_action(end_action)
+                        except Exception as error:
+                            if not group_token:
+                                raise
+                            detail = f"Đã hoàn tất tuyến; PX4 chưa xác nhận {end_label}: {error}"
+                            if self._group_tracking_token == group_token:
+                                try:
+                                    await self._end_line_tracking(detail, "END_ERROR", True)
+                                except Exception as stop_error:
+                                    self._publish_line_tracking_state(
+                                        "END_ERROR", f"{detail} · {stop_error}",
+                                    )
                         return
 
                     await self._offboard_service.stop(
@@ -1994,35 +2273,53 @@ class DroneClient(QThread):
         finally:
             if self._line_tracking_task is asyncio.current_task():
                 self._line_tracking_task = None
+            if self._line_tracking_session is None:
+                self._group_tracking_token = None
 
     async def _pause_line_tracking(self):
-        async def pause():
-            if (self._line_tracking_status != "ACTIVE"
-                    or self._line_tracking_session is None):
-                raise RuntimeError("Không có lượt bám đang chạy để Pause.")
-            await self._end_line_tracking(
-                "Pause bám đường; PX4 giữ vị trí.",
-                final_state="PAUSED",
-                clear_session=False,
-            )
-            return "Đã Pause; PX4 chuyển sang Hold. Có thể Resume từ vị trí hiện tại."
-
         await self._run_operation(
-            "Line tracking Pause", pause, requires_sitl=False
+            "Line tracking Pause",
+            lambda: self._pause_line_tracking_impl(legacy=True), requires_sitl=False,
         )
 
+    async def _pause_line_tracking_impl(self, *, legacy=False):
+        if legacy and self._group_tracking_token:
+            raise RuntimeError("Điều khiển lượt bám nhóm ở tab Mission.")
+        if self._line_tracking_status != "ACTIVE" or self._line_tracking_session is None:
+            raise RuntimeError("Không có lượt bám đang chạy để Pause.")
+        await self._end_line_tracking("Pause bám đường; PX4 giữ vị trí.", "PAUSED", False)
+        return "Đã Pause; PX4 chuyển sang Hold. Có thể Resume từ vị trí hiện tại."
+
     async def _resume_line_tracking(self):
-        async def resume():
-            if (self._line_tracking_status != "PAUSED"
-                    or self._line_tracking_session is None):
-                raise RuntimeError("Không có lượt bám đã Pause để Resume.")
+        await self._run_operation(
+            "Line tracking Resume", lambda: self._resume_line_tracking_impl(legacy=True)
+        )
+
+    async def _resume_line_tracking_impl(self, *, legacy=False):
+        if legacy and self._group_tracking_token:
+            raise RuntimeError("Điều khiển lượt bám nhóm ở tab Mission.")
+        if self._line_tracking_status != "PAUSED" or self._line_tracking_session is None:
+            raise RuntimeError("Không có lượt bám đã Pause để Resume.")
+        if not self._group_tracking_token:
             await self._activate_line_tracking_session()
             return "Đã tiếp tục bám từ vị trí telemetry hiện tại."
-
-        await self._run_operation("Line tracking Resume", resume)
+        if (self._current_preflight(time.monotonic()) is not True
+                or self._latest.get("flight_mode") not in {"HOLD", "POSCTL", "POSITION"}):
+            raise RuntimeError("Cần PX4 giữ vị trí và preflight hiện tại đạt trước Resume.")
+        try:
+            await self._activate_line_tracking_session()
+        except (Exception, asyncio.CancelledError) as error:
+            try:
+                await self._end_line_tracking("Resume thất bại; yêu cầu PX4 Hold.", "PAUSED", False)
+            except Exception as stop_error:
+                raise RuntimeError(f"{error}; PX4 chưa xác nhận Hold: {stop_error}") from stop_error
+            raise
+        return "Đã tiếp tục bám từ vị trí telemetry hiện tại."
 
     async def _stop_line_tracking(self):
         async def stop():
+            if self._group_tracking_token:
+                raise RuntimeError("Điều khiển lượt bám nhóm ở tab Mission.")
             if self._line_tracking_session is None:
                 if self._offboard_service is not None and (
                     self._offboard_service.active or self._offboard_service.faulted
@@ -2046,7 +2343,7 @@ class DroneClient(QThread):
             "Line tracking Stop", stop, requires_sitl=False
         )
 
-    async def _end_line_tracking(self, reason, final_state, clear_session):
+    async def _end_line_tracking(self, reason, final_state, clear_session, *, release_group=True):
         task = self._line_tracking_task
         self._line_tracking_task = None
         self._line_tracking_status = final_state
@@ -2074,6 +2371,8 @@ class DroneClient(QThread):
         if clear_session:
             self._line_tracking_session = None
         self._publish_line_tracking_state(final_state, reason)
+        if clear_session and release_group:
+            self._group_tracking_token = None
         if final_state == "PAUSED":
             self._set_active_flight_status("PAUSED", "PAUSED", reason)
         elif final_state == "RETURNING":
@@ -2505,6 +2804,7 @@ class DroneClient(QThread):
             message,
             cross_track_error_m=output.cross_track_error_m,
             along_track_m=along_track,
+            route_progress=(1.0 if state == "COMPLETED" else self._route_progress(session, along_track)),
             segment_length_m=output.segment_length_m,
             distance_to_endpoint_m=distance_to_endpoint,
             target_altitude_agl_m=session["target_altitude_agl_m"],
@@ -2593,11 +2893,12 @@ class DroneClient(QThread):
     def _publish_line_tracking_state(self, state, message, **values):
         self._line_tracking_status = state
         payload = {"state": state, "message": str(message), **values}
-        self.line_tracking_state_changed.emit(
-            json.dumps(payload, allow_nan=False)
-        )
+        if self._group_tracking_token:
+            self.group_tracking_state_changed.emit(self._group_tracking_token, payload)
+        else:
+            self.line_tracking_state_changed.emit(json.dumps(payload, allow_nan=False))
 
-    async def _check_offboard_safety(self):
+    async def _check_offboard_safety(self, *, tracking_group=False):
         await self._require_live_telemetry()
         mode = self._latest.get("flight_mode")
         if _is_return_flight_mode(mode):
@@ -2615,18 +2916,12 @@ class DroneClient(QThread):
             raise RuntimeError("PX4 chưa xác nhận local position health.")
         if self._mission_running or self._latest.get("flight_mode") == "MISSION":
             raise RuntimeError("Mission đang chạy; không thể mở Offboard đồng thời.")
-        status = str(self._latest.get("px4_status_text", "")).lower()
-        severity = str(
-            self._latest.get("px4_status_severity", "")
-        ).upper()
-        if ("failsafe active" in status or "failsafe activated" in status
-                or self._latest.get("flight_mode") == "TERMINATION"):
-            raise RuntimeError("PX4 đang ở Failsafe/Termination.")
-        if severity in {"CRITICAL", "ALERT", "EMERGENCY"}:
-            raise RuntimeError(
-                f"PX4 còn cảnh báo {severity}: "
-                f"{self._latest.get('px4_status_text') or 'không rõ nguyên nhân'}"
-            )
+        issue = tracking_px4_issue(
+            self._latest, self._current_preflight(time.monotonic()),
+            require_preflight=tracking_group or self._group_tracking_token is not None,
+        )
+        if issue:
+            raise RuntimeError(issue)
         return mode
 
     async def _require_offboard_multicopter(self):
@@ -3116,6 +3411,7 @@ class DroneClient(QThread):
         self._uploaded_signature = None
         self._group_uploaded_signature = None
         self._group_mission_token = None
+        self._group_tracking_token = None
         self._mission_running = False
         self._mission_paused = False
         # Giữ mẫu nhận gần nhất nhưng đánh dấu disconnected/stale để UI không

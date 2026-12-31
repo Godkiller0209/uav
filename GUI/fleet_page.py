@@ -147,6 +147,8 @@ class FleetPage(QWidget):
         self.fleet_manager = fleet_manager
         self._panels = {}
         self._items = {}
+        self._trajectory_algorithm = "waypoints"
+        self._route_partition = {}
 
         root = QHBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 12)
@@ -262,8 +264,19 @@ class FleetPage(QWidget):
             f"{connected}/{len(snapshots)} kết nối · {ready} sẵn sàng nhận nhóm"
         )
 
+    def set_trajectory_algorithm(self, algorithm):
+        self._trajectory_algorithm = algorithm
+        self._show_route_partition()
+
     def update_route_partition(self, partition_json):
-        partition = json.loads(partition_json) or {}
+        self._route_partition = json.loads(partition_json) or {}
+        self._show_route_partition()
+
+    def _show_route_partition(self):
+        partition = self._route_partition
+        if partition.get("algorithm") != self._trajectory_algorithm:
+            partition = {}
         groups = {group["vehicle_id"]: group for group in partition.get("partitions", [])}
         for vehicle_id, panel in self._panels.items():
+            panel.set_assignment_algorithm(self._trajectory_algorithm)
             panel.show_assignment(partition, groups.get(vehicle_id))

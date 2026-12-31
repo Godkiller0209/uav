@@ -39,6 +39,8 @@ let waypointRoutePreviewRequestId = 0;
 let liveUavMarker = null;
 const fleetUavMarkers = new Map();
 const fleetMissionTelemetryCards = new Map();
+const fleetTrackingProgressCards = new Map();
+let fleetTrackingRenderKey = '';
 const liveTrackSegments = new Map();
 const liveTrackLabels = new Map();
 let fleetLegendKey = '';
@@ -424,7 +426,7 @@ function updateMissionRouteMode() {
     const algorithm = document.getElementById('trajectory-algorithm').value;
     const isWaypoints = algorithm === 'waypoints';
     const isPolygonal = algorithm === 'polygonal_spiral';
-    document.getElementById('mission-route-waypoints').hidden = !isWaypoints;
+    document.getElementById('mission-route-waypoints').hidden = !(isWaypoints || isPolygonal);
     document.getElementById('mission-route-nctef').hidden = !isPolygonal;
     document.getElementById('mission-route-unavailable').hidden =
         isWaypoints || isPolygonal;
@@ -433,22 +435,43 @@ function updateMissionRouteMode() {
 
 function renderFleetMission(state) {
     fleetMissionState = state || {};
+    const method = document.getElementById('trajectory-algorithm').value;
+    const continuous = method === 'polygonal_spiral';
+    const version = continuous ? displayedPolygonalSpiral?.route_version
+        : savedWaypointRoutePreview?.route_version;
     const sameRoute = state && state.area === selectedAreaId
-        && state.method === 'waypoints'
-        && state.version === savedWaypointRoutePreview?.route_version
-        && Math.abs(Number(document.getElementById('spacing').value) - state.footprint) <= 1e-6;
+        && state.method === method && state.version === version
+        && (continuous || Math.abs(Number(document.getElementById('spacing').value) - state.footprint) <= 1e-6);
     const rows = state?.rows || [];
-    const showRows = (sameRoute || state?.locked) && state?.method === 'waypoints';
+    const showRows = (sameRoute || state?.locked) && state?.method === method;
+    document.getElementById('fleet-mission-title').textContent = continuous
+        ? 'Bám quỹ đạo Polygonal Spiral · Đội UAV' : 'Waypoint Mission · Đội UAV';
+    document.getElementById('fleet-tracking-note').hidden = !continuous;
     document.getElementById('fleet-plan-summary').textContent = showRows
         ? `${state.name} · ${rows.length} nhóm · Phiên bản ${state.version.slice(0, 8)}`
-        : 'Tạo tuyến Waypoints ở Khu vực để chuẩn bị Mission.';
+        : `Tạo tuyến ${continuous ? 'Xoắn ốc đa giác' : 'Waypoints'} ở Khu vực.`;
+    document.getElementById('fleet-upload').hidden = continuous;
     document.getElementById('fleet-upload').disabled = !(sameRoute && state.can_upload);
     document.getElementById('fleet-start').disabled = !(sameRoute && state.can_start);
-    document.getElementById('open-fleet-mission').hidden = !sameRoute
-        || document.getElementById('trajectory-algorithm').value !== 'waypoints';
+    document.getElementById('open-fleet-mission').hidden = !sameRoute;
+    document.getElementById('mission-route-nctef').hidden = !continuous || !!state?.locked;
     const host = document.getElementById('fleet-mission-rows');
+    if (continuous && showRows) {
+        const key = JSON.stringify([
+            state.version, state.issues,
+            rows.map(({progress, segment, segment_type, cross_track_m, ...card}) => card)
+        ]);
+        if (key === fleetTrackingRenderKey) {
+            rows.forEach(updateFleetTrackingProgress);
+            return;
+        }
+        fleetTrackingRenderKey = key;
+    } else {
+        fleetTrackingRenderKey = '';
+    }
     host.replaceChildren();
     fleetMissionTelemetryCards.clear();
+    fleetTrackingProgressCards.clear();
     if (!showRows) return;
     const labels = {
         PENDING: 'Chờ phân công', ASSIGNED: 'Đã phân công', UPLOADING: 'Đang upload',
@@ -474,13 +497,31 @@ function renderFleetMission(state) {
             card.append(telemetry[field]);
         }
         fleetMissionTelemetryCards.set(row.vehicle, telemetry);
+        if (continuous && row.settings) {
+            const settings = document.createElement('small');
+            const [altitude, speed, gain, endAction] = row.settings;
+            const endLabel = {rtl: 'RTL về Home', land: 'Hạ cánh', hold: 'Giữ vị trí'}[endAction];
+            settings.textContent = `${altitude} m AGL · V_ref ${speed} m/s · k_e ${gain} m⁻¹`;
+            card.append(settings);
+            if (endLabel) {
+                const ending = document.createElement('small');
+                ending.textContent = `Khi hoàn tất · ${endLabel}`;
+                card.append(ending);
+            }
+        }
         if (row.total) {
             const progress = document.createElement('progress');
-            progress.max = row.total;
-            progress.value = row.current;
-            progress.setAttribute('aria-label', `${row.current}/${row.total} waypoint`);
             const count = document.createElement('small');
-            count.textContent = `${row.current}/${row.total} waypoint`;
+            if (continuous) {
+                progress.max = 1;
+                fleetTrackingProgressCards.set(row.vehicle, {progress, count});
+                updateFleetTrackingProgress(row);
+            } else {
+                progress.max = row.total;
+                progress.value = row.current;
+                count.textContent = `${row.current}/${row.total} waypoint`;
+                progress.setAttribute('aria-label', count.textContent);
+            }
             card.append(progress, count);
         }
         if (row.message) {
@@ -496,7 +537,8 @@ function renderFleetMission(state) {
         if (['RUNNING', 'PAUSED', 'UNKNOWN'].includes(row.phase)) {
             const controls = document.createElement('div');
             controls.className = 'mission-action-grid';
-            for (const [action, label] of [['pause', 'Pause'], ['resume', 'Resume'], ['rth', 'RTH']]) {
+            const actions = [['pause', 'Pause'], ['resume', 'Resume'], ['rth', 'RTH']];
+            for (const [action, label] of actions) {
                 const button = document.createElement('button');
                 button.type = 'button';
                 button.className = 'control-button';
@@ -506,7 +548,7 @@ function renderFleetMission(state) {
                     || (action === 'resume' && row.phase !== 'PAUSED')
                     || (action === 'rth' && !row.in_air);
                 button.addEventListener('click', () => {
-                    fleetMissionBridge.control(row.vehicle, action, showFleetMissionMessage);
+                    fleetMissionBridge.control(method, row.vehicle, action, showFleetMissionMessage);
                 });
                 controls.append(button);
             }
@@ -518,7 +560,7 @@ function renderFleetMission(state) {
             close.className = 'control-button';
             close.textContent = 'Đóng lượt chưa rõ';
             close.addEventListener('click', () => {
-                fleetMissionBridge.control(row.vehicle, 'close_unknown', showFleetMissionMessage);
+                fleetMissionBridge.control(method, row.vehicle, 'close_unknown', showFleetMissionMessage);
             });
             card.append(close);
         }
@@ -530,6 +572,21 @@ function renderFleetMission(state) {
         issues.className = 'message';
         issues.textContent = state.issues.join(' · ');
         host.append(issues);
+    }
+}
+
+function updateFleetTrackingProgress(row) {
+    const card = fleetTrackingProgressCards.get(row.vehicle);
+    if (!card) return;
+    const segment = row.segment_type === 'approach' ? 'Tiếp cận tuyến'
+        : row.segment ? `Đoạn ${row.segment}/${row.total}` : `${row.total} đoạn`;
+    const error = Number.isFinite(row.cross_track_m)
+        ? ` · Lệch ngang ${row.cross_track_m.toFixed(2)} m` : '';
+    const text = `${(100 * row.progress).toFixed(1)}% · ${segment}${error}`;
+    card.progress.value = row.progress;
+    if (card.count.textContent !== text) {
+        card.count.textContent = text;
+        card.progress.setAttribute('aria-label', text);
     }
 }
 
@@ -579,6 +636,7 @@ function showFleetMissionMessage(message) {
 function requestFleetMission(action) {
     if (!fleetMissionBridge) return;
     fleetMissionBridge.request(
+        document.getElementById('trajectory-algorithm').value,
         action, selectedAreaId || '', fleetMissionState.version || '',
         Number(document.getElementById('spacing').value), showFleetMissionMessage
     );
@@ -1630,6 +1688,7 @@ document.getElementById('trajectory-algorithm').addEventListener('change', () =>
         waypointRoutePreviewRequestId += 1;
     }
     if (mapBridge) {
+        mapBridge.select_trajectory_algorithm(algorithm);
         mapBridge.clear_mission_route();
     }
     const isArchimedean = algorithm === 'archimedean_spiral';
@@ -2100,5 +2159,6 @@ new QWebChannel(qt.webChannelTransport, channel => {
     });
     updateMissionRouteMode();
     switchMapPanel('area');
+    mapBridge.select_trajectory_algorithm(document.getElementById('trajectory-algorithm').value);
     mapBridge.load_search_areas();
 });

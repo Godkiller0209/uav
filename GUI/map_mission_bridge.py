@@ -11,6 +11,7 @@ from trajectory_planning.coverage.polygonal_spiral_store import (
     load_area_trajectory,
 )
 from trajectory_planning.trajectory_adapter import adapt_polygonal_spiral
+from trajectory_planning.tracking_route import tracking_route_segments
 
 
 class MapMissionBridge(QObject):
@@ -229,32 +230,7 @@ class MapMissionBridge(QObject):
                     "Tuyến đã lưu chưa có đoạn cuối vào trọng tâm polygon offset. "
                     "Hãy tạo lại Polygonal Spiral ở tab Khu vực rồi thử lại."
                 )
-            route_segments = []
-            for raw, item in zip(trajectory["segments"], adapted.segments):
-                route_item = {
-                    "area_id": adapted.area_id,
-                    "kind": item.kind,
-                    "start": {
-                        "lat": raw["start"]["lat"],
-                        "lon": raw["start"]["lon"],
-                    },
-                    "end": {
-                        "lat": raw["end"]["lat"],
-                        "lon": raw["end"]["lon"],
-                    },
-                }
-                if item.kind == "circular_arc":
-                    geometry = raw["geometry"]
-                    route_item["arc"] = {
-                        "center": {
-                            "lat": geometry["center"]["lat"],
-                            "lon": geometry["center"]["lon"],
-                        },
-                        "radius_m": geometry["radius_m"],
-                        "theta_start_rad": geometry["theta_start_rad"],
-                        "theta_sweep_rad": geometry["theta_sweep_rad"],
-                    }
-                route_segments.append(route_item)
+            route_segments = tracking_route_segments(trajectory["segments"], adapted.area_id)
         except (OSError, TypeError, ValueError, KeyError) as error:
             return f"Không thể bắt đầu bám tuyến: {error}"
 

@@ -1,4 +1,4 @@
-"""WebChannel adapter for the team Waypoint Mission panel."""
+"""WebChannel adapter for both fleet mission methods."""
 
 import json
 
@@ -9,9 +9,10 @@ from PyQt5.QtWidgets import QMessageBox
 class FleetMissionBridge(QObject):
     state_changed = pyqtSignal(str)
 
-    def __init__(self, executor, window):
+    def __init__(self, executor, tracking, window):
         super().__init__(window)
         self.executor = executor
+        self.tracking = tracking
         self.window = window
         self._last_state = ""
         self._refresh_timer = QTimer(self)
@@ -19,6 +20,7 @@ class FleetMissionBridge(QObject):
         self._refresh_timer.setInterval(100)
         self._refresh_timer.timeout.connect(self._publish)
         executor.changed.connect(self.refresh)
+        tracking.changed.connect(self.refresh)
 
     def refresh(self):
         if not self._refresh_timer.isActive():
@@ -32,31 +34,44 @@ class FleetMissionBridge(QObject):
 
     @pyqtSlot(result=str)
     def get_state(self):
-        return json.dumps(self.executor.view(), ensure_ascii=False)
+        waypoint = self.executor.view()
+        tracking = self.tracking.view()
+        state = tracking if tracking["locked"] or (
+            not waypoint["locked"] and tracking.get("method") == "polygonal_spiral"
+        ) else waypoint
+        return json.dumps(state, ensure_ascii=False, allow_nan=False)
 
-    @pyqtSlot(str, str, str, float, result=str)
-    def request(self, action, area, version, footprint):
+    @pyqtSlot(str, str, str, str, float, result=str)
+    def request(self, method, action, area, version, footprint):
+        continuous = method == "polygonal_spiral"
+        executor = self.tracking if continuous else self.executor
         try:
-            if action == "upload":
-                return self.executor.upload(area, version, footprint)
+            if not continuous and self.tracking.locked():
+                raise ValueError("Đội còn lượt bám quỹ đạo chưa kết thúc.")
+            if action == "upload" and method == "waypoints":
+                return executor.upload(area, version, footprint)
             if action == "start":
-                plan = self.executor.check_start(area, version, footprint)
+                plan = executor.check_start(area, version, footprint)
                 labels = ", ".join(task.route["label"] for task in plan.tasks.values())
+                instruction = ("UAV ở mặt đất sẽ tự Arm và cất cánh. "
+                               "Khi ổn định, UAV sẽ chuyển sang Offboard để bám tuyến."
+                               if continuous else "Xác nhận có thể cất cánh trong Gazebo.")
                 answer = QMessageBox.question(
                     self.window, "Bắt đầu đội UAV PX4 SITL",
-                    f"Khu vực {plan.area_name}\nUAV sẽ thực hiện Mission: {labels}\n"
-                    "Xác nhận có thể cất cánh trong Gazebo.",
+                    f"Khu vực {plan.area_name}\nUAV thực hiện nhiệm vụ: {labels}\n{instruction}",
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
                 )
                 if answer == QMessageBox.Yes:
-                    return self.executor.start(area, version, footprint)
+                    if not continuous and self.tracking.locked():
+                        raise ValueError("Đội còn lượt bám quỹ đạo chưa kết thúc.")
+                    return executor.start(area, version, footprint)
                 return "Đã hủy bắt đầu Mission."
             raise ValueError("Thao tác không hợp lệ.")
         except (ValueError, RuntimeError) as error:
             return str(error)
 
-    @pyqtSlot(str, str, result=str)
-    def control(self, vehicle, action):
+    @pyqtSlot(str, str, str, result=str)
+    def control(self, method, vehicle, action):
         try:
             if action == "close_unknown":
                 answer = QMessageBox.question(
@@ -66,6 +81,7 @@ class FleetMissionBridge(QObject):
                 )
                 if answer != QMessageBox.Yes:
                     return "Đã hủy thao tác."
-            return self.executor.control(vehicle, action)
+            executor = self.tracking if method == "polygonal_spiral" else self.executor
+            return executor.control(vehicle, action)
         except (ValueError, RuntimeError) as error:
             return str(error)

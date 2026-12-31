@@ -117,7 +117,7 @@ class OffboardService:
                 # Recheck after MAVSDK acknowledges start: authorization,
                 # telemetry, or flight state may change while its RPC is pending.
                 await self._safety_check()
-            except Exception as error:
+            except (Exception, asyncio.CancelledError) as error:
                 self._position_setpoint = None
                 self._yaw_deg = None
                 if start_requested:

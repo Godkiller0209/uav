@@ -3,7 +3,7 @@
 ## Trạng thái dự án
 
 - **Giai đoạn 1 — hệ thống UAV đơn: HOÀN THÀNH.** Đây là baseline đang có trong repository; không lập lại tiến độ giai đoạn này trong các báo cáo đa UAV.
-- **Giai đoạn 2 — hệ thống UAV bầy đàn: ĐANG TRIỂN KHAI THEO M0–M9.** M0–M5 đã hoàn thành theo xác nhận của người dùng.
+- **Giai đoạn 2 — hệ thống UAV bầy đàn: ĐANG TRIỂN KHAI THEO M0–M9.** M0–M6 đã hoàn thành theo xác nhận của người dùng.
 - Mục tiêu trước mắt là ba PX4 SITL trong một Gazebo world; cấu hình phần mềm không được đóng cứng chỉ ba UAV.
 - Chi tiết kiến trúc đa UAV và tiêu chí đầy đủ nằm trong [`docs/swarm/multi_uav_roadmap.md`](docs/swarm/multi_uav_roadmap.md). Báo cáo M0 và M1: [`docs/swarm/PHASE_00_PROJECT_ANALYSIS.md`](docs/swarm/PHASE_00_PROJECT_ANALYSIS.md), [`docs/swarm/PHASE_01_REPORT.md`](docs/swarm/PHASE_01_REPORT.md).
 
@@ -17,7 +17,7 @@
 | **M3 — Tuyến chung và chia nhiệm vụ** | **HOÀN THÀNH THEO XÁC NHẬN NGƯỜI DÙNG** | Waypoints được chia tại waypoint gốc theo minimax chiều dài, sau đó gán UAV bằng tổng khoảng cách tiếp cận nhỏ nhất; Polygonal Spiral chia đều chiều dài đoạn thẳng, giữ nguyên cung và gán theo tổng khoảng cách tiếp cận. Bản đồ preview theo màu UAV. Chưa upload mission hay điều khiển bay. |
 | **M4 — Task Ledger và Coordinator** | **HOÀN THÀNH THEO XÁC NHẬN NGƯỜI DÙNG** | Tạo task/assignment/progress state machine tách khỏi GUI, MAVSDK và controller; phân biệt `COMPLETED`, `INTERRUPTED`, `UNKNOWN`; không coi mất kết nối là hoàn thành. |
 | **M5 — Waypoint Mission nhiều UAV** | **HOÀN THÀNH, người dùng nghiệm thu SITL** | Giao MissionPlan riêng cho từng UAV, theo dõi Upload, Start, Pause, Resume, RTH và tiến độ, ghi kết quả vào sổ nhiệm vụ. |
-| **M6 — Bám quỹ đạo liên tục nhiều UAV** | CHƯA BẮT ĐẦU | Mỗi UAV có tracker, controller, progress và Offboard state riêng; tái sử dụng NCTEF/Offboard hiện có, không trộn state giữa UAV. |
+| **M6 — Bám quỹ đạo liên tục nhiều UAV** | **HOÀN THÀNH, người dùng nghiệm thu SITL** | Mỗi UAV có tracker, controller, tiến độ và trạng thái Offboard riêng, tái sử dụng NCTEF và Offboard hiện có. |
 | **M7 — Mô hình lỗi và phân công lại offline** | CHƯA BẮT ĐẦU | Mô hình disconnect/stale/interrupted/unknown và lập kế hoạch lại trên phần việc còn lại. Giai đoạn này chỉ preview offline, không tự đổi nhiệm vụ đang bay. |
 | **M8 — Logging và metrics đội** | CHƯA BẮT ĐẦU | Gắn dữ liệu với experiment/run/vehicle/mission/task/plan version/method; tính metrics có thể truy xuất; thiếu dữ liệu phải được đánh dấu, không suy diễn. |
 | **M9 — Thực nghiệm và so sánh** | CHƯA BẮT ĐẦU | So sánh Waypoint Mission với continuous tracking trên cùng route và điều kiện; lưu cấu hình, kết quả, độ phân tán và giới hạn. |
@@ -58,6 +58,12 @@
 - Bản đồ có tab Khu vực để tạo tuyến và tab Mission để Upload, Start và theo dõi đội. Độ cao, tốc độ, hành động kết thúc và xác nhận SITL nằm ở Đội UAV.
 - `swarm/waypoint_executor.py` gửi lệnh có mã lượt tới worker từng UAV và cập nhật Coordinator. Phiên bản tuyến, footprint và cấu hình phải khớp lượt upload.
 - Người dùng xác nhận hoàn thành M5 trên PX4 SITL/Gazebo ngày 2026-12-31. Xem kết quả kiểm tra và checklist ở `docs/swarm/PHASE_05_REPORT.md`.
+
+### M6 — Bám quỹ đạo liên tục nhiều UAV · ĐÃ NGHIỆM THU
+
+- Bản đồ → Mission chạy các nhóm Polygonal Spiral đã Generate. Đội UAV đặt độ cao nhiệm vụ AGL, V_ref và k_e riêng. Sau khi xác nhận Bắt đầu, UAV trên mặt đất tự Arm, Takeoff và chờ ổn định trước Offboard.
+- `swarm/tracking_executor.py` điều phối tiến độ theo lượt, nhóm và UAV. Mỗi `DroneClient` tái sử dụng tracker NCTEF cùng Offboard riêng.
+- 132 bài kiểm tra offline đạt. Người dùng xác nhận M6 hoàn thành trên PX4 SITL/Gazebo ngày 2026-12-31. Xem `docs/swarm/PHASE_06_REPORT.md`.
 
 ## Kiến trúc và baseline cần giữ
 

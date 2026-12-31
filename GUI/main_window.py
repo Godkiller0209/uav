@@ -21,6 +21,7 @@ from .fleet_page import FleetPage
 from .task_ledger_page import TaskLedgerPage
 from .fleet_mission_bridge import FleetMissionBridge
 from swarm.waypoint_executor import WaypointExecutor
+from swarm.tracking_executor import TrackingExecutor
 from drone.fleet_manager import FleetManager
 from swarm.mission_coordinator import MissionCoordinator
 
@@ -60,6 +61,7 @@ class GPSMap(QWidget):
         )
         self.fleet_page = FleetPage(self.fleet_manager, self)
         self.bridge.route_partition_ready.connect(self.fleet_page.update_route_partition)
+        self.bridge.trajectory_algorithm_changed.connect(self.fleet_page.set_trajectory_algorithm)
         self.mission_coordinator = MissionCoordinator()
         self.task_ledger_page = TaskLedgerPage(self.mission_coordinator, self)
         for snapshot in self.fleet_manager.fleet_snapshot():
@@ -69,15 +71,27 @@ class GPSMap(QWidget):
         self.waypoint_executor = WaypointExecutor(
             self.mission_coordinator, self.fleet_manager, self._waypoint_settings_for, self
         )
-        self.fleet_mission_bridge = FleetMissionBridge(self.waypoint_executor, self)
+        self.tracking_executor = TrackingExecutor(
+            self.mission_coordinator, self.fleet_manager, self._tracking_settings_for,
+            self.waypoint_executor.locked, self,
+        )
+        self.fleet_mission_bridge = FleetMissionBridge(
+            self.waypoint_executor, self.tracking_executor, self
+        )
         self.map_page.channel.registerObject("fleetMissionBridge", self.fleet_mission_bridge)
         self.waypoint_executor.changed.connect(self.task_ledger_page.notify_changed)
-        self.bridge.route_edit_locked = self.waypoint_executor.locked
+        self.tracking_executor.changed.connect(self.task_ledger_page.notify_changed)
+        self.bridge.route_edit_locked = lambda: (
+            self.waypoint_executor.locked() or self.tracking_executor.locked()
+        )
         for vehicle in self.fleet_manager.vehicle_ids():
             panel = self.fleet_page.panel_for(vehicle)
             panel.waypoint_group_altitude.valueChanged.connect(self.fleet_mission_bridge.refresh)
             panel.waypoint_group_speed.valueChanged.connect(self.fleet_mission_bridge.refresh)
             panel.waypoint_group_end_action.currentIndexChanged.connect(self.fleet_mission_bridge.refresh)
+            for control in (panel.spiral_group_altitude, panel.spiral_group_speed, panel.spiral_group_gain):
+                control.valueChanged.connect(self.fleet_mission_bridge.refresh)
+            panel.spiral_group_end_action.currentIndexChanged.connect(self.fleet_mission_bridge.refresh)
 
         self.uav_page = self.fleet_page.panel_for("uav-1")
         self.uav_page.drone_client.set_flight_logger(self.flight_logger)
@@ -273,6 +287,11 @@ class GPSMap(QWidget):
             panel.waypoint_group_end_action.currentData(),
         )
 
+    def _tracking_settings_for(self, vehicle):
+        panel = self.fleet_page.panel_for(vehicle)
+        return (panel.spiral_group_altitude.value(), panel.spiral_group_speed.value(),
+                panel.spiral_group_gain.value(), panel.spiral_group_end_action.currentData())
+
     def _stage_ledger_plan(self, partition_json):
         try:
             self.mission_coordinator.stage_partition(json.loads(partition_json))
@@ -286,6 +305,7 @@ class GPSMap(QWidget):
         if self.mission_coordinator.update_vehicle(snapshot):
             self.task_ledger_page.notify_changed()
         self.waypoint_executor.update_vehicle(vehicle_id)
+        self.tracking_executor.update_vehicle(vehicle_id)
         self.fleet_mission_bridge.refresh()
 
     def _update_connection_header(self, snapshots):

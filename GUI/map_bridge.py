@@ -69,6 +69,7 @@ class MapBridge(QObject):
     live_uav_telemetry_changed = pyqtSignal(str)
     live_fleet_telemetry_changed = pyqtSignal(str)
     route_partition_ready = pyqtSignal(str)
+    trajectory_algorithm_changed = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -81,6 +82,11 @@ class MapBridge(QObject):
         self._fleet_display_timer.timeout.connect(self._publish_live_fleet_preview)
         self._route_partition = None
         self.route_edit_locked = lambda: False
+
+    @pyqtSlot(str)
+    def select_trajectory_algorithm(self, algorithm):
+        if algorithm in {"waypoints", "polygonal_spiral", "archimedean_spiral"}:
+            self.trajectory_algorithm_changed.emit(algorithm)
 
     def set_mission_route(self, waypoints):
         """Tampilkan route Mission tanpa menulis atau mengubah data sumber."""

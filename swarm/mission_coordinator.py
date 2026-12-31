@@ -8,6 +8,8 @@ import math
 from threading import RLock
 from uuid import uuid4
 
+from drone.flight_modes import TRACKING_GROUND_MODES, TRACKING_HOLD_MODES
+from drone.vehicle_state import tracking_px4_issue
 from .route_partition import waypoint_readiness_issues
 
 
@@ -19,6 +21,25 @@ def waypoint_ground_issue(state):
     if mode in {"OFFBOARD", "TERMINATION"}:
         return f"PX4 đang ở chế độ {mode}, chưa thể nạp hoặc bắt đầu Mission mới."
     return ""
+
+
+def tracking_start_issue(state):
+    if state.get("source_type") != "PX4_SITL":
+        return "Xác nhận PX4 SITL trên trang Đội UAV."
+    mode = state.get("flight_mode")
+    armed, in_air = state.get("armed"), state.get("in_air")
+    if armed is False and in_air is False:
+        issue = waypoint_ground_issue(state)
+        if issue:
+            return issue
+        if mode not in TRACKING_GROUND_MODES:
+            return f"PX4 chưa ở chế độ phù hợp để chuẩn bị cất cánh ({mode or 'chưa rõ'})."
+    elif armed is True and in_air is True:
+        if mode not in TRACKING_HOLD_MODES:
+            return f"Chờ UAV giữ vị trí trước khi mở Offboard (mode: {mode or 'chưa rõ'})."
+    else:
+        return "Cần UAV Disarmed ở mặt đất hoặc đang bay và giữ vị trí."
+    return tracking_px4_issue(state, state.get("px4_preflight_ok"))
 
 
 class TaskStatus(str, Enum):
@@ -245,12 +266,10 @@ class MissionCoordinator:
                 state = self._fleet[task.assigned_vehicle_id]
                 if plan.method == "waypoints":
                     issue = waypoint_ground_issue(state)
-                    if issue:
-                        raise ValueError(f"{task.route['label']} · {issue}")
-                elif state.get("flight_mode") in {
-                    "MISSION", "OFFBOARD", "RETURN_TO_LAUNCH", "RTL", "AUTO_RTL",
-                }:
-                    raise ValueError(f"UAV đang thực hiện lệnh bay: {task.assigned_vehicle_id}")
+                else:
+                    issue = tracking_start_issue(state)
+                if issue:
+                    raise ValueError(f"{task.route['label']} · {issue}")
             run = MissionRun(
                 uuid4().hex, plan.mission_id, plan.version,
                 {task.task_id: task.assigned_vehicle_id for task in plan.tasks.values()},

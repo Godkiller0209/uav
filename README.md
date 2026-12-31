@@ -437,10 +437,11 @@ decomposition). Unit tests offline không thay thế kiểm tra SITL.
 ## Roadmap tiếp theo
 
 Giai đoạn hiện tại là phát triển hệ thống UAV bầy đàn theo các mốc M0–M9.
-M0–M5 đã được người dùng nghiệm thu. Trang **Phân nhiệm vụ** cho xem và ghi
-phân công sau Generate. Tab **Bản đồ → Mission** cho Upload, bắt đầu và
-theo dõi Waypoint Mission của từng UAV. Mốc tiếp theo là M6, bám quỹ đạo
-liên tục nhiều UAV. Xem [báo cáo M5](docs/swarm/PHASE_05_REPORT.md) và
+M0–M6 đã được người dùng nghiệm thu. Tab **Bản đồ → Mission** hỗ trợ chạy
+Waypoints và bám quỹ đạo liên tục theo nhóm. Khối **Mission** bên dưới
+**Điều khiển thủ công** ở trang **Đội UAV** cho chỉnh thông số từng chiếc,
+gồm hành động khi hoàn tất. Mốc tiếp theo là M7, mô hình lỗi và phân công
+lại offline. Xem [báo cáo M6](docs/swarm/PHASE_06_REPORT.md) và
 [roadmap](docs/swarm/multi_uav_roadmap.md).
 
 Không khẳng định GUI, PX4 hoặc điều khiển bay đã được kiểm chứng chỉ từ việc

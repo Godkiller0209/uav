@@ -131,19 +131,15 @@ class UavPage(QWidget):
         root.addWidget(self.readiness_label)
 
         tabs = QTabWidget()
+        self.mission_setup = self._create_assignment_setup_group()
         tabs.addTab(self._scroll_panel(
             self._create_telemetry_group(), self._create_manual_controls_group(),
+            self.mission_setup,
         ), "Giám sát và điều khiển")
-        mission_setup = self._create_assignment_setup_group()
         if self._single_uav_mission:
-            mission_tabs = QTabWidget()
-            mission_tabs.addTab(self._scroll_panel(mission_setup), "Nhóm được giao")
-            mission_tabs.addTab(
+            tabs.addTab(
                 self._scroll_panel(self._create_mission_group()), "Mission đơn UAV 1"
             )
-            tabs.addTab(mission_tabs, "Mission")
-        else:
-            tabs.addTab(self._scroll_panel(mission_setup), "Mission")
         tabs.addTab(self._scroll_panel(self._create_log_group()), "Nhật ký")
         root.addWidget(tabs, 1)
 
@@ -161,7 +157,7 @@ class UavPage(QWidget):
         return scroll
 
     def _create_assignment_setup_group(self):
-        group = QGroupBox("Cấu hình nhóm nhiệm vụ")
+        group = QGroupBox("Mission · Cấu hình nhóm nhiệm vụ")
         layout = QFormLayout(group)
         self.assignment_summary = QLabel("Chưa có nhóm được giao. Tạo tuyến ở trang Bản đồ.")
         self.assignment_summary.setTextFormat(Qt.PlainText)
@@ -171,6 +167,8 @@ class UavPage(QWidget):
         self.assignment_method = QComboBox()
         self.assignment_method.addItem("Waypoints", "waypoints")
         self.assignment_method.addItem("Xoắn ốc đa giác offset", "polygonal_spiral")
+        self.assignment_method.addItem("Archimedean Spiral", "archimedean_spiral")
+        self.assignment_method.setEnabled(False)
         layout.addRow("Cấu hình cho", self.assignment_method)
         self.waypoint_group_settings = QWidget()
         waypoint_form = QFormLayout(self.waypoint_group_settings)
@@ -181,10 +179,7 @@ class UavPage(QWidget):
         self.waypoint_group_speed = self._make_spin_box(
             0.5, MAX_WAYPOINT_SPEED_M_S, DEFAULT_SPEED_M_S, 0.5
         )
-        self.waypoint_group_end_action = QComboBox()
-        self.waypoint_group_end_action.addItem("RTL về Home", "rtl")
-        self.waypoint_group_end_action.addItem("Hạ cánh tại điểm cuối", "land")
-        self.waypoint_group_end_action.addItem("Giữ vị trí tại điểm cuối", "hold")
+        self.waypoint_group_end_action = self._group_end_action_combo()
         waypoint_form.addRow("Độ cao nhiệm vụ AGL (m)", self.waypoint_group_altitude)
         waypoint_form.addRow("Tốc độ (m/s)", self.waypoint_group_speed)
         waypoint_form.addRow("Khi hoàn tất", self.waypoint_group_end_action)
@@ -198,28 +193,43 @@ class UavPage(QWidget):
             0.1, MAX_HORIZONTAL_SPEED_M_S, DEFAULT_SPEED_M_S, 0.1
         )
         self.spiral_group_gain = self._make_spin_box(0, 100, 0.3, 0.1)
+        self.spiral_group_end_action = self._group_end_action_combo()
         spiral_form.addRow("Độ cao nhiệm vụ AGL (m)", self.spiral_group_altitude)
         spiral_form.addRow("Vận tốc tham chiếu V_ref (m/s)", self.spiral_group_speed)
         spiral_form.addRow("Hệ số k_e (m⁻¹)", self.spiral_group_gain)
+        spiral_form.addRow("Khi hoàn tất", self.spiral_group_end_action)
         layout.addRow(self.spiral_group_settings)
         self.assignment_method.currentIndexChanged.connect(self._show_assignment_settings)
         self._show_assignment_settings()
 
-        note = QLabel("Cấu hình nháp lưu trong phiên này. Các nhóm hiện ở chế độ xem trước.")
+        note = QLabel("Cấu hình áp dụng cho lượt tiếp theo. Bắt đầu nhiệm vụ ở trang Bản đồ.")
         note.setWordWrap(True)
         layout.addRow(note)
         return group
 
+    @staticmethod
+    def _group_end_action_combo():
+        combo = QComboBox()
+        combo.addItem("RTL về Home", "rtl")
+        combo.addItem("Hạ cánh tại điểm cuối", "land")
+        combo.addItem("Giữ vị trí tại điểm cuối", "hold")
+        return combo
+
     def _show_assignment_settings(self):
-        waypoints = self.assignment_method.currentData() == "waypoints"
-        self.waypoint_group_settings.setVisible(waypoints)
-        self.spiral_group_settings.setVisible(not waypoints)
+        algorithm = self.assignment_method.currentData()
+        self.waypoint_group_settings.setVisible(algorithm == "waypoints")
+        self.spiral_group_settings.setVisible(algorithm == "polygonal_spiral")
+
+    def set_assignment_algorithm(self, algorithm):
+        index = self.assignment_method.findData(algorithm)
+        if index >= 0:
+            self.assignment_method.setCurrentIndex(index)
 
     def show_assignment(self, partition, group):
         algorithm = partition.get("algorithm")
-        if algorithm:
-            self.assignment_method.setCurrentIndex(self.assignment_method.findData(algorithm))
-        self.assignment_method.setEnabled(not bool(group))
+        if self.assignment_method.currentData() == "archimedean_spiral":
+            self.assignment_summary.setText("Archimedean Spiral hiện chỉ hỗ trợ xem trước trên Bản đồ.")
+            return
         if not group:
             message = partition.get("assignment_error")
             if not message:
