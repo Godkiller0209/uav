@@ -8,7 +8,7 @@ from PyQt5.QtCore import QObject, Qt, pyqtSignal
 
 from drone.offboard_service import MAX_HORIZONTAL_SPEED_M_S
 from trajectory_planning.tracking_route import tracking_route_segments
-from .mission_coordinator import EventKind, ExecutorEvent, TaskStatus, tracking_start_issue
+from .mission_coordinator import EventKind, ExecutorEvent, TaskStatus, airborne_replan_issue, tracking_start_issue
 
 
 @dataclass
@@ -20,6 +20,7 @@ class TrackingJob:
     message: str = "Đang kiểm tra tuyến và khởi tạo Offboard."
     sequence: int = 0
     progress: float = 0.0
+    checkpoint: tuple[int, float] = (0, 0.0)
     sample: dict = field(default_factory=dict)
     landed: bool = False
 
@@ -68,8 +69,8 @@ class TrackingExecutor(QObject):
             job.landed = True
         return job.landed
 
-    def check_start(self, area, version, _footprint):
-        if self.locked() or self.waypoint_locked():
+    def check_start(self, area, version, _footprint, *, recovery=False):
+        if (self.locked() and not recovery) or self.waypoint_locked():
             raise ValueError("Đội còn lượt đang hoạt động hoặc chưa xác nhận hạ cánh.")
         current = self.coordinator.snapshot()
         plan = current["plan"]
@@ -78,12 +79,16 @@ class TrackingExecutor(QObject):
             raise ValueError("Hãy Generate tuyến Xoắn ốc đa giác cho khu vực đang chọn.")
         if current["issues"]:
             raise ValueError("\n".join(current["issues"]))
+        if plan.recovery != recovery:
+            raise ValueError("Kế hoạch tái phân công cần đi qua quy trình Hold của đội.")
         if any(task.run_id or task.status not in {TaskStatus.PENDING, TaskStatus.ASSIGNED}
                for task in plan.tasks.values()):
             raise ValueError("Kế hoạch đã chạy. Hãy Generate phiên bản mới.")
         for task in plan.tasks.values():
             vehicle = task.proposed_vehicle_id
-            issue = tracking_start_issue(self.fleet.snapshot_for(vehicle))
+            issue = (airborne_replan_issue if recovery else tracking_start_issue)(
+                self.fleet.snapshot_for(vehicle)
+            )
             if issue:
                 raise ValueError(f"{task.route['label']} · {issue}")
             altitude, speed, gain, end_action = self.settings_for(vehicle)
@@ -95,8 +100,7 @@ class TrackingExecutor(QObject):
                 raise ValueError(f"{task.route['label']} · Hành động khi hoàn tất không hợp lệ.")
         return plan
 
-    def start(self, area, version, footprint):
-        plan = self.check_start(area, version, footprint)
+    def _prepare_jobs(self, plan, action):
         commands = {}
         jobs = {}
         for task in plan.tasks.values():
@@ -109,7 +113,23 @@ class TrackingExecutor(QObject):
             except (KeyError, TypeError, ValueError) as error:
                 raise ValueError(f"{task.route['label']} · Hình học nhóm không hợp lệ: {error}") from error
             commands[vehicle] = (payload, (speed, gain, altitude, end_action))
-            jobs[vehicle] = TrackingJob(task.task_id, (altitude, speed, gain, end_action))
+            jobs[vehicle] = TrackingJob(task.task_id, (altitude, speed, gain, end_action), pending=action)
+        return commands, jobs
+
+    def prepare_recovery(self, area, version, footprint):
+        plan = self.check_start(area, version, footprint, recovery=True)
+        commands, jobs = self._prepare_jobs(plan, "prepare_recovery")
+        self.plan, self.run, self.jobs = plan, None, jobs
+        self.changed.emit()
+        for vehicle, (payload, settings) in commands.items():
+            self.fleet.client_for(vehicle).request_group_tracking(
+                plan.version, "prepare_recovery", payload, settings,
+            )
+
+    def start(self, area, version, footprint, *, recovery=False):
+        plan = self.check_start(area, version, footprint, recovery=recovery)
+        action = "start_recovery" if recovery else "start"
+        commands, jobs = self._prepare_jobs(plan, action)
         if all(task.status is TaskStatus.PENDING for task in plan.tasks.values()):
             self.coordinator.assign_current_plan()
         self.run = self.coordinator.begin_run()
@@ -117,7 +137,7 @@ class TrackingExecutor(QObject):
         self.jobs = jobs
         self.changed.emit()
         for vehicle, (payload, settings) in commands.items():
-            self.fleet.client_for(vehicle).request_group_tracking(self.run.run_id, "start", payload, settings)
+            self.fleet.client_for(vehicle).request_group_tracking(self.run.run_id, action, payload, settings)
         return "Đã gửi yêu cầu bám quỹ đạo cho từng UAV."
 
     def control(self, vehicle, action):
@@ -141,10 +161,12 @@ class TrackingExecutor(QObject):
         self.fleet.client_for(vehicle).request_group_tracking(self.run.run_id, action)
         return "Đang chờ xác nhận của PX4."
 
-    def _report(self, vehicle, job, kind, evidence="", progress=None):
+    def _report(self, vehicle, job, kind, evidence="", progress=None, checkpoint=None):
         job.sequence += 1
         return self.coordinator.report(ExecutorEvent(
             self.run.run_id, job.task_id, vehicle, job.sequence, kind, progress, evidence,
+            restart_index=checkpoint[0] if checkpoint else None,
+            confirmed_segment_fraction=checkpoint[1] if checkpoint else None,
         ))
 
     def update_vehicle(self, vehicle):
@@ -161,14 +183,23 @@ class TrackingExecutor(QObject):
 
     def _result(self, vehicle, token, action, ok, message):
         job = self.jobs.get(vehicle)
-        if not self.run or token != self.run.run_id or not job or job.pending != action:
+        expected = (self.plan.version if self.plan and action == "prepare_recovery"
+                    else self.run.run_id if self.run else None)
+        if token != expected or not job or job.pending != action:
             return
         job.pending = ""
-        if action == "close_unknown" and ok and job.phase == "UNKNOWN":
+        if action == "prepare_recovery":
+            job.phase = "PREPARED" if ok and self._observed(self.fleet.snapshot_for(vehicle)) else "PREPARE_ERROR"
+            job.message = message
+        elif action == "close_unknown" and ok and job.phase == "UNKNOWN":
             self._report(vehicle, job, EventKind.INTERRUPTED, message)
             job.phase = "INTERRUPTED"
             job.message = message
-        elif action == "start" and job.phase == "STARTING":
+        elif action == "recovery_hold" and ok and job.phase in {"RUNNING", "PAUSED", "UNKNOWN"}:
+            self._report(vehicle, job, EventKind.INTERRUPTED, message)
+            job.phase = "HELD_FOR_REPLAN"
+            job.message = message
+        elif action in {"start", "start_recovery"} and job.phase == "STARTING":
             if ok:
                 message = "PX4 chưa cung cấp mẫu xác nhận Offboard."
             self._report(vehicle, job, EventKind.UNKNOWN, message)
@@ -190,9 +221,16 @@ class TrackingExecutor(QObject):
             progress = sample.get("route_progress")
             if isinstance(progress, (int, float)) and math.isfinite(progress):
                 progress = min(1.0, max(job.progress, progress))
-                if progress > job.progress:
-                    self._report(vehicle, job, EventKind.PROGRESS, progress=progress)
+                checkpoint = job.checkpoint
+                segment = sample.get("route_segment_index")
+                if type(segment) is int and segment > 0:
+                    fraction = sample.get("confirmed_segment_fraction") or 0.0
+                    checkpoint = max(checkpoint, (segment - 1, fraction))
+                if progress > job.progress or checkpoint > job.checkpoint:
+                    self._report(vehicle, job, EventKind.PROGRESS, progress=progress,
+                                 checkpoint=checkpoint if checkpoint > job.checkpoint else None)
                     job.progress = progress
+                    job.checkpoint = checkpoint
             job.sample = sample
         elif state == "PAUSED" and job.phase == "RUNNING":
             job.phase = "PAUSED"
@@ -257,5 +295,6 @@ class TrackingExecutor(QObject):
         return {
             "rows": rows, "version": plan.version, "area": plan.area_id,
             "name": plan.area_name, "method": plan.method, "locked": locked,
+            "recovery": plan.recovery,
             "can_start": can_start, "can_upload": False, "issues": issues,
         }

@@ -55,7 +55,7 @@ let missionActionFeedback = null;
 const REFERENCE_TRAJECTORY_COLOR = '#F59E0B';
 const UNASSIGNED_ROUTE_COLOR = '#DC2626';
 const ACTUAL_UAV_TRACK_COLORS = {
-    'uav-1': '#047857',
+    'uav-1': '#1E40AF',
     'uav-2': '#C2410C',
     'uav-3': '#6D28D9'
 };
@@ -71,6 +71,8 @@ const routeLayer = L.layerGroup().addTo(map);
 const spiralLayer = L.layerGroup().addTo(map);
 const polygonalSpiralLayer = L.layerGroup().addTo(map);
 const waypointLayer = L.layerGroup().addTo(map);
+const fleetWaypointMarkers = new Map();
+let displayedWaypointVersion = null;
 const assignedRouteLayer = L.layerGroup().addTo(map);
 const missionRouteLayer = L.layerGroup().addTo(map);
 const missionWaypointLayer = L.layerGroup().addTo(map);
@@ -169,7 +171,8 @@ function loadMissionRoutePreview() {
     }
     const requestedAreaId = selectedAreaId;
     missionBridge.load_route_for_area(requestedAreaId, routeJson => {
-        if (requestedAreaId !== selectedAreaId) return;
+        if (requestedAreaId !== selectedAreaId
+                || document.getElementById('trajectory-algorithm').value === 'waypoints') return;
         let route;
         try {
             route = JSON.parse(routeJson);
@@ -435,14 +438,23 @@ function updateMissionRouteMode() {
 
 function renderFleetMission(state) {
     fleetMissionState = state || {};
+    updateWaypointSurveyStyles();
     const method = document.getElementById('trajectory-algorithm').value;
     const continuous = method === 'polygonal_spiral';
     const version = continuous ? displayedPolygonalSpiral?.route_version
         : savedWaypointRoutePreview?.route_version;
     const sameRoute = state && state.area === selectedAreaId
-        && state.method === method && state.version === version
-        && (continuous || Math.abs(Number(document.getElementById('spacing').value) - state.footprint) <= 1e-6);
+        && state.method === method && (state.recovery || state.version === version)
+        && (state.recovery || continuous || Math.abs(Number(document.getElementById('spacing').value) - state.footprint) <= 1e-6);
     const rows = state?.rows || [];
+    if (!state.recovery && routePartitionData?.recovery && routePartitionData.algorithm === method
+            && !isCurrentWaypointRecovery(routePartitionData)
+            && !isCurrentSpiralRecovery(routePartitionData)
+            && routePartitionData.area_id === selectedAreaId && !state.locked) {
+        assignedRouteLayer.clearLayers();
+        clearAssignmentLegend();
+        routePartitionData = null;
+    }
     const showRows = (sameRoute || state?.locked) && state?.method === method;
     document.getElementById('fleet-mission-title').textContent = continuous
         ? 'Bám quỹ đạo Polygonal Spiral · Đội UAV' : 'Waypoint Mission · Đội UAV';
@@ -453,6 +465,9 @@ function renderFleetMission(state) {
     document.getElementById('fleet-upload').hidden = continuous;
     document.getElementById('fleet-upload').disabled = !(sameRoute && state.can_upload);
     document.getElementById('fleet-start').disabled = !(sameRoute && state.can_start);
+    const recoveryMessage = document.getElementById('fleet-recovery-message');
+    recoveryMessage.textContent = state.recovery_status?.message || '';
+    recoveryMessage.hidden = !recoveryMessage.textContent;
     document.getElementById('open-fleet-mission').hidden = !sameRoute;
     document.getElementById('mission-route-nctef').hidden = !continuous || !!state?.locked;
     const host = document.getElementById('fleet-mission-rows');
@@ -478,6 +493,7 @@ function renderFleetMission(state) {
         UPLOADED: 'Đã upload', UPLOAD_ERROR: 'Upload thất bại', STARTING: 'Đang bắt đầu',
         RUNNING: 'Đang thực hiện', PAUSED: 'Tạm dừng', STOPPED: 'Đã dừng',
         INTERRUPTED: 'Gián đoạn', COMPLETED: 'Hoàn thành tuyến', UNKNOWN: 'Chưa rõ',
+        HELD_FOR_REPLAN: 'Đang giữ vị trí', PREPARED: 'Tuyến mới hợp lệ', PREPARE_ERROR: 'Lỗi chuẩn bị',
     };
     for (const row of rows) {
         const card = document.createElement('article');
@@ -517,9 +533,11 @@ function renderFleetMission(state) {
                 fleetTrackingProgressCards.set(row.vehicle, {progress, count});
                 updateFleetTrackingProgress(row);
             } else {
-                progress.max = row.total;
-                progress.value = row.current;
-                count.textContent = `${row.current}/${row.total} waypoint`;
+                progress.max = state.recovery ? 1 : row.total;
+                progress.value = state.recovery ? row.progress ?? 0 : row.current;
+                count.textContent = state.recovery
+                    ? `${(100 * (row.progress ?? 0)).toFixed(1)}% tuyến tái phân công · ${row.current}/${row.total} waypoint`
+                    : `${row.current}/${row.total} waypoint`;
                 progress.setAttribute('aria-label', count.textContent);
             }
             card.append(progress, count);
@@ -578,7 +596,7 @@ function renderFleetMission(state) {
 function updateFleetTrackingProgress(row) {
     const card = fleetTrackingProgressCards.get(row.vehicle);
     if (!card) return;
-    const segment = row.segment_type === 'approach' ? 'Tiếp cận tuyến'
+    const segment = ['approach', 'recovery_transit'].includes(row.segment_type) ? 'Tiếp cận tuyến'
         : row.segment ? `Đoạn ${row.segment}/${row.total}` : `${row.total} đoạn`;
     const error = Number.isFinite(row.cross_track_m)
         ? ` · Lệch ngang ${row.cross_track_m.toFixed(2)} m` : '';
@@ -660,6 +678,8 @@ function showMessage(message) {
 function clearDisplayedRoute() {
     routeLayer.clearLayers();
     waypointLayer.clearLayers();
+    fleetWaypointMarkers.clear();
+    displayedWaypointVersion = null;
     spiralLayer.clearLayers();
     polygonalSpiralLayer.clearLayers();
     assignedRouteLayer.clearLayers();
@@ -670,17 +690,35 @@ function clearDisplayedRoute() {
     routeStartSource = null;
 }
 
+function isCurrentWaypointRecovery(partition, route = savedWaypointRoutePreview) {
+    return partition?.recovery === true && partition.algorithm === 'waypoints'
+        && document.getElementById('trajectory-algorithm').value === 'waypoints'
+        && partition.area_id === selectedAreaId
+        && partition.original_route_version === route?.route_version;
+}
+
+function isCurrentSpiralRecovery(partition, trajectory = displayedPolygonalSpiral) {
+    return partition?.recovery === true && partition.algorithm === 'polygonal_spiral'
+        && document.getElementById('trajectory-algorithm').value === 'polygonal_spiral'
+        && partition.area_id === selectedAreaId
+        && partition.original_route_version === trajectory?.route_version;
+}
+
 function renderRoutePartition(partition) {
     const isWaypoints = partition?.algorithm === 'waypoints';
     const isPolygonalSpiral = partition?.algorithm === 'polygonal_spiral';
-    if (isWaypoints && (
+    if (partition?.recovery && (partition.area_id !== selectedAreaId
+            || document.getElementById('trajectory-algorithm').value !== partition.algorithm)) return;
+    if (isWaypoints && partition.recovery && !isCurrentWaypointRecovery(partition)) return;
+    if (isPolygonalSpiral && partition.recovery && !isCurrentSpiralRecovery(partition)) return;
+    if (isWaypoints && !partition.recovery && (
         document.getElementById('trajectory-algorithm').value !== 'waypoints'
         || !waypointPreviewMatchesCurrentSettings(savedWaypointRoutePreview)
         || partition.route_version !== savedWaypointRoutePreview.route_version
     )) {
         return;
     }
-    if (isPolygonalSpiral && (
+    if (isPolygonalSpiral && !partition.recovery && (
         document.getElementById('trajectory-algorithm').value !== 'polygonal_spiral'
         || !displayedPolygonalSpiral
         || partition.area_id !== displayedPolygonalSpiral.area_id
@@ -697,7 +735,8 @@ function renderRoutePartition(partition) {
     }
 
     const visibleParts = routePartitionData.partitions.filter(partitionPart =>
-        Array.isArray(partitionPart.points) && partitionPart.points.length >= 2
+        Array.isArray(partitionPart.points)
+        && partitionPart.points.length >= (isWaypoints && partition.recovery ? 1 : 2)
     );
     const hasAssignments = !partition.assignment_error
         && visibleParts.length > 0
@@ -705,8 +744,15 @@ function renderRoutePartition(partition) {
     if (isWaypoints) {
         routeLayer.clearLayers();
         missionRouteLayer.clearLayers();
+        if (partition.recovery) {
+            missionWaypointLayer.clearLayers();
+            missionPreviewLayer.clearLayers();
+            spiralLayer.clearLayers();
+            polygonalSpiralLayer.clearLayers();
+            showFleetWaypointMarkers(savedWaypointRoutePreview);
+        }
         if (!hasAssignments) {
-            renderUnassignedWaypointLine(savedWaypointRoutePreview.waypoints);
+            if (!partition.recovery) renderUnassignedWaypointLine(savedWaypointRoutePreview.waypoints);
             return;
         }
     }
@@ -721,9 +767,17 @@ function renderRoutePartition(partition) {
     visibleParts.forEach((part, index) => {
         const color = /^#[0-9a-f]{6}$/i.test(String(part.marker_color || ''))
             ? part.marker_color : '#64748B';
-        const previewPoints = [part.approach_start, ...part.points];
-        const points = previewPoints.map(point => [Number(point.lat), Number(point.lon)]);
-        L.polyline(points, {
+        const sections = part.search_sections || [[part.approach_start, ...part.points]];
+        const lines = sections.map(section => section.map(point => [Number(point.lat), Number(point.lon)]));
+        if (part.search_sections) {
+            let start = [part.approach_start.lat, part.approach_start.lon];
+            for (const line of lines) {
+                L.polyline([start, line[0]], {color, opacity: 0.4, weight: 2, dashArray: '2, 8'})
+                    .bindTooltip('Chặng tiếp cận').addTo(assignedRouteLayer);
+                start = line[line.length - 1];
+            }
+        }
+        L.polyline(lines, {
             color,
             weight: 2.8,
             opacity: 0.665,
@@ -732,17 +786,20 @@ function renderRoutePartition(partition) {
             lineJoin: 'round'
         }).bindTooltip(
             `${part.label} · phần ${index + 1}/${visibleParts.length}`
-            + `<br>${Number(part.path_length_m).toFixed(1)} m`
+            + `<br>${partition.recovery ? 'Tuyến mới ' : ''}`
+            + `${Number(part.flight_length_m ?? part.path_length_m).toFixed(1)} m`
             + (routePartitionData.algorithm === 'waypoints'
                 ? `<br>${String(part.start_waypoint_id)} → `
                     + `${String(part.end_waypoint_id)}`
                     + `<br>Tiếp cận ${Number(part.approach_distance_m).toFixed(1)} m`
-                : `<br>Đoạn thẳng ${Number(part.straight_length_m).toFixed(1)} m`
+                : (partition.recovery
+                    ? `<br>Tìm kiếm ${Number(part.path_length_m).toFixed(1)} m`
+                        + ` · Nối ${Number(part.transit_length_m).toFixed(1)} m`
+                    : `<br>Đoạn thẳng ${Number(part.straight_length_m).toFixed(1)} m`)
                     + `<br>Tiếp cận ${Number(part.approach_distance_m).toFixed(1)} m`)
         ).addTo(assignedRouteLayer);
         addAssignmentLegendItem(`Tuyến ${part.label}`, color, true);
     });
-
 }
 
 function clearAssignmentLegend() {
@@ -927,6 +984,7 @@ function renderWaypointRoutePreview(route = savedWaypointRoutePreview) {
         return;
     }
     const previousPartition = routePartitionData;
+    if (isCurrentWaypointRecovery(previousPartition, route)) return;
     clearWaypointRoutePreviewLayers();
     renderFleetMission(fleetMissionState);
     if (!route || waypointPreviewAreaId(route) !== String(selectedAreaId || '')) {
@@ -954,22 +1012,48 @@ function renderWaypointRoutePreview(route = savedWaypointRoutePreview) {
     } else {
         renderUnassignedWaypointLine(waypoints);
     }
-    waypoints.forEach((point, index) => {
-        const firstWaypointClass = index === 0 ? ' waypoint-first' : '';
-        const icon = L.divIcon({
-            className: `waypoint-icon${firstWaypointClass}`,
-            html: `<span>${index + 1}</span>`,
-            iconSize: [28, 28],
-            iconAnchor: [14, 14]
-        });
-        L.marker([Number(point.lat), Number(point.lon)], { icon })
-            .bindTooltip(`Waypoint ${index + 1}`)
-            .addTo(waypointLayer);
-    });
+    showFleetWaypointMarkers(route);
     showMessage(
         `${waypoints.length} Waypoints · footprint camera `
         + `${waypointPreviewFootprint(route).toFixed(1)} m.`
     );
+}
+
+function fleetWaypointIcon(number, surveyed) {
+    return L.divIcon({
+        className: `waypoint-icon fleet-waypoint${surveyed ? ' waypoint-surveyed' : ''}`,
+        html: `<span>${number}</span>`,
+        iconSize: [28, 28],
+        iconAnchor: [14, 14]
+    });
+}
+
+function showFleetWaypointMarkers(route) {
+    if (displayedWaypointVersion !== route.route_version || !fleetWaypointMarkers.size) {
+        waypointLayer.clearLayers();
+        fleetWaypointMarkers.clear();
+        displayedWaypointVersion = route.route_version;
+        route.waypoints.forEach((point, index) => {
+            const number = index + 1;
+            const marker = L.marker([Number(point.lat), Number(point.lon)], {
+                icon: fleetWaypointIcon(number, false)
+            }).bindTooltip(`Waypoint ${number} · Chưa khảo sát`).addTo(waypointLayer);
+            fleetWaypointMarkers.set(number, {marker, surveyed: false});
+        });
+    }
+    updateWaypointSurveyStyles();
+}
+
+function updateWaypointSurveyStyles() {
+    if (!fleetWaypointMarkers.size
+            || fleetMissionState.original_route_version !== displayedWaypointVersion) return;
+    for (const number of fleetMissionState.surveyed_waypoints || []) {
+        const entry = fleetWaypointMarkers.get(number);
+        if (!entry || entry.surveyed) continue;
+        entry.surveyed = true;
+        entry.marker.setIcon(fleetWaypointIcon(number, true));
+        entry.marker.setTooltipContent(`Waypoint ${number} · Đã khảo sát`);
+    }
 }
 
 function loadSavedWaypointRoutePreview(areaId = selectedAreaId) {
@@ -1001,7 +1085,16 @@ function loadSavedWaypointRoutePreview(areaId = selectedAreaId) {
             return;
         }
         savedWaypointRoutePreview = route;
-        renderWaypointRoutePreview(route);
+        mapBridge.latest_route_partition(partitionJson => {
+            if (requestId !== waypointRoutePreviewRequestId) return;
+            if (isCurrentWaypointRecovery(routePartitionData)) return;
+            const partition = JSON.parse(partitionJson);
+            if (isCurrentWaypointRecovery(partition)) {
+                renderRoutePartition(partition);
+            } else {
+                renderWaypointRoutePreview(route);
+            }
+        });
     });
 }
 
@@ -1078,6 +1171,10 @@ function renderArchimedeanTrajectory(trajectory) {
 }
 
 function renderPolygonalSpiral(trajectory) {
+    if (isCurrentSpiralRecovery(routePartitionData, trajectory)) {
+        displayedPolygonalSpiral = trajectory;
+        return;
+    }
     const keepWaypointMissionPreview =
         document.getElementById('trajectory-algorithm').value === 'waypoints';
     if (!keepWaypointMissionPreview) {
@@ -1092,6 +1189,14 @@ function renderPolygonalSpiral(trajectory) {
     routePartitionData = null;
     clearAssignmentLegend();
     renderUnassignedPolygonalSpiral(trajectory);
+    renderFleetMission(fleetMissionState);
+    if (mapBridge && !keepWaypointMissionPreview) {
+        mapBridge.latest_route_partition(partitionJson => {
+            if (displayedPolygonalSpiral !== trajectory || isCurrentSpiralRecovery(routePartitionData)) return;
+            const partition = JSON.parse(partitionJson);
+            if (isCurrentSpiralRecovery(partition, trajectory)) renderRoutePartition(partition);
+        });
+    }
 
     const transitionCount = trajectory.segments.filter(
         segment => segment.type === 'transition'
@@ -1210,7 +1315,8 @@ function formatUavRelativeEquation(segment) {
 function renderMissionRoute(waypoints) {
     missionRouteLayer.clearLayers();
     missionWaypointLayer.clearLayers();
-    if (!Array.isArray(waypoints) || waypoints.length === 0) {
+    if (isCurrentWaypointRecovery(routePartitionData)
+            || !Array.isArray(waypoints) || waypoints.length === 0) {
         return;
     }
 

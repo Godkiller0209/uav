@@ -24,6 +24,7 @@ from swarm.waypoint_executor import WaypointExecutor
 from swarm.tracking_executor import TrackingExecutor
 from drone.fleet_manager import FleetManager
 from swarm.mission_coordinator import MissionCoordinator
+from swarm.recovery_coordinator import RecoveryCoordinator
 
 
 class GPSMap(QWidget):
@@ -78,11 +79,19 @@ class GPSMap(QWidget):
         self.fleet_mission_bridge = FleetMissionBridge(
             self.waypoint_executor, self.tracking_executor, self
         )
+        self.recovery = RecoveryCoordinator(
+            self.mission_coordinator, self.fleet_manager,
+            self.waypoint_executor, self.tracking_executor, self,
+        )
+        self.fleet_mission_bridge.recovery = self.recovery
+        self.recovery.changed.connect(self.fleet_mission_bridge.refresh)
+        self.recovery.partition_ready.connect(self.bridge.display_recovery_partition)
+        self.recovery.start()
         self.map_page.channel.registerObject("fleetMissionBridge", self.fleet_mission_bridge)
         self.waypoint_executor.changed.connect(self.task_ledger_page.notify_changed)
         self.tracking_executor.changed.connect(self.task_ledger_page.notify_changed)
         self.bridge.route_edit_locked = lambda: (
-            self.waypoint_executor.locked() or self.tracking_executor.locked()
+            self.recovery.busy() or self.waypoint_executor.locked() or self.tracking_executor.locked()
         )
         for vehicle in self.fleet_manager.vehicle_ids():
             panel = self.fleet_page.panel_for(vehicle)
@@ -298,6 +307,7 @@ class GPSMap(QWidget):
         except (KeyError, TypeError, ValueError) as error:
             self.task_ledger_page.show_plan_error(f"Không nhận được kế hoạch: {error}")
         else:
+            self.recovery.reset_for_generated_plan(json.loads(partition_json))
             self.task_ledger_page.show_plan_error()
             self.fleet_mission_bridge.refresh()
 
@@ -341,6 +351,7 @@ class GPSMap(QWidget):
             if answer != QMessageBox.Yes:
                 event.ignore()
                 return
+        self.recovery.shutdown()
         self.fleet_manager.shutdown()
         self.flight_logger.close()
         event.accept()

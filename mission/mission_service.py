@@ -150,7 +150,7 @@ def load_search_areas(path=SEARCH_AREAS_FILE):
     return document["areas"]
 
 
-def validate_mission(mission_definition, telemetry=None, search_areas=None):
+def validate_mission(mission_definition, telemetry=None, search_areas=None, *, airborne_replan=False):
     """Trả về (errors, warnings); kiểm tra trạng thái, GPS, Mission và tuyến."""
     errors = []
     warnings = []
@@ -216,7 +216,7 @@ def validate_mission(mission_definition, telemetry=None, search_areas=None):
         gps_fix = telemetry.get("gps_fix")
         if gps_fix in {None, "NO_GPS", "NO_FIX", "UNKNOWN"}:
             errors.append("Chưa có GPS fix hợp lệ từ PX4.")
-        if telemetry.get("in_air"):
+        if telemetry.get("in_air") and not airborne_replan:
             errors.append("Mission mới chỉ được kiểm tra/upload khi UAV ở mặt đất.")
 
         home = telemetry.get("home") or telemetry

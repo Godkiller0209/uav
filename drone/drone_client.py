@@ -313,9 +313,24 @@ class DroneClient(QThread):
     async def _group_tracking_command(self, token, action, route_json, settings):
         async def execute():
             owner = self._group_tracking_token
-            if action == "start":
+            if action == "prepare_recovery":
+                await self._check_recovery_hold()
+                await self._require_offboard_multicopter()
+                if (owner is not None or self._line_tracking_session is not None
+                        or self._line_tracking_task is not None or self._offboard_service is None
+                        or self._offboard_service.active or self._offboard_service.faulted
+                        or self._mission_running or self._mission_paused):
+                    raise RuntimeError("UAV chưa giải phóng phiên điều khiển cũ.")
+                self._build_tracking_route(json.loads(route_json), airborne_replan=True)
+                return "Đã kiểm tra tuyến mới trong hệ NED của UAV."
+            if action in {"start", "start_recovery"}:
                 try:
-                    return await self._start_route_tracking_impl(route_json, *settings, group_token=token)
+                    if action == "start_recovery":
+                        await self._check_recovery_hold()
+                    return await self._start_route_tracking_impl(
+                        route_json, *settings, group_token=token,
+                        airborne_replan=action == "start_recovery",
+                    )
                 except (Exception, asyncio.CancelledError) as error:
                     if self._group_tracking_token == token:
                         self._publish_line_tracking_state("FAILED", str(error) or "Phiên khởi động bị hủy.")
@@ -331,6 +346,17 @@ class DroneClient(QThread):
                 return "Đã đóng lượt gián đoạn."
             if owner != token:
                 raise RuntimeError("Lệnh không thuộc phiên bám trên UAV này.")
+            if action == "recovery_hold":
+                await self._check_recovery_hold_request({"OFFBOARD", "HOLD"})
+                offboard_was_active = self._offboard_service.active or self._offboard_service.faulted
+                await self._end_line_tracking(
+                    "Giữ vị trí để tái phân công.", "STOPPING", True, release_group=False,
+                )
+                if not offboard_was_active and self._latest.get("flight_mode") == "OFFBOARD":
+                    await self._action.hold()
+                result = await self._confirm_recovery_hold()
+                self._group_tracking_token = None
+                return result
             if action == "pause":
                 return await self._pause_line_tracking_impl()
             if action == "resume":
@@ -382,7 +408,7 @@ class DroneClient(QThread):
 
     async def _group_mission_command(self, token, action, definition, signature):
         async def request():
-            if action == "upload":
+            if action in {"upload", "upload_recovery"}:
                 if self._mission_running or self._mission_paused or self._group_mission_token:
                     raise RuntimeError("UAV còn Mission đang chạy hoặc tạm dừng.")
                 from mission.mission_service import mission_signature
@@ -392,16 +418,25 @@ class DroneClient(QThread):
                 self._uploaded_signature = None
                 self._group_uploaded_signature = None
                 await self._prepare_mission_plan(definition, signature)
-                result = await self._upload_mission_impl(definition, signature, group=True)
+                if action == "upload_recovery":
+                    result = await self._upload_mission_impl(
+                        definition, signature, group=True, airborne_replan=True,
+                    )
+                else:
+                    result = await self._upload_mission_impl(definition, signature, group=True)
                 self._group_uploaded_signature = signature
                 return result
-            if action == "start":
+            if action in {"start", "start_recovery"}:
                 if self._group_mission_token is not None:
                     raise RuntimeError("UAV đã có lượt chạy nhóm.")
                 if self._group_uploaded_signature != signature or self._uploaded_signature != signature:
                     raise RuntimeError("Mission nhóm cần được Upload lại.")
                 self._group_mission_token = token
                 self._group_mission_total = len(definition["waypoints"])
+                if action == "start_recovery":
+                    return await self._start_mission_impl(
+                        definition, signature, group=True, airborne_replan=True,
+                    )
                 return await self._start_mission_impl(definition, signature, group=True)
             if (self._group_mission_token != token and not (
                 action == "close_unknown" and self._group_mission_token is None
@@ -409,6 +444,16 @@ class DroneClient(QThread):
                 raise RuntimeError("Lệnh không thuộc lượt chạy trên UAV này.")
             if action == "pause":
                 return await self._pause_mission_impl()
+            if action == "recovery_hold":
+                await self._check_recovery_hold_request({"MISSION", "HOLD"})
+                if self._mission_running:
+                    await self._mission.pause_mission()
+                    self._mission_running = False
+                    self._mission_paused = True
+                result = await self._confirm_recovery_hold()
+                self._mission_paused = False
+                self._group_mission_token = None
+                return result
             if action == "resume":
                 return await self._resume_mission_impl()
             if action == "rth":
@@ -979,9 +1024,11 @@ class DroneClient(QThread):
     async def _monitor_mission_progress(self):
         while self._connected:
             if self._mission_running:
+                monitored_token = self._group_mission_token
                 try:
                     async for value in self._mission.subscribe_mission_progress():
-                        if not self._connected or not self._mission_running:
+                        if (not self._connected or not self._mission_running
+                                or monitored_token != self._group_mission_token):
                             break
                         current = int(value.current)
                         total = int(value.total)
@@ -1355,6 +1402,37 @@ class DroneClient(QThread):
     async def _hold(self):
         await self._run_operation("Hold", self._hold_impl)
 
+    async def _check_recovery_hold(self):
+        await self._check_group_tracking_health()
+        if (self._latest.get("flight_mode") != "HOLD" or self._latest.get("armed") is not True
+                or self._latest.get("in_air") is not True):
+            raise RuntimeError("Cần PX4 xác nhận Hold khi đang bay để đổi tuyến.")
+
+    async def _check_recovery_hold_request(self, modes):
+        await self._require_live_telemetry()
+        if (self._latest.get("flight_mode") not in modes or self._latest.get("armed") is not True
+                or self._latest.get("in_air") is not True):
+            raise RuntimeError("UAV đã rời chế độ bay dự kiến; không ghi đè chế độ PX4.")
+
+    async def _confirm_recovery_hold(self):
+        deadline = time.monotonic() + 10.0
+        stable_since = None
+        while time.monotonic() < deadline:
+            await self._require_live_telemetry()
+            speed = _optional_finite(self._latest.get("ground_speed_m_s"))
+            if (self._latest.get("flight_mode") == "HOLD" and self._latest.get("armed") is True
+                    and self._latest.get("in_air") is True and speed is not None and abs(speed) <= 0.5):
+                now = time.monotonic()
+                if stable_since is None:
+                    stable_since = now
+                if now - stable_since >= 0.6:
+                    await self._check_recovery_hold()
+                    return "PX4 xác nhận UAV giữ vị trí để tái phân công."
+            else:
+                stable_since = None
+            await asyncio.sleep(0.2)
+        raise RuntimeError("Chưa xác nhận UAV đã giữ vị trí ổn định.")
+
     async def _hold_impl(self):
         await self._require_live_telemetry()
         if not await self._telemetry.in_air():
@@ -1659,7 +1737,8 @@ class DroneClient(QThread):
 
     async def _start_route_tracking_impl(
             self, route_segments_json, reference_speed_m_s,
-            cross_track_gain_per_m, target_altitude_agl_m, end_action="rtl", *, group_token=None):
+            cross_track_gain_per_m, target_altitude_agl_m, end_action="rtl", *,
+            group_token=None, airborne_replan=False):
         if end_action not in {"rtl", "land", "hold"}:
             raise ValueError("Hành động khi hoàn tất tuyến không hợp lệ.")
         if self._offboard_service is None:
@@ -1681,6 +1760,8 @@ class DroneClient(QThread):
             launch_from_ground = (
                 self._latest.get("armed") is False and self._latest.get("in_air") is False
             )
+            if launch_from_ground and airborne_replan:
+                raise RuntimeError("Tuyến tái phân công chỉ bắt đầu khi UAV đang Hold trên không.")
             if launch_from_ground:
                 await self._check_group_launch_safety()
         if not launch_from_ground:
@@ -1718,7 +1799,7 @@ class DroneClient(QThread):
             )
 
         tracking_segments, route_count, total_length, approach_length = self._build_tracking_route(
-            raw_segments
+            raw_segments, airborne_replan=airborne_replan,
         )
         if group_token:
             self._group_tracking_token = group_token
@@ -1746,6 +1827,7 @@ class DroneClient(QThread):
             "route_area_id": str(raw_segments[0].get("area_id") or ""),
             "route_length_m": total_length,
             "end_action": end_action,
+            "airborne_replan": airborne_replan,
         }
         approach_description = (
             f"chặng tiếp cận {approach_length:.1f} m rồi "
@@ -1806,7 +1888,7 @@ class DroneClient(QThread):
             f"{target_altitude:.1f} m AGL."
         )
 
-    def _build_tracking_route(self, raw_segments):
+    def _build_tracking_route(self, raw_segments, *, airborne_replan=False):
         current = self._require_tracking_position()
         segments = []
         previous_end = None
@@ -1888,7 +1970,7 @@ class DroneClient(QThread):
                 }
             else:
                 if segment_kind not in {
-                    "boundary_scan", "transition", "terminal_transition"
+                        "boundary_scan", "transition", "terminal_transition", "recovery_transit"
                 }:
                     raise ValueError(
                         f"Đoạn {index} có loại hình học không hỗ trợ."
@@ -1916,7 +1998,8 @@ class DroneClient(QThread):
             })
             segments.append(route_segment)
             previous_end = end_ned
-            total_length += segment_length
+            if segment_kind != "recovery_transit":
+                total_length += segment_length
 
         current_gps = {
             "lat": float(self._latest["lat"]),
@@ -1947,7 +2030,8 @@ class DroneClient(QThread):
         for previous, following in zip(
                 tracking_segments, tracking_segments[1:]):
             turn_angle = _route_turn_angle_degrees(previous, following)
-            if turn_angle > ROUTE_MAX_TURN_ANGLE_DEG:
+            if turn_angle > ROUTE_MAX_TURN_ANGLE_DEG and not (
+                    airborne_replan and self._is_recovery_transfer(previous, following)):
                 previous_label = (
                     "chặng tiếp cận" if previous["segment_kind"] == "approach"
                     else f"đoạn {previous['segment_number']}"
@@ -1959,12 +2043,31 @@ class DroneClient(QThread):
                 )
         return tracking_segments, len(segments), total_length, approach_length
 
+    @staticmethod
+    def _is_recovery_transfer(previous, following):
+        return any(segment["segment_kind"] in {"approach", "recovery_transit"}
+                   for segment in (previous, following))
+
+    async def _settle_recovery_turn(self):
+        await self._offboard_service.update_horizontal_velocity(0.0, 0.0)
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if await self._check_offboard_safety() != "OFFBOARD":
+                raise RuntimeError("PX4 đã rời Offboard trước khi chuyển chặng tiếp cận.")
+            speed = _optional_finite(self._latest.get("ground_speed_m_s"))
+            if speed is not None and abs(speed) <= 0.5:
+                return
+            await asyncio.sleep(0.1)
+        raise RuntimeError("UAV chưa giảm tốc đủ để đổi hướng sang chặng tiếp cận.")
+
     async def _activate_line_tracking_session(self):
         session = self._line_tracking_session
         if session is None or self._offboard_service is None:
             raise RuntimeError("Không có cấu hình đoạn đường để bám.")
         await self._require_offboard_multicopter()
         await self._check_offboard_safety()
+        if session.get("airborne_replan") and not session.get("route_ever_started"):
+            await self._check_recovery_hold()
         current = self._require_tracking_position()
         output = self._compute_line_tracking_output(current, session)
         segment_length = output.segment_length_m
@@ -1984,7 +2087,8 @@ class DroneClient(QThread):
                 else "chặng tiếp cận"
             )
             turn_angle = _route_turn_angle_degrees(session, next_segment)
-            if turn_angle > ROUTE_MAX_TURN_ANGLE_DEG:
+            if turn_angle > ROUTE_MAX_TURN_ANGLE_DEG and not (
+                    session.get("airborne_replan") and self._is_recovery_transfer(session, next_segment)):
                 raise RuntimeError(
                     f"Góc chuyển sang {next_label} "
                     f"là {turn_angle:.1f}°, vượt giới hạn "
@@ -2142,7 +2246,10 @@ class DroneClient(QThread):
                         turn_angle = _route_turn_angle_degrees(
                             session, next_segment
                         )
-                        if turn_angle > ROUTE_MAX_TURN_ANGLE_DEG:
+                        if session.get("airborne_replan") and self._is_recovery_transfer(session, next_segment):
+                            await self._settle_recovery_turn()
+                            current = self._require_tracking_position()
+                        elif turn_angle > ROUTE_MAX_TURN_ANGLE_DEG:
                             next_label = (
                                 f"đoạn tuyến {next_segment['segment_number']}"
                                 if next_segment["segment_kind"] != "approach"
@@ -2799,11 +2906,17 @@ class DroneClient(QThread):
         along_track = (
             output.projection_parameter_s * output.segment_length_m
         )
+        confirmed_fraction = None
+        if (self._group_tracking_token
+                and session.get("segment_kind") not in {"approach", "recovery_transit", "circular_arc"}
+                and abs(output.cross_track_error_m) <= self._tracking_capture_radius(session)):
+            confirmed_fraction = min(1.0, max(0.0, output.projection_parameter_s))
         self._publish_line_tracking_state(
             state,
             message,
             cross_track_error_m=output.cross_track_error_m,
             along_track_m=along_track,
+            confirmed_segment_fraction=confirmed_fraction,
             route_progress=(1.0 if state == "COMPLETED" else self._route_progress(session, along_track)),
             segment_length_m=output.segment_length_m,
             distance_to_endpoint_m=distance_to_endpoint,
@@ -2883,11 +2996,12 @@ class DroneClient(QThread):
         completed = sum(
             float(segment.get("segment_length_m", 0.0))
             for segment in session.get("segments", ())
-            if segment.get("segment_kind") != "approach"
+            if segment.get("segment_kind") not in {"approach", "recovery_transit"}
             and int(segment.get("segment_number", 0)) < current_number
         )
         current_length = _optional_finite(session.get("segment_length_m")) or 0.0
-        current_completed = max(0.0, min(current_length, float(along_track_m)))
+        current_completed = (0.0 if session.get("segment_kind") == "recovery_transit"
+                             else max(0.0, min(current_length, float(along_track_m))))
         return max(0.0, min(1.0, (completed + current_completed) / total_length))
 
     def _publish_line_tracking_state(self, state, message, **values):
@@ -3019,7 +3133,8 @@ class DroneClient(QThread):
 
         await self._run_operation("Upload Mission", legacy)
 
-    async def _upload_mission_impl(self, mission_definition, signature, *, group=False):
+    async def _upload_mission_impl(self, mission_definition, signature, *, group=False,
+                                   airborne_replan=False):
         from mission.mission_service import (
             validate_mission,
         )
@@ -3032,9 +3147,11 @@ class DroneClient(QThread):
             raise RuntimeError("PX4 Local position health chưa đạt.")
         if group and state["flight_mode"] == "OFFBOARD":
             raise RuntimeError("PX4 đang ở chế độ Offboard, chưa thể nạp Mission mới.")
-        if state["in_air"]:
+        if airborne_replan:
+            await self._check_recovery_hold()
+        elif state["in_air"]:
             raise RuntimeError("Chỉ Upload Mission mới khi UAV đang ở mặt đất.")
-        if state["armed"]:
+        if state["armed"] and not airborne_replan:
             raise RuntimeError("Disarm UAV trước khi Upload Mission mới.")
 
         validation_state = {
@@ -3052,7 +3169,7 @@ class DroneClient(QThread):
             "px4_status_severity": state["px4_status_severity"],
         }
         errors, _warnings = validate_mission(
-            mission_definition, validation_state, []
+            mission_definition, validation_state, [], airborne_replan=airborne_replan
         )
         if errors:
             raise RuntimeError("Mission không hợp lệ: " + " ".join(errors))
@@ -3067,7 +3184,11 @@ class DroneClient(QThread):
         await self._mission.set_return_to_launch_after_mission(
             return_to_launch
         )
+        if airborne_replan:
+            await self._check_recovery_hold()
         await self._mission.upload_mission(self._prepared_mission_plan)
+        if airborne_replan:
+            await self._check_recovery_hold()
         if not group:
             self._group_uploaded_signature = None
         self._uploaded_signature = signature
@@ -3077,7 +3198,7 @@ class DroneClient(QThread):
         return (
             f"PX4 xác nhận Upload thành công: "
             f"{len(mission_definition['waypoints'])} waypoint. "
-            "UAV chưa Armed và chưa cất cánh."
+            + ("UAV đang giữ vị trí." if airborne_replan else "UAV chưa Armed và chưa cất cánh.")
         )
 
     async def _create_mission_plan(self, mission_definition, signature):
@@ -3106,7 +3227,8 @@ class DroneClient(QThread):
 
         await self._run_operation("Action Mission", legacy)
 
-    async def _start_mission_impl(self, mission_definition, signature, *, group=False):
+    async def _start_mission_impl(self, mission_definition, signature, *, group=False,
+                                  airborne_replan=False):
         from mission.mission_service import validate_mission
 
         if not self._connected:
@@ -3125,9 +3247,11 @@ class DroneClient(QThread):
             raise RuntimeError("PX4 Local position health chưa đạt.")
         if group and state["flight_mode"] == "OFFBOARD":
             raise RuntimeError("PX4 đang ở chế độ Offboard, chưa thể bắt đầu Mission mới.")
-        if group and state["armed"]:
+        if airborne_replan:
+            await self._check_recovery_hold()
+        elif group and state["armed"]:
             raise RuntimeError("Disarm UAV trước khi bắt đầu Mission nhóm.")
-        if state["in_air"]:
+        if state["in_air"] and not airborne_replan:
             raise RuntimeError(
                 "Mission mới chỉ được bắt đầu khi UAV đang ở mặt đất."
             )
@@ -3148,16 +3272,19 @@ class DroneClient(QThread):
             "px4_status_severity": state["px4_status_severity"],
         }
         errors, _warnings = validate_mission(
-            mission_definition, validation_state, []
+            mission_definition, validation_state, [], airborne_replan=airborne_replan
         )
         if errors:
             raise RuntimeError("Mission không hợp lệ: " + " ".join(errors))
 
         if group:
             await self._reset_group_mission_to_first_item(len(mission_definition["waypoints"]))
-            if await self._telemetry.armed() or await self._telemetry.in_air():
-                raise RuntimeError("PX4 phải xác nhận UAV ở mặt đất và Disarmed trước khi Arm.")
-            await self._wait_for_group_preflight_before_arm()
+            if airborne_replan:
+                await self._check_recovery_hold()
+            else:
+                if await self._telemetry.armed() or await self._telemetry.in_air():
+                    raise RuntimeError("PX4 phải xác nhận UAV ở mặt đất và Disarmed trước khi Arm.")
+                await self._wait_for_group_preflight_before_arm()
         else:
             await self._require_live_telemetry()
         if not state["armed"]:
@@ -3193,7 +3320,8 @@ class DroneClient(QThread):
             f"{self.vehicle_label}: MISSION START REQUEST ACCEPTED — đang chờ tiến độ PX4."
         )
         if group:
-            return "PX4 xác nhận UAV đã cất cánh và đang thực hiện Mission."
+            return ("PX4 xác nhận UAV đang thực hiện Mission mới."
+                    if airborne_replan else "PX4 xác nhận UAV đã cất cánh và đang thực hiện Mission.")
         return (
             "PX4 đã chấp nhận Start Mission. Với multicopter, PX4 thực hiện "
             "cất cánh tự động theo Mission; không gửi Action.takeoff riêng."

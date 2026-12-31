@@ -116,7 +116,7 @@
         .map-legend-reference::before,
         .map-legend-actual::before {
             width: 21px;
-            border-top: 2px solid var(--track-color, #047857);
+            border-top: 2px solid var(--track-color, #1E40AF);
             content: "";
         }
 
@@ -585,6 +585,8 @@
         }
 
         .waypoint-first span { background: #ef6c00; }
+        .fleet-waypoint span { background: #BE185D; }
+        .fleet-waypoint.waypoint-surveyed span { background: #047857; }
 
         @media (max-width: 760px) {
             #map-workspace {
@@ -766,6 +768,7 @@
                         <button id="fleet-start" class="control-button primary" type="button" disabled>Bắt đầu</button>
                     </div>
                     <div id="fleet-mission-message" class="message" role="status"></div>
+                    <div id="fleet-recovery-message" class="message" role="status" hidden></div>
                     <div id="fleet-mission-rows"></div>
                 </div>
 

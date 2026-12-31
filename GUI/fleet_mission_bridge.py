@@ -13,6 +13,7 @@ class FleetMissionBridge(QObject):
         super().__init__(window)
         self.executor = executor
         self.tracking = tracking
+        self.recovery = None
         self.window = window
         self._last_state = ""
         self._refresh_timer = QTimer(self)
@@ -39,6 +40,12 @@ class FleetMissionBridge(QObject):
         state = tracking if tracking["locked"] or (
             not waypoint["locked"] and tracking.get("method") == "polygonal_spiral"
         ) else waypoint
+        if self.recovery is not None:
+            state["recovery_status"] = self.recovery.view()
+            if self.recovery.busy():
+                state.update(locked=True, can_start=False, can_upload=False)
+                for row in state.get("rows", []):
+                    row.update(controls=False, can_close=False)
         return json.dumps(state, ensure_ascii=False, allow_nan=False)
 
     @pyqtSlot(str, str, str, str, float, result=str)
@@ -46,6 +53,8 @@ class FleetMissionBridge(QObject):
         continuous = method == "polygonal_spiral"
         executor = self.tracking if continuous else self.executor
         try:
+            if self.recovery is not None and self.recovery.busy():
+                raise ValueError("Đang tái phân công đội UAV.")
             if not continuous and self.tracking.locked():
                 raise ValueError("Đội còn lượt bám quỹ đạo chưa kết thúc.")
             if action == "upload" and method == "waypoints":
@@ -73,6 +82,8 @@ class FleetMissionBridge(QObject):
     @pyqtSlot(str, str, str, result=str)
     def control(self, method, vehicle, action):
         try:
+            if self.recovery is not None and self.recovery.busy():
+                raise ValueError("Đang tái phân công. Điều khiển thủ công vẫn có ở trang Đội UAV.")
             if action == "close_unknown":
                 answer = QMessageBox.question(
                     self.window, "Đóng lượt chưa rõ",

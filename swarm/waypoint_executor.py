@@ -1,13 +1,17 @@
 """Route scoped Waypoint Mission commands to the existing per-UAV workers."""
 
 from dataclasses import dataclass
+from itertools import accumulate
 import math
 from uuid import uuid4
 
 from PyQt5.QtCore import QObject, pyqtSignal
 
 from mission.mission_service import apply_default_settings, mission_signature, validate_mission
-from .mission_coordinator import EventKind, ExecutorEvent, TaskStatus, waypoint_ground_issue
+from .mission_coordinator import (
+    EventKind, ExecutorEvent, TaskStatus, airborne_replan_issue, waypoint_ground_issue,
+)
+from .route_partition import _gps_distance_m
 
 
 @dataclass
@@ -22,10 +26,16 @@ class VehicleMission:
     current: int = 0
     sequence: int = 0
     landed: bool = False
+    cumulative_distances: tuple[float, ...] = ()
 
     @property
     def total(self):
         return len(self.definition["waypoints"])
+
+    def progress_at(self, current):
+        if self.cumulative_distances and self.cumulative_distances[-1] > 0:
+            return self.cumulative_distances[max(0, current - 1)] / self.cumulative_distances[-1]
+        return current / self.total
 
 
 class WaypointExecutor(QObject):
@@ -58,11 +68,11 @@ class WaypointExecutor(QObject):
                 and state.get("telemetry_stale") is False
                 and state.get("identity_status") == "OK")
 
-    def _blocked(self, vehicle):
+    def _blocked(self, vehicle, *, recovery=False):
         state = self.fleet.snapshot_for(vehicle)
         if not self._connected(vehicle):
             return "Cần kết nối, telemetry Fresh và đúng System ID."
-        ground_issue = waypoint_ground_issue(state)
+        ground_issue = airborne_replan_issue(state) if recovery else waypoint_ground_issue(state)
         if ground_issue:
             return ground_issue
         if state.get("source_type") != "PX4_SITL":
@@ -84,16 +94,18 @@ class WaypointExecutor(QObject):
         blocks = [
             f"{task.route['label']} · {reason}"
             for task in plan.tasks.values()
-            if (reason := self._blocked(task.proposed_vehicle_id))
+            if (reason := self._blocked(task.proposed_vehicle_id, recovery=plan.recovery))
         ]
         if blocks:
             raise ValueError("\n".join(blocks))
         return plan
 
-    def upload(self, area, version, footprint):
-        if self.locked():
+    def upload(self, area, version, footprint, *, recovery=False):
+        if self.locked() and not recovery:
             raise ValueError("Đội còn lệnh đang xử lý hoặc lượt bay chưa kết thúc.")
         plan = self._candidate(area, version, footprint)
+        if recovery != plan.recovery:
+            raise ValueError("Kế hoạch tái phân công cần đi qua quy trình Hold của đội.")
         jobs = {}
         warnings = []
         for task in plan.tasks.values():
@@ -112,13 +124,19 @@ class WaypointExecutor(QObject):
             state = self.fleet.snapshot_for(vehicle)
             errors, notes = validate_mission(definition, {
                 **state, "home": {"lat": state.get("home_lat"), "lon": state.get("home_lon")},
-            })
+            }, airborne_replan=recovery)
             if errors:
                 raise ValueError(f"{task.route['label']} · {' '.join(errors)}")
             warnings.extend(f"{task.route['label']} · {note}" for note in notes
                             if note.startswith("Waypoint đầu cách"))
+            points = definition["waypoints"]
+            distances = tuple(accumulate(
+                (_gps_distance_m(a, b) for a, b in zip(points, points[1:])), initial=0.0,
+            )) if recovery else ()
             jobs[vehicle] = VehicleMission(
                 task.task_id, definition, mission_signature(definition), uuid4().hex,
+                pending="upload_recovery" if recovery else "upload",
+                cumulative_distances=distances,
             )
         if all(t.status is TaskStatus.PENDING for t in plan.tasks.values()):
             self.coordinator.assign_current_plan()
@@ -128,7 +146,7 @@ class WaypointExecutor(QObject):
         self.changed.emit()
         for vehicle, job in jobs.items():
             self.fleet.client_for(vehicle).request_group_mission(
-                job.upload_token, "upload", job.definition, job.signature,
+                job.upload_token, job.pending, job.definition, job.signature,
             )
         return "\n".join(["Đang gửi MissionPlan đến các UAV được giao.", *warnings])
 
@@ -146,17 +164,20 @@ class WaypointExecutor(QObject):
                 raise ValueError(f"{vehicle} đã đổi cấu hình Mission. Hãy Upload lại.")
         return plan
 
-    def start(self, area, version, footprint):
-        self.check_start(area, version, footprint)
+    def start(self, area, version, footprint, *, recovery=False):
+        plan = self.check_start(area, version, footprint)
+        if plan.recovery != recovery:
+            raise ValueError("Kế hoạch tái phân công cần đi qua quy trình Hold của đội.")
         self.run = self.coordinator.begin_run()
         for job in self.jobs.values():
             job.phase = "STARTING"
-            job.pending = "start"
-            job.message = "Đang xác nhận waypoint đầu và cất cánh trên PX4."
+            job.pending = "start_recovery" if recovery else "start"
+            job.message = ("Đang bắt đầu tuyến mới từ Hold." if recovery
+                           else "Đang xác nhận waypoint đầu và cất cánh trên PX4.")
         self.changed.emit()
         for vehicle, job in self.jobs.items():
             self.fleet.client_for(vehicle).request_group_mission(
-                self.run.run_id, "start", job.definition, job.signature,
+                self.run.run_id, job.pending, job.definition, job.signature,
             )
         return "Đã gửi yêu cầu bắt đầu. Theo dõi phản hồi của từng UAV."
 
@@ -238,11 +259,13 @@ class WaypointExecutor(QObject):
             job.message = "Mission đơn đã dùng bộ nhớ PX4. Hãy Upload lại tuyến của đội."
             self.changed.emit()
 
-    def _report(self, vehicle, job, kind, evidence="", progress=None):
+    def _report(self, vehicle, job, kind, evidence="", progress=None, restart_index=None,
+                reached_waypoint_count=None):
         job.sequence += 1
         try:
             self.coordinator.report(ExecutorEvent(
                 self.run.run_id, job.task_id, vehicle, job.sequence, kind, progress, evidence,
+                restart_index=restart_index, reached_waypoint_count=reached_waypoint_count,
             ))
         except ValueError:
             # The ledger may already be UNKNOWN following a Fleet telemetry event.
@@ -251,15 +274,16 @@ class WaypointExecutor(QObject):
 
     def _result(self, vehicle, token, action, success, message):
         job = self.jobs.get(vehicle)
-        expected = (job.upload_token if action == "upload" and job else
+        is_upload = action in {"upload", "upload_recovery"}
+        expected = (job.upload_token if is_upload and job else
                     self.run.run_id if self.run else None)
         if not job or token != expected or job.pending != action:
             return
         job.pending = ""
         job.message = message
-        if action == "upload":
+        if is_upload:
             job.phase = "UPLOADED" if success and self._connected(vehicle) else "UPLOAD_ERROR"
-        elif action == "start":
+        elif action in {"start", "start_recovery"}:
             if success and job.phase != "UNKNOWN" and self._connected(vehicle):
                 job.phase = "RUNNING"
                 self._report(vehicle, job, EventKind.STARTED, message)
@@ -267,9 +291,10 @@ class WaypointExecutor(QObject):
                 # A failed reply can arrive after Arm or after PX4 received Start.
                 job.phase = "UNKNOWN"
                 self._report(vehicle, job, EventKind.UNKNOWN, message or "Chưa xác nhận Start.")
-        elif action in {"rth", "close_unknown"} and success:
+        elif action in {"rth", "close_unknown", "recovery_hold"} and success:
             if self._report(vehicle, job, EventKind.INTERRUPTED, message):
-                job.phase = "INTERRUPTED" if action == "rth" else "STOPPED"
+                job.phase = {"rth": "INTERRUPTED", "close_unknown": "STOPPED",
+                             "recovery_hold": "HELD_FOR_REPLAN"}[action]
         elif action in {"pause", "resume"} and success and job.phase in {"RUNNING", "PAUSED"}:
             job.phase = "PAUSED" if action == "pause" else "RUNNING"
         self.changed.emit()
@@ -282,7 +307,10 @@ class WaypointExecutor(QObject):
             if total != job.total or not job.current <= current <= total:
                 return
             job.current = current
-            self._report(vehicle, job, EventKind.PROGRESS, progress=current / total)
+            # MAVSDK current is the target item, not the last reached waypoint.
+            self._report(vehicle, job, EventKind.PROGRESS, progress=job.progress_at(current),
+                         restart_index=max(0, min(total - 2, current - 1)),
+                         reached_waypoint_count=min(current, total - 1))
         elif kind == "completed" and job.phase in {"RUNNING", "PAUSED", "UNKNOWN"}:
             if self._report(vehicle, job, EventKind.COMPLETED, message):
                 job.phase, job.current, job.message = "COMPLETED", job.total, message
@@ -322,10 +350,11 @@ class WaypointExecutor(QObject):
                 "marker_color": state.get("marker_color", task.route.get("marker_color")),
                 "phase": job.phase if job else task.status.value,
                 "pending": job.pending if job else "",
-                "message": job.message if job else self._blocked(vehicle),
-                "readiness": self._blocked(vehicle) if not locked else "",
+                "message": job.message if job else self._blocked(vehicle, recovery=plan.recovery),
+                "readiness": self._blocked(vehicle, recovery=plan.recovery) if not locked else "",
                 "current": job.current if job else 0,
                 "total": job.total if job else len(task.route.get("points", [])),
+                "progress": job.progress_at(job.current) if job and plan.recovery else None,
                 "connected": self._connected(vehicle),
                 "controls": (self._connected(vehicle)
                              and state.get("source_type") == "PX4_SITL"),
@@ -336,10 +365,16 @@ class WaypointExecutor(QObject):
         return {
             "rows": rows, "version": plan.version, "area": plan.area_id,
             "name": plan.area_name, "method": plan.method, "locked": locked,
+            "recovery": plan.recovery,
+            "original_route_version": plan.original_route_version,
+            "surveyed_waypoints": self.coordinator.surveyed_waypoints(
+                plan.route_id, plan.original_route_version,
+            ) if plan.method == "waypoints" else [],
             "can_start": self._start_ready(plan),
             "footprint": plan.frame.get("camera_footprint_side_m"),
             "can_upload": bool(plan.method == "waypoints" and rows and not locked
                                and not selected["issues"]
+                               and not plan.recovery
                                and not any(self._blocked(row["vehicle"]) for row in rows)
                                and all(task.run_id is None for task in plan.tasks.values())),
 

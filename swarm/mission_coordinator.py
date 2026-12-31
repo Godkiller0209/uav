@@ -42,6 +42,15 @@ def tracking_start_issue(state):
     return tracking_px4_issue(state, state.get("px4_preflight_ok"))
 
 
+def airborne_replan_issue(state):
+    if state.get("source_type") != "PX4_SITL":
+        return "Cần xác nhận PX4 SITL."
+    if (state.get("flight_mode") != "HOLD" or state.get("in_air") is not True
+            or state.get("armed") is not True):
+        return "Chờ PX4 xác nhận Hold khi đang bay."
+    return tracking_px4_issue(state, state.get("px4_preflight_ok"))
+
+
 class TaskStatus(str, Enum):
     PENDING = "PENDING"
     ASSIGNED = "ASSIGNED"
@@ -68,6 +77,9 @@ class ExecutorEvent:
     kind: EventKind
     progress: float | None = None
     evidence: str = ""
+    restart_index: int | None = None
+    reached_waypoint_count: int | None = None
+    confirmed_segment_fraction: float | None = None
 
 
 @dataclass
@@ -82,6 +94,19 @@ class SearchTask:
     progress: float | None = None
     evidence: str = ""
     last_sequence: int = 0
+    restart_index: int = 0
+    reached_waypoint_count: int = 0
+    confirmed_segment_fraction: float = 0.0
+
+    def waypoint_number(self, index):
+        return self.route["points"][index].get(
+            "original_waypoint_index", self.route.get("waypoint_start_index", 1) + index,
+        )
+
+    def surveyed_waypoint_numbers(self):
+        count = (len(self.route["points"]) if self.status is TaskStatus.COMPLETED
+                 else self.reached_waypoint_count)
+        return {self.waypoint_number(index) for index in range(count)}
 
 
 @dataclass
@@ -95,6 +120,8 @@ class MissionPlan:
     frame: dict
     tasks: dict[str, SearchTask]
     assignment_error: str = ""
+    recovery: bool = False
+    original_route_version: str = ""
 
 
 @dataclass(frozen=True)
@@ -110,6 +137,7 @@ class TaskLedger:
     plans: dict[tuple[str, str], MissionPlan] = field(default_factory=dict)
     runs: dict[str, MissionRun] = field(default_factory=dict)
     current_plan_key: tuple[str, str] | None = None
+    recovery_events: list[dict] = field(default_factory=list)
 
 
 class MissionCoordinator:
@@ -148,6 +176,7 @@ class MissionCoordinator:
         if not isinstance(groups, list):
             raise ValueError("Danh sách nhóm M3 không hợp lệ.")
         error = partition.get("assignment_error") or ""
+        recovery = bool(partition.get("recovery"))
         if error and groups:
             raise ValueError("Kế hoạch có lỗi và chứa phân công một phần.")
         tasks = {}
@@ -163,10 +192,14 @@ class MissionCoordinator:
                 raise ValueError("Kế hoạch có nhóm hoặc UAV được giao trùng.")
             geometry = group["points"] if method == "waypoints" else group["segments"]
             length = group["path_length_m"]
+            single_recovery_waypoint = (
+                recovery and method == "waypoints" and isinstance(geometry, list) and len(geometry) == 1
+            )
             if (not isinstance(geometry, list)
-                    or len(geometry) < (2 if method == "waypoints" else 1)
+                    or len(geometry) < (2 if method == "waypoints" and not recovery else 1)
                     or isinstance(length, bool) or not isinstance(length, (int, float))
-                    or not math.isfinite(length) or length <= 0):
+                    or not math.isfinite(length) or length < 0
+                    or (length == 0 and not single_recovery_waypoint)):
                 raise ValueError(f"Hình học nhóm {index} không hợp lệ.")
             proposed.add(vehicle_id)
             tasks[task_id] = SearchTask(task_id, index, vehicle_id, deepcopy(group))
@@ -176,6 +209,8 @@ class MissionCoordinator:
             area_id=partition["area_id"], area_name=partition["area_name"],
             method=method, frame=deepcopy(partition["frame"]), tasks=tasks,
             assignment_error=error,
+            recovery=recovery,
+            original_route_version=partition.get("original_route_version", version),
         )
 
     def update_vehicle(self, snapshot):
@@ -264,7 +299,9 @@ class MissionCoordinator:
                 raise ValueError("Cần một kế hoạch đã phân công và chưa chạy.")
             for task in plan.tasks.values():
                 state = self._fleet[task.assigned_vehicle_id]
-                if plan.method == "waypoints":
+                if plan.recovery:
+                    issue = airborne_replan_issue(state)
+                elif plan.method == "waypoints":
                     issue = waypoint_ground_issue(state)
                 else:
                     issue = tracking_start_issue(state)
@@ -285,7 +322,8 @@ class MissionCoordinator:
             run = self._ledger.runs.get(event.run_id)
             if not run or run.assignments.get(event.task_id) != event.vehicle_id:
                 raise ValueError("Sự kiện không khớp lượt chạy, nhóm hoặc UAV.")
-            task = self._ledger.plans[(run.mission_id, run.plan_version)].tasks[event.task_id]
+            plan = self._ledger.plans[(run.mission_id, run.plan_version)]
+            task = plan.tasks[event.task_id]
             if type(event.sequence) is not int or event.sequence <= 0:
                 raise ValueError("Số thứ tự sự kiện phải là số nguyên dương.")
             if event.sequence <= task.last_sequence:
@@ -324,15 +362,75 @@ class MissionCoordinator:
                 raise ValueError("Tiến độ phải nằm trong [0, 1] và không được giảm.")
             if kind is EventKind.PROGRESS and progress is None:
                 raise ValueError("Sự kiện tiến độ thiếu giá trị.")
+            reached = event.reached_waypoint_count
+            if reached is not None and (
+                plan.method != "waypoints" or kind is not EventKind.PROGRESS
+                or type(reached) is not int
+                or not task.reached_waypoint_count <= reached < len(task.route["points"])
+            ):
+                raise ValueError("Số waypoint đã đến ngoài phạm vi nhóm.")
+            fraction = event.confirmed_segment_fraction
+            if fraction is not None and (
+                plan.method != "polygonal_spiral" or event.restart_index is None
+                or isinstance(fraction, bool) or not isinstance(fraction, (int, float))
+                or not math.isfinite(fraction) or not 0 <= fraction <= 1
+                or (event.restart_index == task.restart_index
+                    and fraction < task.confirmed_segment_fraction)
+            ):
+                raise ValueError("Mốc tiến độ bên trong đoạn không hợp lệ.")
+            if event.restart_index is not None:
+                length = len(task.route["points"] if "segments" not in task.route
+                             else task.route["segments"])
+                limit = max(0, length - (1 if "segments" in task.route else 2))
+                if (kind is not EventKind.PROGRESS or type(event.restart_index) is not int
+                        or not task.restart_index <= event.restart_index <= limit):
+                    raise ValueError("Mốc bay lại ngoài phạm vi nhóm.")
+                if fraction is not None or event.restart_index != task.restart_index:
+                    task.confirmed_segment_fraction = fraction or 0.0
+                task.restart_index = event.restart_index
             if kind is EventKind.COMPLETED:
                 task.progress = 1.0
+                if plan.method == "waypoints":
+                    task.reached_waypoint_count = len(task.route["points"])
             elif progress is not None:
                 task.progress = progress
+            if reached is not None:
+                task.reached_waypoint_count = reached
             task.status = new_status
             if event.evidence:
                 task.evidence = event.evidence
             task.last_sequence = event.sequence
             return True
+
+    def record_recovery(self, event):
+        with self._lock:
+            self._ledger.recovery_events.append(deepcopy(event))
+
+    def recovery_history(self):
+        with self._lock:
+            return deepcopy(self._ledger.recovery_events)
+
+    def surveyed_waypoints(self, route_id, original_route_version):
+        """Collect confirmed arrivals across plans for one generated route."""
+        with self._lock:
+            surveyed = set()
+            for plan in self._ledger.plans.values():
+                if (plan.method != "waypoints" or plan.route_id != route_id
+                        or plan.original_route_version != original_route_version):
+                    continue
+                for task in plan.tasks.values():
+                    surveyed.update(task.surveyed_waypoint_numbers())
+            return sorted(surveyed)
+
+    def mark_recovery_unknown(self, run_id, task_id, vehicle, reason):
+        with self._lock:
+            run = self._ledger.runs.get(run_id)
+            if not run or run.assignments.get(task_id) != vehicle:
+                raise ValueError("Sự cố không khớp lượt chạy, nhóm hoặc UAV.")
+            task = self._ledger.plans[(run.mission_id, run.plan_version)].tasks[task_id]
+            if task.status in {TaskStatus.ASSIGNED, TaskStatus.IN_PROGRESS}:
+                task.status = TaskStatus.UNKNOWN
+                task.evidence = reason
 
     def snapshot(self, run_id=None):
         """Return a detached view of the current plan or a historical run."""

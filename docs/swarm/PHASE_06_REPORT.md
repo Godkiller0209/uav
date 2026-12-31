@@ -85,4 +85,4 @@ chuyển đoạn phải qua giới hạn góc hiện có. M6 chưa điều phố
 hay tuyến RTH giữa các UAV. Nếu cất cánh được nhưng chưa xác nhận ổn định,
 worker báo lỗi và chưa mở Offboard. Kiểm tra chế độ PX4 và dùng RTH hoặc
 Land từ trang Đội UAV nếu cần. M7 là mốc tiếp theo, phụ trách mô hình lỗi
-và phân công lại offline.
+và tái phân công trên SITL.

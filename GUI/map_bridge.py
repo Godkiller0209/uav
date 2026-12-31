@@ -216,6 +216,10 @@ class MapBridge(QObject):
             json.dumps(partition, ensure_ascii=False, allow_nan=False)
         )
 
+    def display_recovery_partition(self, partition):
+        """Show the in-memory route without replacing the saved baseline route."""
+        self._publish_route_partition(partition)
+
     @staticmethod
     def _route_partition_summary(partition):
         parts = partition.get("partitions", [])
@@ -885,6 +889,7 @@ class MapBridge(QObject):
                 trajectory,
                 waypoint_ready_fleet_vehicles(self._live_fleet_telemetry or []),
             )
+            route_frame["local_frame_origin"] = trajectory["local_frame_origin"]
             partition.update({
                 "area_id": area["id"],
                 "area_name": area["name"],

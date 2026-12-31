@@ -160,7 +160,7 @@ def fleet_centroid_gps(vehicles):
     }
 
 
-def partition_waypoints(waypoints, vehicles):
+def partition_waypoints(waypoints, vehicles, *, blocked_boundaries=()):
     """Partition the original waypoint chain, then match groups to vehicles."""
     points = _validate_waypoint_records(waypoints, "Waypoints")
     vehicle_list = tuple(sorted(
@@ -203,7 +203,7 @@ def partition_waypoints(waypoints, vehicles):
         return result
 
     boundary_indices, group_ranges, group_lengths = _choose_waypoint_boundaries(
-        cumulative, count
+        cumulative, count, blocked_boundaries
     )
     if boundary_indices is None:
         result["assignment_error"] = (
@@ -250,11 +250,12 @@ def partition_waypoints(waypoints, vehicles):
     return result
 
 
-def _choose_waypoint_boundaries(cumulative, group_count):
+def _choose_waypoint_boundaries(cumulative, group_count, blocked_boundaries):
     """Choose original waypoint cuts by minimax length balance and stable ties."""
     last_point_index = len(cumulative) - 1
     best = None
-    for cuts in combinations(range(1, last_point_index), group_count - 1):
+    choices = (index for index in range(1, last_point_index) if index not in blocked_boundaries)
+    for cuts in combinations(choices, group_count - 1):
         boundaries = (0, *cuts, last_point_index)
         lengths = tuple(
             cumulative[end] - cumulative[start]
@@ -337,7 +338,7 @@ def _waypoint_id(point, index):
         value = point.get(key)
         if value is not None and str(value).strip():
             return value
-    return f"W{index + 1}"
+    return f"W{point.get('original_waypoint_index', index + 1)}"
 
 
 def partition_polygonal_spiral(trajectory, vehicles):
@@ -657,6 +658,15 @@ def _line_fragment(segment, first_fraction, second_fraction, origin):
         },
     }
     return fragment
+
+
+def clip_spiral_line(segment, first_fraction, second_fraction, origin):
+    """Build an analytic line for a subsection of an existing route segment."""
+    return _line_fragment({
+        "source": segment,
+        "start": _segment_point(segment["start"], origin, "Đầu đoạn"),
+        "end": _segment_point(segment["end"], origin, "Cuối đoạn"),
+    }, first_fraction, second_fraction, origin)
 
 
 def _sample_fragment(fragment, origin):
