@@ -9,13 +9,16 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QPushButton,
     QStackedWidget,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from flight_logging.flight_logger import FlightLogger
+from flight_logging.fleet_archive import FleetArchive
 from .map_page import MapPage
 from .performance_analysis_page import PerformanceAnalysisPage
+from .fleet_analysis_page import FleetAnalysisPage
 from .tracking_test_page import TrackingTestPage
 from .fleet_page import FleetPage
 from .task_ledger_page import TaskLedgerPage
@@ -42,6 +45,7 @@ class GPSMap(QWidget):
         )
 
         self.flight_logger = FlightLogger()
+        self.fleet_archive = FleetArchive(self.flight_logger)
         self._create_pages()
         self._create_layout()
         self._update_connection_header(self.fleet_manager.fleet_snapshot())
@@ -63,10 +67,11 @@ class GPSMap(QWidget):
         self.fleet_page = FleetPage(self.fleet_manager, self)
         self.bridge.route_partition_ready.connect(self.fleet_page.update_route_partition)
         self.bridge.trajectory_algorithm_changed.connect(self.fleet_page.set_trajectory_algorithm)
-        self.mission_coordinator = MissionCoordinator()
+        self.mission_coordinator = MissionCoordinator(self.fleet_archive)
         self.task_ledger_page = TaskLedgerPage(self.mission_coordinator, self)
         for snapshot in self.fleet_manager.fleet_snapshot():
             self.mission_coordinator.update_vehicle(snapshot)
+            self.fleet_archive.update_vehicle(snapshot["vehicle_id"], snapshot)
         self.fleet_manager.vehicle_state_changed.connect(self._update_ledger_vehicle)
         self.bridge.route_partition_ready.connect(self._stage_ledger_plan)
         self.waypoint_executor = WaypointExecutor(
@@ -87,6 +92,12 @@ class GPSMap(QWidget):
         self.recovery.changed.connect(self.fleet_mission_bridge.refresh)
         self.recovery.partition_ready.connect(self.bridge.display_recovery_partition)
         self.recovery.start()
+        self.fleet_archive_timer = QTimer(self)
+        self.fleet_archive_timer.setInterval(500)
+        self.fleet_archive_timer.timeout.connect(lambda: self.fleet_archive.poll(
+            self.recovery.busy(), self.recovery.stage == "FAILED",
+        ))
+        self.fleet_archive_timer.start()
         self.map_page.channel.registerObject("fleetMissionBridge", self.fleet_mission_bridge)
         self.waypoint_executor.changed.connect(self.task_ledger_page.notify_changed)
         self.tracking_executor.changed.connect(self.task_ledger_page.notify_changed)
@@ -105,6 +116,13 @@ class GPSMap(QWidget):
         self.uav_page = self.fleet_page.panel_for("uav-1")
         self.uav_page.drone_client.set_flight_logger(self.flight_logger)
         self.performance_page = PerformanceAnalysisPage(self.flight_logger, self)
+        self.fleet_analysis_page = FleetAnalysisPage(self.flight_logger, self)
+        self.analysis_tabs = QTabWidget(self)
+        self.analysis_tabs.addTab(self.fleet_analysis_page, "Đội UAV")
+        self.analysis_tabs.addTab(self.performance_page, "Chuyến bay đơn")
+        self.analysis_tabs.currentChanged.connect(
+            lambda index: self.fleet_analysis_page.refresh() if index == 0 else self.performance_page.refresh()
+        )
         self.tracking_test_page.set_uav_page(self.uav_page)
         self.map_page.set_uav_page(self.uav_page)
         self.uav_page.telemetry_updated.connect(
@@ -122,7 +140,7 @@ class GPSMap(QWidget):
         self.pages.addWidget(self.map_page)
         self.pages.addWidget(self.fleet_page)
         self.pages.addWidget(self.task_ledger_page)
-        self.pages.addWidget(self.performance_page)
+        self.pages.addWidget(self.analysis_tabs)
         self.pages.addWidget(self.tracking_test_page)
 
     def _create_layout(self):
@@ -265,13 +283,16 @@ class GPSMap(QWidget):
         )
 
     def show_performance_page(self):
-        self.pages.setCurrentWidget(self.performance_page)
+        self.pages.setCurrentWidget(self.analysis_tabs)
         self.map_nav_button.setChecked(False)
         self.tracking_test_nav_button.setChecked(False)
         self.performance_nav_button.setChecked(True)
         self.fleet_nav_button.setChecked(False)
         self.ledger_nav_button.setChecked(False)
-        self.performance_page.refresh()
+        if self.analysis_tabs.currentWidget() is self.fleet_analysis_page:
+            self.fleet_analysis_page.refresh()
+        else:
+            self.performance_page.refresh()
 
     def show_fleet_page(self):
         self.pages.setCurrentWidget(self.fleet_page)
@@ -312,6 +333,7 @@ class GPSMap(QWidget):
             self.fleet_mission_bridge.refresh()
 
     def _update_ledger_vehicle(self, vehicle_id, snapshot):
+        self.fleet_archive.update_vehicle(vehicle_id, snapshot)
         if self.mission_coordinator.update_vehicle(snapshot):
             self.task_ledger_page.notify_changed()
         self.waypoint_executor.update_vehicle(vehicle_id)
@@ -352,6 +374,9 @@ class GPSMap(QWidget):
                 event.ignore()
                 return
         self.recovery.shutdown()
+        self.fleet_archive_timer.stop()
+        self.fleet_archive.finish("INTERRUPTED", "Ứng dụng đóng trước khi xác nhận kết thúc.")
+        self.fleet_analysis_page.shutdown()
         self.fleet_manager.shutdown()
         self.flight_logger.close()
         event.accept()

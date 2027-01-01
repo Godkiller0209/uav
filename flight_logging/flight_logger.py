@@ -6,6 +6,7 @@ from threading import Thread
 import time
 
 from .flight_database import FlightDatabase
+from .fleet_database import FleetDatabase
 
 
 SAMPLE_BATCH_SIZE = 50
@@ -20,8 +21,11 @@ class FlightLogger:
         self.database = database or FlightDatabase()
         self.database.initialize()
         self.database.recover_unfinished()
+        self.fleet_database = FleetDatabase(self.database)
+        self.fleet_database.initialize()
         self._queue = Queue()
         self._error_handler = None
+        self.last_fleet_error = None
         self._closed = False
         self._thread = Thread(
             target=self._writer_loop,
@@ -32,6 +36,10 @@ class FlightLogger:
 
     def set_error_handler(self, callback):
         self._error_handler = callback
+
+    def record_fleet(self, record):
+        if not self._closed:
+            self._queue.put(("fleet", record))
 
     def start_flight(self, total_path_length_m, segment_count, tolerance_m=1.5,
                      algorithm="trajectory_tracking"):
@@ -96,12 +104,20 @@ class FlightLogger:
 
     def _writer_loop(self):
         pending = []
+        fleet_pending = []
         while True:
             try:
                 item = self._queue.get(timeout=SAMPLE_FLUSH_INTERVAL_S)
             except Empty:
                 self._flush_samples(pending)
                 pending.clear()
+                self._flush_fleet(fleet_pending)
+                continue
+
+            if item[0] == "fleet":
+                fleet_pending.append(item[1])
+                if len(fleet_pending) >= SAMPLE_BATCH_SIZE or item[1][3] == "finish":
+                    self._flush_fleet(fleet_pending)
                 continue
 
             command = item[0]
@@ -114,6 +130,7 @@ class FlightLogger:
 
             self._flush_samples(pending)
             pending.clear()
+            self._flush_fleet(fleet_pending)
             if command == "close":
                 return
             if command == "barrier":
@@ -138,6 +155,21 @@ class FlightLogger:
                 self._report_error(error)
                 if command == "start" and not item[5].done():
                     item[5].set_exception(error)
+
+    def _flush_fleet(self, pending):
+        if not pending:
+            return
+        for attempt in range(SAMPLE_WRITE_ATTEMPTS):
+            try:
+                self.fleet_database.write(pending)
+                break
+            except Exception as error:
+                if attempt + 1 == SAMPLE_WRITE_ATTEMPTS:
+                    self.last_fleet_error = f"Nhật ký đội UAV · {error}"
+                    self._report_error(self.last_fleet_error)
+                else:
+                    time.sleep(0.05 * (2 ** attempt))
+        pending.clear()
 
     def _flush_samples(self, pending):
         if not pending:

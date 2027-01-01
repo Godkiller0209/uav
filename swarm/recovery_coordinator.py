@@ -185,6 +185,8 @@ class RecoveryCoordinator(QObject):
         job.pending = "recovery_hold"
         self.hold_sent.add(vehicle)
         client = self.fleet.client_for(vehicle)
+        if self.ledger.flight_archive:
+            self.ledger.flight_archive.command_sent(self.executor.plan.version, vehicle, job.pending)
         if self.executor is self.waypoint:
             client.request_group_mission(self.executor.run.run_id, job.pending)
         else:
@@ -220,8 +222,19 @@ class RecoveryCoordinator(QObject):
         source = self.ledger.snapshot(self.run_id)["plan"]
         surveyed = (self.ledger.surveyed_waypoints(source.route_id, source.original_route_version)
                     if source.method == "waypoints" else ())
-        partition = build_recovery_partition(source, waypoint_ready_fleet_vehicles(states),
-                                             self.excluded, self.message, surveyed_waypoints=surveyed)
+        wall_start, cpu_start = time.monotonic(), time.process_time()
+        partition = None
+        planned = False
+        try:
+            partition = build_recovery_partition(source, waypoint_ready_fleet_vehicles(states),
+                                                 self.excluded, self.message, surveyed_waypoints=surveyed)
+            planned = True
+        finally:
+            if self.ledger.flight_archive:
+                self.ledger.flight_archive.replanned(
+                    self.run_id, partition, time.monotonic() - wall_start, time.process_time() - cpu_start,
+                    planned=planned,
+                )
         if partition is None:
             self._status("DONE", "Tuyến tìm kiếm đã hoàn tất.")
             return

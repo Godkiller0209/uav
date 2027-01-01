@@ -145,6 +145,10 @@ class WaypointExecutor(QObject):
         self.plan, self.jobs, self.run = plan, jobs, None
         self.changed.emit()
         for vehicle, job in jobs.items():
+            if self.coordinator.flight_archive:
+                self.coordinator.flight_archive.command_sent(
+                    plan.version, vehicle, job.pending, len(job.signature.encode("utf-8")),
+                )
             self.fleet.client_for(vehicle).request_group_mission(
                 job.upload_token, job.pending, job.definition, job.signature,
             )
@@ -168,7 +172,13 @@ class WaypointExecutor(QObject):
         plan = self.check_start(area, version, footprint)
         if plan.recovery != recovery:
             raise ValueError("Kế hoạch tái phân công cần đi qua quy trình Hold của đội.")
-        self.run = self.coordinator.begin_run()
+        self.run = self.coordinator.begin_run({
+            vehicle: {
+                "altitude_agl_m": job.definition["waypoints"][0]["relative_altitude_m"],
+                "speed_m_s": job.definition["waypoints"][0]["speed_m_s"],
+                "end_action": job.definition["end_action"],
+            } for vehicle, job in self.jobs.items()
+        })
         for job in self.jobs.values():
             job.phase = "STARTING"
             job.pending = "start_recovery" if recovery else "start"
@@ -176,6 +186,10 @@ class WaypointExecutor(QObject):
                            else "Đang xác nhận waypoint đầu và cất cánh trên PX4.")
         self.changed.emit()
         for vehicle, job in self.jobs.items():
+            if self.coordinator.flight_archive:
+                self.coordinator.flight_archive.command_sent(
+                    plan.version, vehicle, job.pending, len(job.signature.encode("utf-8")),
+                )
             self.fleet.client_for(vehicle).request_group_mission(
                 self.run.run_id, job.pending, job.definition, job.signature,
             )
@@ -195,6 +209,8 @@ class WaypointExecutor(QObject):
             # worker still verifies the ground state before clearing local state.
             job.pending = action
             self.changed.emit()
+            if self.coordinator.flight_archive:
+                self.coordinator.flight_archive.command_sent(self.plan.version, vehicle, action)
             self.fleet.client_for(vehicle).request_group_mission(self.run.run_id, action)
             return "Đang xác nhận trạng thái trên mặt đất."
         allowed = {
@@ -209,6 +225,8 @@ class WaypointExecutor(QObject):
             raise ValueError("Cần telemetry xác nhận UAV đang bay để gửi RTH.")
         job.pending = action
         self.changed.emit()
+        if self.coordinator.flight_archive:
+            self.coordinator.flight_archive.command_sent(self.plan.version, vehicle, action)
         self.fleet.client_for(vehicle).request_group_mission(self.run.run_id, action)
         if action == "rth":
             return "Đang chờ PX4 xác nhận lệnh RTH."
@@ -281,6 +299,10 @@ class WaypointExecutor(QObject):
             return
         job.pending = ""
         job.message = message
+        if self.coordinator.flight_archive:
+            self.coordinator.flight_archive.command_result(
+                self.plan.version if is_upload else token, vehicle, action, success, message,
+            )
         if is_upload:
             job.phase = "UPLOADED" if success and self._connected(vehicle) else "UPLOAD_ERROR"
         elif action in {"start", "start_recovery"}:

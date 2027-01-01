@@ -122,6 +122,10 @@ class TrackingExecutor(QObject):
         self.plan, self.run, self.jobs = plan, None, jobs
         self.changed.emit()
         for vehicle, (payload, settings) in commands.items():
+            if self.coordinator.flight_archive:
+                self.coordinator.flight_archive.command_sent(
+                    plan.version, vehicle, "prepare_recovery", len(payload.encode("utf-8")),
+                )
             self.fleet.client_for(vehicle).request_group_tracking(
                 plan.version, "prepare_recovery", payload, settings,
             )
@@ -132,11 +136,18 @@ class TrackingExecutor(QObject):
         commands, jobs = self._prepare_jobs(plan, action)
         if all(task.status is TaskStatus.PENDING for task in plan.tasks.values()):
             self.coordinator.assign_current_plan()
-        self.run = self.coordinator.begin_run()
+        self.run = self.coordinator.begin_run({
+            vehicle: dict(zip(("altitude_agl_m", "speed_m_s", "gain_per_m", "end_action"), job.settings))
+            for vehicle, job in jobs.items()
+        })
         self.plan = plan
         self.jobs = jobs
         self.changed.emit()
         for vehicle, (payload, settings) in commands.items():
+            if self.coordinator.flight_archive:
+                self.coordinator.flight_archive.command_sent(
+                    plan.version, vehicle, action, len(payload.encode("utf-8")),
+                )
             self.fleet.client_for(vehicle).request_group_tracking(self.run.run_id, action, payload, settings)
         return "Đã gửi yêu cầu bám quỹ đạo cho từng UAV."
 
@@ -158,6 +169,8 @@ class TrackingExecutor(QObject):
             raise ValueError("Cần xác nhận UAV đang bay.")
         job.pending = action
         self.changed.emit()
+        if self.coordinator.flight_archive:
+            self.coordinator.flight_archive.command_sent(self.plan.version, vehicle, action)
         self.fleet.client_for(vehicle).request_group_tracking(self.run.run_id, action)
         return "Đang chờ xác nhận của PX4."
 
@@ -188,6 +201,8 @@ class TrackingExecutor(QObject):
         if token != expected or not job or job.pending != action:
             return
         job.pending = ""
+        if self.coordinator.flight_archive:
+            self.coordinator.flight_archive.command_result(token, vehicle, action, ok, message)
         if action == "prepare_recovery":
             job.phase = "PREPARED" if ok and self._observed(self.fleet.snapshot_for(vehicle)) else "PREPARE_ERROR"
             job.message = message
@@ -232,6 +247,8 @@ class TrackingExecutor(QObject):
                     job.progress = progress
                     job.checkpoint = checkpoint
             job.sample = sample
+            if self.coordinator.flight_archive:
+                self.coordinator.flight_archive.tracking_sample(token, vehicle, sample)
         elif state == "PAUSED" and job.phase == "RUNNING":
             job.phase = "PAUSED"
         elif state == "COMPLETED" and job.phase == "RUNNING":

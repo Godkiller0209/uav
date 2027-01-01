@@ -62,6 +62,10 @@ class VehicleState:
     velocity_down_m_s: float | None = None
     ground_speed_m_s: float | None = None
     battery_percent: float | None = None
+    battery_voltage_v: float | None = None
+    battery_current_a: float | None = None
+    battery_timestamp_utc: str | None = None
+    offboard_setpoint_updates: int | None = None
     gps_fix: str | None = None
     gps_satellites: int | None = None
     health_global_ok: bool | None = None
@@ -76,6 +80,7 @@ class VehicleState:
     px4_preflight_ok: bool | None = None
     px4_preflight_warning_pending: bool = False
     timestamp_utc: str | None = None
+    gps_timestamp_utc: str | None = None
     telemetry_age_s: float | None = None
     telemetry_stale: bool = True
 

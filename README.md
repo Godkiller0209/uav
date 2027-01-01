@@ -441,9 +441,11 @@ M0–M7 đã được người dùng xác nhận hoàn thành. Tab **Bản đồ
 Waypoints và bám quỹ đạo liên tục theo nhóm. Khối **Mission** bên dưới
 **Điều khiển thủ công** ở trang **Đội UAV** cho chỉnh thông số từng chiếc,
 gồm hành động khi hoàn tất. M7 bổ sung tái phân công trên SITL khi
-một UAV gặp sự cố hoặc nhận RTH. M8 là mốc tiếp theo, tập trung vào lưu
-nhật ký và đo hiệu suất của đội UAV. [Báo cáo M7](docs/swarm/PHASE_07_REPORT.md)
-· [Lộ trình](docs/swarm/multi_uav_roadmap.md)
+một UAV gặp sự cố hoặc nhận RTH. M8 đã triển khai lưu nhật ký theo lượt đội
+trong `data/flight_logs.db`. Mở **Phân tích → Đội UAV**, chọn lượt bay rồi
+xem phân công, số đo và sự kiện hoặc bấm **Xuất CSV**. Dùng **Làm mới** để
+đọc dữ liệu mới nhất. Checklist bay thử trong [báo cáo M8](docs/swarm/PHASE_08_REPORT.md).
+[Báo cáo M7](docs/swarm/PHASE_07_REPORT.md) · [Lộ trình](docs/swarm/multi_uav_roadmap.md)
 
 Không khẳng định GUI, PX4 hoặc điều khiển bay đã được kiểm chứng chỉ từ việc
 code tồn tại. Bản đồ Leaflet/MapTiler cần Internet; không đưa API key vào log

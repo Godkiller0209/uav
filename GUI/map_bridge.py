@@ -701,7 +701,8 @@ class MapBridge(QObject):
                 "origin_vehicle_ids": origin_vehicle_ids,
                 "route_id": route_id,
                 "route_version": route_version,
-                "frame": {**route_frame, "camera_footprint_side_m": camera_footprint_side_m},
+                "frame": {**route_frame, "camera_footprint_side_m": camera_footprint_side_m,
+                          "area_coordinates": area["coordinates"]},
             })
             waypoint_path_length = partition["total_path_length_m"]
             area_metadata = {
@@ -890,6 +891,8 @@ class MapBridge(QObject):
                 waypoint_ready_fleet_vehicles(self._live_fleet_telemetry or []),
             )
             route_frame["local_frame_origin"] = trajectory["local_frame_origin"]
+            route_frame.update(area_coordinates=area["coordinates"], spacing_m=spacing_m,
+                               smoothing_radius_m=smoothing_radius_m)
             partition.update({
                 "area_id": area["id"],
                 "area_name": area["name"],

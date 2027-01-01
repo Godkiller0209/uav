@@ -630,11 +630,11 @@ class TimeSeriesChart(QWidget):
             points = self.data.get(name, ())
             stride = max(1, len(points) // max(1, int(chart.width())))
             for index, (x_value, y_value) in enumerate(points):
-                if index % stride and index != len(points) - 1:
-                    continue
                 if (x_value is None or y_value is None
                         or x_value < x_min or x_value > x_max):
                     started = False
+                    continue
+                if started and index % stride and index != len(points) - 1:
                     continue
                 point = QPointF(
                     _map_x(x_value, chart, x_min, x_max),

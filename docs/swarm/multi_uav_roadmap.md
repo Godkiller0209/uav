@@ -144,6 +144,9 @@ Coverage phải nêu rõ sensor footprint/model; đi hết tuyến không tự c
 
 **Đạt khi:** tách đúng dữ liệu theo từng run/UAV/method; truy xuất lại một run đầy đủ; metrics được kiểm tra bằng fixture có đáp số biết trước; missing data được đánh dấu; không trộn method và không giả lập số đo như dữ liệu thật.
 
+**Đã triển khai** Dữ liệu lượt đội, metrics và CSV có ở Phân tích. Kiểm
+tra offline đạt. Chờ nghiệm thu theo [báo cáo M8](PHASE_08_REPORT.md).
+
 ### M9 — Thực nghiệm, so sánh và hoàn thiện
 
 Lưu experiment config gồm vùng/tuyến/chiều dài/waypoint spacing/fleet size/method/UAV config/PX4-Gazebo-MAVSDK versions/environment/metrics. Chạy các nhóm: một UAV so sánh hai method; 1/2/3 UAV; failure scenarios; tuyến ngắn/dài/nhiều chuyển hướng/có cung/hình dạng vùng khác nhau. Có lượt sơ bộ, ghi cả failure, giữ điều kiện tương đương, chọn số lần lặp dựa trên độ ổn định/tài nguyên (10 lượt hợp lệ là mục tiêu đề xuất, không phải mặc định bắt buộc). Báo cáo mean, standard deviation và success rate.
@@ -185,4 +188,4 @@ docs/swarm/
 
 Sau M0–M9, tạo báo cáo trong `docs/swarm/`. Báo cáo nêu mục tiêu, phân tích source trước sửa, giải pháp, file tạo/sửa, luồng dữ liệu, cách chạy, kết quả unit/mock và SITL thực tế, lỗi, hạng mục chưa xong, giới hạn/rủi ro, checklist nghiệm thu và mốc kế tiếp. Ghi rõ mỗi mục là **đã triển khai**, **đã kiểm thử offline**, **đã kiểm thử SITL**, **chưa kiểm thử**, **không đạt** hay **chờ xác nhận**. Chỉ chuyển mốc khi mốc hiện tại được nghiệm thu.
 
-**Mốc tiếp theo** M8 — Logging và metrics đội UAV. M8 chưa bắt đầu.
+**Mốc hiện tại** Nghiệm thu M8 trên PX4 SITL/Gazebo.

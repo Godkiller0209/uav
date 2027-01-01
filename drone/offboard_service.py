@@ -44,6 +44,7 @@ class OffboardService:
         self._started_at = None
         self._position_setpoint = None
         self._yaw_deg = None
+        self.setpoint_updates = 0
 
     @property
     def active(self):
@@ -104,7 +105,7 @@ class OffboardService:
                 interval = 1.0 / SETPOINT_PRESTREAM_RATE_HZ
                 while time.monotonic() < deadline:
                     await self._safety_check()
-                    await self._offboard.set_position_velocity_ned(
+                    await self._send_setpoint(
                         position_setpoint, velocity_setpoint
                     )
                     remaining = deadline - time.monotonic()
@@ -172,9 +173,13 @@ class OffboardService:
                 north_m_s, east_m_s, 0.0, self._yaw_deg
             )
             await self._safety_check()
-            await self._offboard.set_position_velocity_ned(
+            await self._send_setpoint(
                 self._position_setpoint, velocity_setpoint
             )
+
+    async def _send_setpoint(self, position, velocity):
+        await self._offboard.set_position_velocity_ned(position, velocity)
+        self.setpoint_updates += 1
 
     async def stop(self, reason="Dừng Offboard theo yêu cầu."):
         async with self._lock:

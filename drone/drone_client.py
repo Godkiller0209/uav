@@ -703,7 +703,12 @@ class DroneClient(QThread):
         async def stream_battery():
             async for value in telemetry.subscribe_battery():
                 # MAVSDK Telemetry reports this field on a 0..100 scale.
-                self._latest["battery_percent"] = value.remaining_percent
+                self._latest.update({
+                    "battery_percent": value.remaining_percent,
+                    "battery_voltage_v": getattr(value, "voltage_v", None),
+                    "battery_current_a": getattr(value, "current_battery_a", None),
+                    "battery_timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                })
                 self._publish_latest()
 
         async def stream_armed():
@@ -828,6 +833,7 @@ class DroneClient(QThread):
 
     async def _publish_position(self, value):
         self._latest.update({
+            "gps_timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             "lat": value.latitude_deg,
             "lon": value.longitude_deg,
             "relative_altitude_m": value.relative_altitude_m,
@@ -886,6 +892,10 @@ class DroneClient(QThread):
             source_type = self._position_source.value
         values.update({
             "connected": self._connected,
+            "offboard_setpoint_updates": (
+                getattr(self._offboard_service, "setpoint_updates", None)
+                if self._connected else None
+            ),
             "source_type": source_type,
             "px4_preflight_ok": self._current_preflight(now),
             "timestamp_utc": self._last_navigation_timestamp_utc,

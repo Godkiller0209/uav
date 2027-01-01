@@ -143,10 +143,11 @@ class TaskLedger:
 class MissionCoordinator:
     """Own ledger writes and provide an adapter-facing execution boundary."""
 
-    def __init__(self):
+    def __init__(self, flight_archive=None):
         self._lock = RLock()
         self._ledger = TaskLedger()
         self._fleet = {}
+        self.flight_archive = flight_archive
 
     def stage_partition(self, partition):
         """Import an M3 plan atomically. Older plans and runs remain addressable."""
@@ -243,6 +244,8 @@ class MissionCoordinator:
                             and task.status in {TaskStatus.ASSIGNED, TaskStatus.IN_PROGRESS}):
                         task.status = TaskStatus.UNKNOWN
                         task.evidence = "Mất xác nhận kết nối, telemetry hoặc System ID."
+                        if self.flight_archive:
+                            self.flight_archive.task_changed(plan, task, "UNKNOWN")
                         task_changed = True
             return readiness_changed or task_changed
 
@@ -287,7 +290,7 @@ class MissionCoordinator:
                 task.assigned_vehicle_id = task.proposed_vehicle_id
                 task.status = TaskStatus.ASSIGNED
 
-    def begin_run(self):
+    def begin_run(self, settings=None):
         """Reserve the current plan for an executor. STARTED is confirmed separately."""
         with self._lock:
             plan = self._current_plan()
@@ -314,6 +317,8 @@ class MissionCoordinator:
             self._ledger.runs[run.run_id] = run
             for task in plan.tasks.values():
                 task.run_id = run.run_id
+            if self.flight_archive:
+                self.flight_archive.begin(plan, run, settings or {})
             return deepcopy(run)
 
     def report(self, event: ExecutorEvent):
@@ -400,11 +405,15 @@ class MissionCoordinator:
             if event.evidence:
                 task.evidence = event.evidence
             task.last_sequence = event.sequence
+            if self.flight_archive:
+                self.flight_archive.task_changed(plan, task, kind.value)
             return True
 
     def record_recovery(self, event):
         with self._lock:
             self._ledger.recovery_events.append(deepcopy(event))
+            if self.flight_archive:
+                self.flight_archive.recovery_event(event)
 
     def recovery_history(self):
         with self._lock:
@@ -431,6 +440,9 @@ class MissionCoordinator:
             if task.status in {TaskStatus.ASSIGNED, TaskStatus.IN_PROGRESS}:
                 task.status = TaskStatus.UNKNOWN
                 task.evidence = reason
+                if self.flight_archive:
+                    plan = self._ledger.plans[(run.mission_id, run.plan_version)]
+                    self.flight_archive.task_changed(plan, task, "UNKNOWN")
 
     def snapshot(self, run_id=None):
         """Return a detached view of the current plan or a historical run."""
